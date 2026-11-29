@@ -260,7 +260,7 @@ def test_worker_auto_attach_scene_branch_non_destructive():
     created_shot = conn.execute("SELECT id, shot_number, duration_seconds, fg_bg_layers FROM shots WHERE scene_id = ?", (scene_id_no_shots,)).fetchone()
     assert created_shot is not None, "Shot #1 was not created for scene without shots!"
     assert created_shot["shot_number"] == 1
-    assert created_shot["duration_seconds"] == 12.0
+    assert created_shot["duration_seconds"] == 10.0  # clamped max 10.0s from scene 12.0s
     layers2 = json.loads(created_shot["fg_bg_layers"])
     assert layers2["preview_url"] == test_image_url_2
     assert layers2["preview_provider"] == "google_flow"

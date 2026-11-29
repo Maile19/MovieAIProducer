@@ -57,24 +57,47 @@ async def test_director_rag_client_graceful_fallbacks():
     # 1. Disabled flag returns empty without network call
     disabled_client = DirectorRAGClient(enabled=False)
     res_disabled = await disabled_client.retrieve("Hero walks into rain", genre="Cyberpunk")
-    assert res_disabled == {"director_context": "", "shots": [], "grammars": []}
+    assert res_disabled["director_context"] == ""
+    assert res_disabled["shots"] == []
+    assert res_disabled["grammars"] == []
+    assert res_disabled["telemetry"]["service"] == "director_8765"
+    assert res_disabled["telemetry"]["endpoint"] == "/api/v1/director/retrieve"
+    assert res_disabled["telemetry"]["status"] == "disabled"
+    assert res_disabled["telemetry"]["hits"] == 0
+    assert res_disabled["telemetry"]["error"] is None
 
     # 2. Timeout falls back cleanly
     timeout_client = DirectorRAGClient(enabled=True, base_url="http://127.0.0.1:8765", timeout_sec=0.5)
     with patch("backend.app.domain.director_rag.httpx.AsyncClient.post", side_effect=httpx.ReadTimeout("timed out")):
         res_timeout = await timeout_client.retrieve("Hero walks into rain", genre="Cyberpunk")
-        assert res_timeout == {"director_context": "", "shots": [], "grammars": []}
+        assert res_timeout["director_context"] == ""
+        assert res_timeout["shots"] == []
+        assert res_timeout["grammars"] == []
+        assert res_timeout["telemetry"]["status"] == "degraded_timeout"
+        assert res_timeout["telemetry"]["hits"] == 0
+        assert "Timed out" in (res_timeout["telemetry"]["error"] or "")
 
     # 3. Connection error falls back cleanly
     with patch("backend.app.domain.director_rag.httpx.AsyncClient.post", side_effect=httpx.ConnectError("refused")):
         res_conn = await timeout_client.retrieve("Hero walks into rain", genre="Cyberpunk")
-        assert res_conn == {"director_context": "", "shots": [], "grammars": []}
+        assert res_conn["director_context"] == ""
+        assert res_conn["shots"] == []
+        assert res_conn["grammars"] == []
+        assert res_conn["telemetry"]["status"] == "degraded_offline"
+        assert res_conn["telemetry"]["hits"] == 0
+        assert "ConnectError" in (res_conn["telemetry"]["error"] or "")
 
     # 4. Empty KB response normalizes cleanly
     empty_resp = httpx.Response(200, json={"director_context": "empty", "shots": [], "grammars": []})
     with patch("backend.app.domain.director_rag.httpx.AsyncClient.post", return_value=empty_resp):
         res_empty = await timeout_client.retrieve("Hero walks into rain", genre="Cyberpunk")
-        assert res_empty == {"director_context": "", "shots": [], "grammars": []}
+        assert res_empty["director_context"] == "empty"
+        assert res_empty["shots"] == []
+        assert res_empty["grammars"] == []
+        assert res_empty["telemetry"]["status"] == "empty"
+        assert res_empty["telemetry"]["hits"] == 0
+        assert res_empty["telemetry"]["unfiltered_fallback"] is True
+        assert res_empty["telemetry"]["error"] is None
 
     # 5. Engine mapping covers all 6 trainer engines
     assert map_target_engine("veo") == "veo"

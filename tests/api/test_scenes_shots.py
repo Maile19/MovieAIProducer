@@ -28,7 +28,7 @@ def test_50_scene_blueprint_generation_and_filtering(client: TestClient, auth_he
                 "scene_number": i,
                 "slugline": f"EXT. SECTOR {i} - NIGHT",
                 "narrative_goal": f"Beat {i}",
-                "duration_target": 15.0 if act % 2 == 1 else 10.0,
+                "duration_target": 10.0,
             },
             headers=auth_headers,
         )
@@ -264,22 +264,29 @@ def test_dynamic_duration_pacing_and_auto_split(client: TestClient, auth_headers
     assert d10["passes_duration_limit"] is True
     assert d10["passes_5s_limit"] is True  # Alias matches passes_duration_limit
 
-    # 3. Test 15s Pacing Calibration
-    # 15s -> max 42 words
-    long_text_35_words = (
-        "Arya kita tidak punya banyak waktu sebelum seluruh pangkalan ini diledakkan dari orbit oleh armada Syndicate "
-        "ambil inti memori itu lalu aktifkan pelindung darurat kita harus melarikan diri lewat saluran ventilasi bawah tanah sekarang juga"
-    )
-    pass_15s = client.post(
+    # 3. Test 10s Pacing Calibration Ceiling (max 28 words) and reject > 10s validation
+    # 10s -> max 28 words
+    pass_10s_exact = client.post(
         f"/api/v1/scenes/{scene_id}/calibrate-dialogue",
-        json={"raw_text": long_text_35_words, "max_seconds": 15.0},
+        json={
+            "raw_text": "Arya ambil inti memori itu lalu aktifkan pelindung darurat sebelum seluruh pangkalan ini diledakkan oleh armada Syndicate malam ini",
+            "max_seconds": 10.0,
+        },
         headers=auth_headers,
     )
-    assert pass_15s.status_code == 200
-    d15 = pass_15s.json()["data"]
-    assert d15["max_allowed_words"] == 42
-    assert d15["passes_duration_limit"] is True
-    assert d15["passes_5s_limit"] is True
+    assert pass_10s_exact.status_code == 200
+    d10_cal = pass_10s_exact.json()["data"]
+    assert d10_cal["max_allowed_words"] == 28
+    assert d10_cal["passes_duration_limit"] is True
+    assert d10_cal["passes_5s_limit"] is True
+
+    # >10s (e.g. 15s) rejected with 422 on scenes, shots, auto-split, and calibrate-dialogue
+    reject_15s_cal = client.post(
+        f"/api/v1/scenes/{scene_id}/calibrate-dialogue",
+        json={"raw_text": "Test line", "max_seconds": 15.0},
+        headers=auth_headers,
+    )
+    assert reject_15s_cal.status_code == 422
 
     # 4. Test Proportional Audio Transitions (>75% J_CUT, <40% HARD_CUT, 40-75% L_CUT)
     # Fast dialogue (2 words on 10s: ~0.86s, ratio 0.086 < 0.40) -> HARD_CUT
@@ -328,32 +335,24 @@ def test_dynamic_duration_pacing_and_auto_split(client: TestClient, auth_headers
     assert shots_10s[1]["duration_seconds"] == 5.0
     assert shots_10s[0]["camera_code"] != shots_10s[1]["camera_code"]
 
-    # 6. Test Auto-Split Endpoint (15s scene -> 3 shots @ 5.0s with camera variation)
+    # 6. Test Auto-Split Endpoint (rapid_montage 10s -> [3.3, 3.3, 3.4] = 10.0s exact, and 15s rejected with 422)
     split_15s_resp = client.post(
         f"/api/v1/scenes/{scene_id}/auto-split",
         json={"target_duration": 15.0},
         headers=auth_headers,
     )
-    assert split_15s_resp.status_code == 200
-    split_15s_data = split_15s_resp.json()["data"]
-    assert split_15s_data["shots_count"] == 3
-    assert split_15s_data["target_duration"] == 15.0
-    shots_15s = split_15s_data["shots"]
-    assert len(shots_15s) == 3
-    assert all(s["duration_seconds"] == 5.0 for s in shots_15s)
-    camera_codes = {s["camera_code"] for s in shots_15s}
-    assert len(camera_codes) == 3  # 3 varied camera angles
+    assert split_15s_resp.status_code == 422
 
-    # 7. Test Idempotency (Repeated clicks on Auto-Split does not duplicate shots)
+    # 7. Test Idempotency (Repeated clicks on Auto-Split 10.0s does not duplicate shots)
     repeat_split = client.post(
         f"/api/v1/scenes/{scene_id}/auto-split",
-        json={"target_duration": 15.0},
+        json={"target_duration": 10.0},
         headers=auth_headers,
     )
     assert repeat_split.status_code == 200
     repeat_data = repeat_split.json()["data"]
-    assert repeat_data["shots_count"] == 3
-    assert [s["id"] for s in repeat_data["shots"]] == [s["id"] for s in shots_15s]
+    assert repeat_data["shots_count"] == 2
+    assert [s["id"] for s in repeat_data["shots"]] == [s["id"] for s in shots_10s]
 
 
 def test_flexible_blueprint_generation_scales_and_durations(client: TestClient, auth_headers: dict[str, str]):
@@ -754,6 +753,7 @@ def test_wave2_api_polish_takes_dialogue_alternatives_autosplit_coverage_and_tre
         sr_data = split_rapid.json()["data"]
         assert sr_data["coverage_style"] == "rapid_montage"
         assert sr_data["shots_count"] == 3
+        assert [s["duration_seconds"] for s in sr_data["shots"]] == [3.3, 3.3, 3.4]
         assert sr_data["shots"][0]["light_code"] == "#Light 06"  # anime_2d style optics, not blind #Light 01
         first_shot_id = sr_data["shots"][0]["id"]
 
@@ -888,5 +888,170 @@ def test_wave2_api_polish_takes_dialogue_alternatives_autosplit_coverage_and_tre
     )
     assert lock_resp.status_code == 200
     assert lock_resp.json()["data"]["logline"] == "Logline high_stakes_escalation_twist"
+
+
+def test_scene_status_transitions_persistence_and_validation(
+    client: TestClient,
+    auth_headers: dict[str, str],
+    secondary_auth_headers: dict[str, str],
+):
+    """Verify Scene Status transitions, DB persistence, validation, and project isolation."""
+    proj_resp = client.post(
+        "/api/v1/projects",
+        json={"title": "Scene Status Lifecycle Film"},
+        headers=auth_headers,
+    )
+    assert proj_resp.status_code == 201
+    proj_id = proj_resp.json()["data"]["id"]
+
+    sc_resp = client.post(
+        f"/api/v1/projects/{proj_id}/scenes",
+        json={
+            "act_number": 1,
+            "scene_number": 1,
+            "slugline": "INT. OBSERVATORY - NIGHT",
+            "narrative_goal": "Verify status transitions end-to-end.",
+            "duration_target": 5.0,
+        },
+        headers=auth_headers,
+    )
+    assert sc_resp.status_code == 201
+    scene_id = sc_resp.json()["data"]["id"]
+    assert sc_resp.json()["data"]["status"] == "PLANNED"
+
+    # Transition across all supported scene statuses
+    for target_status in [
+        "IN_PROGRESS",
+        "GENERATING",
+        "QC_PASSED",
+        "COMPLETED",
+        "APPROVED",
+        "LOCKED",
+        "FALLBACK",
+        "PLANNED",
+    ]:
+        put_resp = client.put(
+            f"/api/v1/scenes/{scene_id}",
+            json={"status": target_status.lower()},
+            headers=auth_headers,
+        )
+        assert put_resp.status_code == 200
+        put_data = put_resp.json()["data"]
+        assert put_data["status"] == target_status
+        assert put_data["project_id"] == proj_id
+        assert "shots_count" in put_data
+
+        # Confirm persistence on GET /scenes/{id} and GET /projects/{id}/scenes
+        get_resp = client.get(f"/api/v1/scenes/{scene_id}", headers=auth_headers)
+        assert get_resp.status_code == 200
+        assert get_resp.json()["data"]["status"] == target_status
+
+        list_resp = client.get(f"/api/v1/projects/{proj_id}/scenes", headers=auth_headers)
+        assert list_resp.status_code == 200
+        listed = next(item for item in list_resp.json()["data"] if item["id"] == scene_id)
+        assert listed["status"] == target_status
+
+    # Invalid / empty status rejected with 422
+    bad_empty = client.put(
+        f"/api/v1/scenes/{scene_id}",
+        json={"status": "   "},
+        headers=auth_headers,
+    )
+    assert bad_empty.status_code == 422
+
+    bad_unknown = client.put(
+        f"/api/v1/scenes/{scene_id}",
+        json={"status": "NON_EXISTENT_STATUS"},
+        headers=auth_headers,
+    )
+    assert bad_unknown.status_code == 422
+
+    # Unauthorized user cannot read or mutate another user's scene status
+    unauth_get = client.get(f"/api/v1/scenes/{scene_id}", headers=secondary_auth_headers)
+    assert unauth_get.status_code == 403
+    unauth_put = client.put(
+        f"/api/v1/scenes/{scene_id}",
+        json={"status": "COMPLETED"},
+        headers=secondary_auth_headers,
+    )
+    assert unauth_put.status_code == 403
+
+    # Malformed UUIDs return 400 instead of 500
+    assert client.get("/api/v1/scenes/not-a-uuid", headers=auth_headers).status_code == 400
+    assert (
+        client.put("/api/v1/scenes/not-a-uuid", json={"status": "PLANNED"}, headers=auth_headers).status_code
+        == 400
+    )
+    assert client.get("/api/v1/scenes/not-a-uuid/shots", headers=auth_headers).status_code == 400
+
+    # Invalid shot status is rejected with 422
+    bad_shot = client.post(
+        f"/api/v1/scenes/{scene_id}/shots",
+        json={"shot_number": 1, "status": "BOGUS_SHOT_STATUS"},
+        headers=auth_headers,
+    )
+    assert bad_shot.status_code == 422
+
+
+def test_default_10s_enforcement_and_transpiler_duration(client: TestClient, auth_headers: dict[str, str]):
+    """Verify default 10.0s scene duration, 15.0s rejection (422), and transpiler duration forwarding."""
+    proj_resp = client.post(
+        "/api/v1/projects",
+        json={"title": "Default 10s Enforcement Film"},
+        headers=auth_headers,
+    )
+    assert proj_resp.status_code == 201
+    proj_id = proj_resp.json()["data"]["id"]
+
+    # 1. Scene created without explicit duration_target defaults to 10.0s
+    sc_default = client.post(
+        f"/api/v1/projects/{proj_id}/scenes",
+        json={"act_number": 1, "scene_number": 1, "slugline": "INT. STUDIO - DAY", "narrative_goal": "Default duration check"},
+        headers=auth_headers,
+    )
+    assert sc_default.status_code == 201
+    sc_data = sc_default.json()["data"]
+    assert sc_data["duration_target"] == 10.0
+    scene_id = sc_data["id"]
+
+    # 2. >10.0s rejected on scenes & shots
+    assert client.post(
+        f"/api/v1/projects/{proj_id}/scenes",
+        json={"act_number": 1, "scene_number": 2, "slugline": "INT. STUDIO - NIGHT", "duration_target": 15.0},
+        headers=auth_headers,
+    ).status_code == 422
+    assert client.put(
+        f"/api/v1/scenes/{scene_id}",
+        json={"duration_target": 15.0},
+        headers=auth_headers,
+    ).status_code == 422
+    assert client.post(
+        f"/api/v1/scenes/{scene_id}/shots",
+        json={"shot_number": 1, "duration_seconds": 15.0},
+        headers=auth_headers,
+    ).status_code == 422
+
+    # 3. Valid 10.0s Oner shot forwards 10.0s into transpiler engine_params (not hardcoded 5.0s)
+    sh_resp = client.post(
+        f"/api/v1/scenes/{scene_id}/shots",
+        json={"shot_number": 1, "duration_seconds": 10.0},
+        headers=auth_headers,
+    )
+    assert sh_resp.status_code == 201
+    shot_id = sh_resp.json()["data"]["id"]
+    assert client.put(
+        f"/api/v1/shots/{shot_id}",
+        json={"duration_seconds": 15.0},
+        headers=auth_headers,
+    ).status_code == 422
+
+    transpile_resp = client.post(
+        "/api/v1/transpile",
+        json={"provider_target": "veo", "project_id": proj_id, "scene_id": scene_id, "shot_id": shot_id},
+        headers=auth_headers,
+    )
+    assert transpile_resp.status_code == 200
+    assert transpile_resp.json()["data"]["metadata"]["engine_params"]["duration_seconds"] == 10.0
+
 
 

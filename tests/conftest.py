@@ -58,7 +58,7 @@ def guard_test_db():
     engine = create_engine(f"sqlite:///{TEST_DB_PATH}")
     with engine.connect() as conn:
         conn.execute(text("PRAGMA journal_mode=WAL;"))
-        conn.execute(text("PRAGMA busy_timeout=5000;"))
+        conn.execute(text("PRAGMA busy_timeout=15000;"))
         conn.commit()
     Base.metadata.create_all(engine)
 
@@ -83,6 +83,10 @@ def guard_test_db():
                 )
                 session.add(system_preset)
                 session.commit()
+        from backend.app.infrastructure.database.blueprint_preset_seeder import seed_master_blueprint_presets_sync
+        with engine.connect() as seed_conn:
+            seed_master_blueprint_presets_sync(seed_conn)
+            seed_conn.commit()
     except Exception as e:
         print(f"Warning: could not seed system preset in test db: {e}")
 

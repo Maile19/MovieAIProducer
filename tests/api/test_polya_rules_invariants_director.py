@@ -80,7 +80,7 @@ def test_rules_invariants_full_context_ingestion(client: TestClient, auth_header
                 "scene_number": sc_num,
                 "slugline": slug,
                 "narrative_goal": goal,
-                "duration_target": 15.0 if act % 2 == 1 else 10.0,
+                "duration_target": 10.0,
             },
             headers=auth_headers,
         )

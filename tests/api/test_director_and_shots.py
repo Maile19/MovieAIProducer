@@ -58,6 +58,20 @@ def test_reference_image_paths_validation_and_ordering():
         assert len(res2) == 1
         assert res2[0] == str(face_file.resolve())
 
+        # 3. Test /media/images/<filename> resolution for Google Flow shot #1 continuity anchors
+        media_dir = Path(tmpdir) / "media_images"
+        media_dir.mkdir()
+        flow_shot1 = media_dir / "shot1_flow.jpg"
+        flow_shot1.write_bytes(b"\xff\xd8\xff\xe0" + b"1" * 120)
+        with patch.dict(os.environ, {"FLOW_MEDIA_DIR": str(media_dir)}):
+            resolved = resolve_url_to_local_path("/media/images/shot1_flow.jpg")
+            assert resolved == str(flow_shot1.resolve())
+            res3 = validate_reference_image_paths(
+                background_path="/media/images/shot1_flow.jpg",
+                char_face_path=str(face_file),
+            )
+            assert res3 == [str(flow_shot1.resolve()), str(face_file.resolve())]
+
 
 @pytest.mark.anyio
 async def test_dialogue_calibrator_deterministic_fallback():

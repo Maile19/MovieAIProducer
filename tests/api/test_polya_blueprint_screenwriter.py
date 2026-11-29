@@ -60,18 +60,17 @@ def test_get_act_bounds_scaling():
 
 
 def test_determine_scene_duration_pacing():
-    """Verify pacing rules: dynamic vs flat modes."""
-    # Dynamic mode: Act I & III have breathing room (15s), Act II & IV are tension/action (10s)
-    assert _determine_scene_duration(1, "dynamic") == 15.0
+    """Verify pacing rules: all default/dynamic modes enforce max 10.0s (default 10s)."""
+    assert _determine_scene_duration(1, "dynamic") == 10.0
     assert _determine_scene_duration(2, "dynamic") == 10.0
-    assert _determine_scene_duration(3, "dynamic") == 15.0
+    assert _determine_scene_duration(3, "dynamic") == 10.0
     assert _determine_scene_duration(4, "dynamic") == 10.0
-    assert _determine_scene_duration(5, "dynamic") == 15.0
+    assert _determine_scene_duration(5, "dynamic") == 10.0
 
-    # Flat modes
+    # Flat modes (flat_15s clamped to 10.0s)
     assert _determine_scene_duration(1, "flat_5s") == 5.0
     assert _determine_scene_duration(2, "flat_10s") == 10.0
-    assert _determine_scene_duration(3, "flat_15s") == 15.0
+    assert _determine_scene_duration(3, "flat_15s") == 10.0
 
 
 def test_generate_master_treatment_with_cast_and_bible():

@@ -52,8 +52,8 @@ async def test_engine_creation_pragmas_and_disposal(tmp_path: Path):
             assert str(jm).lower() == "wal"
             # 3. Synchronous must be NORMAL (1)
             assert sync == 1
-            # 4. Busy timeout must be 5000 ms
-            assert bt == 5000
+            # 4. Busy timeout must be 15000 ms
+            assert bt == 15000
     finally:
         await dispose_database_engine(engine)
 

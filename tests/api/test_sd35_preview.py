@@ -720,3 +720,81 @@ def test_project_preview_route_alias_and_sqlite_persistence(
         data2 = res2.json()
         assert data2["preview_url"] == "/api/v1/assets/previews/concept_test_123.webp"
         assert data2["data"]["project_id"] == proj_id
+
+
+def test_scene_and_shot_preview_respect_provider_override_for_mock_and_flow(
+    client: TestClient,
+    auth_headers: dict[str, str],
+):
+    """Verify respect_provider_override=True honors 'mock' and 'google_flow' even when applyToAllScenes=True."""
+    proj = client.post("/api/v1/projects", json={"title": "Override Provider Test"}, headers=auth_headers).json()["data"]["id"]
+    scene = client.post(
+        f"/api/v1/projects/{proj}/scenes",
+        json={
+            "act_number": 1,
+            "scene_number": 1,
+            "slugline": "EXT. HARBOR - NIGHT",
+            "narrative_goal": "Two operatives meet at the pier",
+        },
+        headers=auth_headers,
+    ).json()["data"]["id"]
+
+    shot1 = client.post(
+        f"/api/v1/scenes/{scene}/shots",
+        json={"shot_number": 1, "camera_code": "#Cam 01", "lens_code": "#Lens 01", "comp_code": "#Comp 01", "light_code": "#Light 01", "duration_seconds": 5.0},
+        headers=auth_headers,
+    ).json()["data"]["id"]
+    shot2 = client.post(
+        f"/api/v1/scenes/{scene}/shots",
+        json={"shot_number": 2, "camera_code": "#Cam 06", "lens_code": "#Lens 03", "comp_code": "#Comp 02", "light_code": "#Light 01", "duration_seconds": 5.0},
+        headers=auth_headers,
+    ).json()["data"]["id"]
+
+    # Configure global provider to gpt-2-6 with applyToAllScenes=True
+    put_res = client.put(
+        f"/api/v1/projects/{proj}/render-provider",
+        json={
+            "activeProviderId": "gpt-2-6",
+            "applyToAllScenes": True,
+            "configs": {
+                "gpt-2-6": {
+                    "baseUrl": "https://api.openai.com/v1",
+                    "apiKey": "sk-proj-test-key",
+                    "modelId": "gpt-image-2.6",
+                },
+            },
+            "freePortals": [],
+        },
+    )
+    assert put_res.status_code == 200
+
+    # 1. Explicit 'mock' with respect_provider_override=True must run MockImageProvider (not gpt-2-6 or 9router)
+    mock_shot1 = client.post(
+        f"/api/v1/shots/{shot1}/generate-preview",
+        json={"aspect_ratio": "16:9", "provider": "mock", "respect_provider_override": True},
+        headers=auth_headers,
+    )
+    assert mock_shot1.status_code == 200, mock_shot1.text
+    assert mock_shot1.json()["data"]["provider"] == "mock"
+    assert mock_shot1.json()["data"]["preview_url"].startswith("/api/v1/assets/previews/mock_")
+
+    mock_shot2 = client.post(
+        f"/api/v1/shots/{shot2}/generate-preview",
+        json={"aspect_ratio": "16:9", "provider": "mock", "respect_provider_override": True},
+        headers=auth_headers,
+    )
+    assert mock_shot2.status_code == 200, mock_shot2.text
+    assert mock_shot2.json()["data"]["provider"] == "mock"
+
+    # 2. Explicit 'google_flow' with respect_provider_override=True must enqueue FlowImageJobModel with shot_id
+    flow_shot1 = client.post(
+        f"/api/v1/shots/{shot1}/generate-preview",
+        json={"aspect_ratio": "16:9", "provider": "google_flow", "respect_provider_override": True},
+        headers=auth_headers,
+    )
+    assert flow_shot1.status_code == 200, flow_shot1.text
+    flow_body = flow_shot1.json()
+    assert flow_body["status"] == "queued"
+    assert flow_body["provider"] == "google_flow"
+    assert flow_body["job_id"]
+    assert flow_body["data"]["shot_id"] == shot1
