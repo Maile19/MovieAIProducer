@@ -64,7 +64,7 @@ class QCEvaluationEngine:
         states_map = states_by_char or {}
         slugline = str(getattr(scene, "slugline", "") or "")
         narrative_goal = str(getattr(scene, "narrative_goal", "") or "").strip()
-        duration_target = float(getattr(scene, "duration_target", 5.0) or 5.0)
+        duration_target = float(getattr(scene, "duration_target", 10.0) or 10.0)
         act_number = int(getattr(scene, "act_number", 1) or 1)
 
         proj_settings = getattr(project, "settings", None)
@@ -498,31 +498,44 @@ class QCEvaluationEngine:
         warnings: list[str] = []
 
         thresholds = {
-            "min_face_critical": 0.70,
-            "min_face_warning": 0.80,
-            "min_clip_critical": 0.65,
-            "min_clip_warning": 0.75,
-            "min_aesthetic_critical": 5.0,
-            "min_aesthetic_warning": 7.0,
-            "max_jitter_critical": 0.25,
-            "max_jitter_warning": 0.15,
-            "min_snr_critical": 15.0,
-            "min_snr_warning": 25.0,
-            "min_overall_score": 0.85,
+            "min_face_critical": 0.75,
+            "min_face_warning": 0.85,
+            "min_clip_critical": 0.70,
+            "min_clip_warning": 0.80,
+            "min_aesthetic_critical": 6.0,
+            "min_aesthetic_warning": 8.0,
+            "max_jitter_critical": 0.20,
+            "max_jitter_warning": 0.10,
+            "min_snr_critical": 22.0,
+            "min_snr_warning": 32.0,
+            "min_overall_score": 0.79,
         }
         if custom_thresholds:
-            if "face_similarity" in custom_thresholds:
-                thresholds["min_face_warning"] = custom_thresholds["face_similarity"]
-                thresholds["min_face_critical"] = max(0.50, custom_thresholds["face_similarity"] - 0.10)
-            if "temporal_jitter" in custom_thresholds or "temporal_jitter_variance" in custom_thresholds:
-                val = custom_thresholds.get("temporal_jitter", custom_thresholds.get("temporal_jitter_variance", 0.15))
-                thresholds["max_jitter_warning"] = val
-                thresholds["max_jitter_critical"] = val + 0.10
-            if "aesthetic_score" in custom_thresholds:
-                thresholds["min_aesthetic_warning"] = custom_thresholds["aesthetic_score"]
-                thresholds["min_aesthetic_critical"] = max(4.0, custom_thresholds["aesthetic_score"] - 2.0)
+            face_val = custom_thresholds.get("insightface_min", custom_thresholds.get("face_similarity"))
+            if face_val is not None:
+                thresholds["min_face_warning"] = float(face_val)
+                thresholds["min_face_critical"] = max(0.50, float(face_val) - 0.10)
+            clip_val = custom_thresholds.get("clip_min", custom_thresholds.get("clip_score"))
+            if clip_val is not None:
+                thresholds["min_clip_warning"] = float(clip_val)
+                thresholds["min_clip_critical"] = max(0.50, float(clip_val) - 0.10)
+            jitter_val = custom_thresholds.get(
+                "optical_flow_jitter_max",
+                custom_thresholds.get("temporal_jitter", custom_thresholds.get("temporal_jitter_variance")),
+            )
+            if jitter_val is not None:
+                thresholds["max_jitter_warning"] = float(jitter_val)
+                thresholds["max_jitter_critical"] = float(jitter_val) + 0.10
+            aes_val = custom_thresholds.get("laion_min", custom_thresholds.get("aesthetic_score"))
+            if aes_val is not None:
+                thresholds["min_aesthetic_warning"] = float(aes_val)
+                thresholds["min_aesthetic_critical"] = max(4.0, float(aes_val) - 2.0)
+            snr_val = custom_thresholds.get("audio_snr_db_min", custom_thresholds.get("audio_snr_db"))
+            if snr_val is not None:
+                thresholds["min_snr_warning"] = float(snr_val)
+                thresholds["min_snr_critical"] = max(12.0, float(snr_val) - 10.0)
             if "overall_score" in custom_thresholds:
-                thresholds["min_overall_score"] = custom_thresholds["overall_score"]
+                thresholds["min_overall_score"] = float(custom_thresholds["overall_score"])
 
         # 1. Normalize individual metrics into 0.0 - 1.0 scale
         norm_face = face_similarity if face_similarity is not None else 0.88

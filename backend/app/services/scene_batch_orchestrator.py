@@ -1,0 +1,836 @@
+"""Shared Scene/Shot Batch Compilation, Dual-RAG Pre-Compilation & Enqueue Service.
+
+Ensures batch jobs in Render All Scenes (Google Flow) use the exact same
+LivePromptTranspiler + Dual-RAG + Character/State DNA + Reference Path logic
+as manual preview endpoints, across both FastAPI (async) and flow_image_worker (sync).
+"""
+
+from __future__ import annotations
+
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+import sqlite3
+from typing import Any
+import uuid
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
+from backend.app.domain.transpiler import LivePromptTranspiler
+from backend.app.infrastructure.database.engine import run_sqlite_immediate_tx
+from backend.app.infrastructure.database.models.character import (
+    CharacterModel,
+    CharacterStateModel,
+)
+from backend.app.infrastructure.database.models.flow import (
+    FlowAccountModel,
+    FlowImageJobModel,
+)
+from backend.app.infrastructure.database.models.project import (
+    MasterProductionBibleModel,
+    ProjectModel,
+)
+from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
+from backend.app.infrastructure.reference_paths import validate_reference_image_paths
+
+logger = logging.getLogger(__name__)
+
+
+def _parse_json_dict(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return {}
+
+
+def is_scene_completed_for_skip(scene: SceneModel, scene_shots: list[ShotModel]) -> bool:
+    """Return True if a scene is already COMPLETED and every shot has a rendered preview_url."""
+    if (scene.status or "").strip().upper() != "COMPLETED":
+        return False
+    if not scene_shots:
+        return False
+    for sh in scene_shots:
+        layers = _parse_json_dict(sh.fg_bg_layers)
+        if not str(layers.get("preview_url") or "").strip():
+            return False
+    return True
+
+
+def resolve_effective_negative_prompt(
+    payload_negative: str | None,
+    transpiled_negative: str | None,
+    style_code: str,
+) -> str:
+    """Merge engine negative prompt with caller guidance and strip style-contradicting bans."""
+    seen: set[str] = set()
+    merged_tokens: list[str] = []
+    for source in (transpiled_negative, payload_negative):
+        if not source or not isinstance(source, str):
+            continue
+        for tok in source.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            low = t.lower()
+            if low not in seen:
+                seen.add(low)
+                merged_tokens.append(t)
+    if not merged_tokens:
+        return ""
+    sanitized = sanitize_negative_prompts_for_style([", ".join(merged_tokens)], style_code)
+    return sanitized[0] if sanitized else ""
+
+
+def resolve_target_background_candidate(
+    *,
+    shot_layers: dict[str, Any] | None,
+    primary_shot_layers: dict[str, Any] | None,
+    is_primary_or_first_shot: bool,
+    ignore_existing_preview: bool,
+) -> str | None:
+    """Resolve background reference candidate safely for overwrite and shot continuity.
+
+    - For Shot #1 (or a scene without shots): when ignore_existing_preview=True,
+      NEVER reuse Shot #1's old preview_url as reference anchor (only custom_background if set).
+    - For Shot #2..N: never use Shot #i's own old preview_url; allow custom_background or
+      Shot #1's preview_url (which is the newly rendered Shot #1 image once unlocked).
+    """
+    layers = shot_layers or {}
+    prim = primary_shot_layers or {}
+    custom_bg = layers.get("custom_background")
+
+    if is_primary_or_first_shot:
+        if ignore_existing_preview:
+            return custom_bg or None
+        return custom_bg or layers.get("preview_url") or prim.get("preview_url")
+
+    # Shot #2..N continuity: allow Shot #1's preview_url (or custom_background), never self preview_url
+    scene_bg = prim.get("preview_url")
+    return custom_bg or scene_bg
+
+
+def _select_lead_character_and_state(
+    chars: list[dict[str, Any]],
+    states_by_char: dict[str, list[dict[str, Any]]],
+    narrative_goal: str,
+    act_number: int,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    if not chars:
+        return None, None
+    goal_low = (narrative_goal or "").lower()
+    lead_char = next(
+        (c for c in chars if c.get("name") and str(c["name"]).lower() in goal_low),
+        chars[0],
+    )
+    st_rows = states_by_char.get(str(lead_char["id"]), [])
+    lead_state = None
+    if st_rows:
+        t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(act_number, 4) or 1
+        t_code = f"#State 0{t_num}"
+        lead_state = next(
+            (s for s in st_rows if (s.get("state_code") or "").upper() == t_code.upper()),
+            st_rows[0],
+        )
+    return lead_char, lead_state
+
+
+async def _load_project_compile_context_async(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    aspect_ratio: str = "16:9",
+) -> dict[str, Any]:
+    """Load shared project/bible/character/account context once for batch or single-target compile."""
+    project = (
+        await session.execute(select(ProjectModel).where(ProjectModel.id == project_id))
+    ).scalar_one_or_none()
+    bible = (
+        await session.execute(
+            select(MasterProductionBibleModel)
+            .where(MasterProductionBibleModel.project_id == project_id)
+            .order_by(MasterProductionBibleModel.version.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+    bible_styles = bible.style_parameters if (bible and isinstance(bible.style_parameters, dict)) else {}
+    style_code = (
+        bible_styles.get("master_style_code")
+        or (project.target_style_code if project else None)
+        or "#Style 01"
+    )
+    proj_settings = project.settings if (project and isinstance(project.settings, dict)) else {}
+    proj_genre = proj_settings.get("genre") or proj_settings.get("genre_tone")
+    eff_aspect = aspect_ratio or (project.aspect_ratio if project else None) or "16:9"
+
+    chars_orm = list(
+        (
+            await session.execute(
+                select(CharacterModel)
+                .where(CharacterModel.project_id == project_id)
+                .order_by(CharacterModel.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    chars_dicts = [
+        {
+            "id": str(c.id),
+            "name": c.name,
+            "base_prompt": c.base_prompt,
+            "closeup_image_url": c.closeup_image_url,
+            "front_image_url": c.front_image_url,
+        }
+        for c in chars_orm
+    ]
+    states_by_char: dict[str, list[dict[str, Any]]] = {}
+    if chars_dicts:
+        char_ids = [c.id for c in chars_orm]
+        st_rows = list(
+            (
+                await session.execute(
+                    select(CharacterStateModel)
+                    .where(CharacterStateModel.character_id.in_(char_ids))
+                    .order_by(CharacterStateModel.state_code.asc())
+                )
+            ).scalars().all()
+        )
+        for st in st_rows:
+            states_by_char.setdefault(str(st.character_id), []).append(
+                {
+                    "state_code": st.state_code,
+                    "wardrobe": st.wardrobe,
+                    "injuries_and_wear": st.injuries_and_wear,
+                    "expression_anchor": st.expression_anchor,
+                }
+            )
+
+    active_acc_count = (
+        await session.execute(
+            select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
+        )
+    ).scalar() or 0
+
+    return {
+        "style_code": style_code,
+        "proj_genre": proj_genre,
+        "eff_aspect": eff_aspect,
+        "chars_dicts": chars_dicts,
+        "states_by_char": states_by_char,
+        "max_retries": max(int(active_acc_count) - 1, 0),
+    }
+
+
+def _build_compile_spec(
+    *,
+    ctx: dict[str, Any],
+    scene: SceneModel,
+    shot: ShotModel | None,
+    primary_shot: ShotModel | None,
+    provider_target: str,
+    ignore_existing_preview: bool,
+    suppress_primary_preview_until_unlock: bool = False,
+) -> dict[str, Any]:
+    """Build pure-Python transpile kwargs and reference candidates from preloaded ORM objects."""
+    lead_char, lead_state = _select_lead_character_and_state(
+        ctx["chars_dicts"],
+        ctx["states_by_char"],
+        scene.narrative_goal or "",
+        scene.act_number,
+    )
+
+    active_shot = shot or primary_shot
+    shot_layers = _parse_json_dict(active_shot.fg_bg_layers if active_shot else None)
+    primary_layers = (
+        {}
+        if suppress_primary_preview_until_unlock
+        else _parse_json_dict(primary_shot.fg_bg_layers if primary_shot else None)
+    )
+
+    transpile_kwargs = {
+        "provider_target": provider_target,
+        "style_code": ctx["style_code"],
+        "camera_code": active_shot.camera_code if active_shot else "#Cam 01",
+        "lens_code": active_shot.lens_code if active_shot else "#Lens 01",
+        "comp_code": active_shot.comp_code if active_shot else "#Comp 01",
+        "light_code": active_shot.light_code if active_shot else "#Light 01",
+        "act_code": active_shot.act_code if active_shot else "#Act 01",
+        "speed_code": active_shot.speed_code if active_shot else "#Speed 01",
+        "character_dna": lead_char["base_prompt"] if lead_char else "",
+        "character_name": lead_char["name"] if lead_char else "",
+        "state_code": lead_state["state_code"] if lead_state else "#State 01",
+        "wardrobe": lead_state["wardrobe"] if lead_state else "",
+        "physical_damage": lead_state["injuries_and_wear"] if lead_state else "",
+        "emotional_anchor": lead_state["expression_anchor"] if lead_state else "",
+        "slugline": scene.slugline,
+        "narrative_goal": scene.narrative_goal,
+        "action_description": (
+            str(shot_layers.get("prompt_override") or "").strip()
+            or f"{scene.slugline}, {scene.narrative_goal}"
+        ),
+        "dialogue": active_shot.dialogue if active_shot else None,
+        "transition_type": active_shot.transition_type if active_shot else "NONE",
+        "audio_lead_seconds": shot_layers.get("audio_lead_seconds"),
+        "aspect_ratio": ctx["eff_aspect"],
+        "genre": ctx["proj_genre"],
+        "act_number": scene.act_number,
+        "duration_seconds": active_shot.duration_seconds if active_shot else scene.duration_target,
+    }
+
+    is_first = (
+        shot is None
+        or (primary_shot is not None and shot.id == primary_shot.id)
+        or (shot is not None and shot.shot_number == 1 and primary_shot is None)
+    )
+    bg_cand = resolve_target_background_candidate(
+        shot_layers=shot_layers,
+        primary_shot_layers=primary_layers,
+        is_primary_or_first_shot=is_first,
+        ignore_existing_preview=ignore_existing_preview,
+    )
+    face_cand = lead_char["closeup_image_url"] if lead_char else None
+    front_cand = lead_char["front_image_url"] if lead_char else None
+
+    validated_refs = validate_reference_image_paths(
+        background_path=bg_cand,
+        char_face_path=face_cand,
+        char_front_path=front_cand,
+    )
+
+    return {
+        "transpile_kwargs": transpile_kwargs,
+        "validated_refs": validated_refs,
+        "aspect_ratio": ctx["eff_aspect"],
+        "max_retries": ctx["max_retries"],
+    }
+
+
+async def compile_target_flow_job_inputs_async(
+    session: AsyncSession,
+    *,
+    scene: SceneModel,
+    shot: ShotModel | None,
+    primary_shot: ShotModel | None,
+    aspect_ratio: str = "16:9",
+    provider_target: str = "google_flow",
+    ignore_existing_preview: bool = True,
+) -> dict[str, Any]:
+    """Compile prompt, RAG enrichment, and canonical reference paths for a scene/shot target."""
+    ctx = await _load_project_compile_context_async(
+        session,
+        scene.project_id,
+        aspect_ratio=aspect_ratio,
+    )
+    spec = _build_compile_spec(
+        ctx=ctx,
+        scene=scene,
+        shot=shot,
+        primary_shot=primary_shot,
+        provider_target=provider_target,
+        ignore_existing_preview=ignore_existing_preview,
+    )
+    transpile_res = await LivePromptTranspiler.transpile_with_rag(**spec["transpile_kwargs"])
+
+    return {
+        "prompt": transpile_res["positive_prompt"],
+        "negative_prompt": transpile_res.get("negative_prompt"),
+        "aspect_ratio": spec["aspect_ratio"],
+        "reference_image_paths": spec["validated_refs"],
+        "max_retries": spec["max_retries"],
+    }
+
+
+async def enqueue_batch_target_async(
+    session: AsyncSession,
+    *,
+    batch_id: uuid.UUID,
+    scene: SceneModel,
+    shot: ShotModel | None,
+    primary_shot: ShotModel | None,
+    ignore_existing_preview: bool,
+    delete_old_file: bool,
+    depends_on_job_id: uuid.UUID | None = None,
+    initial_status: str = "queued",
+) -> FlowImageJobModel:
+    """Compile and insert 1 FlowImageJobModel for the given batch target."""
+    compiled = await compile_target_flow_job_inputs_async(
+        session,
+        scene=scene,
+        shot=shot,
+        primary_shot=primary_shot,
+        ignore_existing_preview=ignore_existing_preview,
+    )
+    job = FlowImageJobModel(
+        id=uuid.uuid4(),
+        project_id=scene.project_id,
+        scene_id=scene.id,
+        shot_id=shot.id if shot else None,
+        prompt=compiled["prompt"],
+        aspect_ratio=compiled["aspect_ratio"],
+        reference_image_paths=compiled["reference_image_paths"] or None,
+        status=initial_status,
+        retry_count=0,
+        max_retries=compiled["max_retries"],
+        failed_account_ids=[],
+        batch_id=batch_id,
+        depends_on_job_id=depends_on_job_id,
+        ignore_existing_preview=ignore_existing_preview,
+        delete_old_file=delete_old_file,
+        created_at=datetime.now(timezone.utc),
+    )
+    session.add(job)
+    scene.status = "GENERATING"
+    await session.flush()
+    return job
+
+
+async def enqueue_full_batch_async(
+    session: AsyncSession,
+    *,
+    batch_id: uuid.UUID,
+    project_id: uuid.UUID,
+    scenes: list[SceneModel],
+    shots_by_scene: dict[uuid.UUID, list[ShotModel]],
+    ignore_existing_preview: bool,
+    delete_old_file: bool,
+    aspect_ratio: str = "16:9",
+    provider_target: str = "google_flow",
+    rag_concurrency: int = 8,
+) -> list[FlowImageJobModel]:
+    """Pre-compile Dual-RAG prompts in FastAPI async context and enqueue the entire batch up front.
+
+    - Shot #1 of every scene starts with status='queued' and depends_on_job_id=None so worker
+      slots immediately claim and render independent scenes concurrently.
+    - Shot #2..N of each scene start with status='waiting_parent' and depends_on_job_id=<shot_1_job_id>,
+      and their background reference anchor is atomically resolved & attached when Shot #1 commits.
+    """
+    if not scenes:
+        return []
+
+    ctx = await _load_project_compile_context_async(
+        session,
+        project_id,
+        aspect_ratio=aspect_ratio,
+    )
+
+    target_entries: list[dict[str, Any]] = []
+    for scene in scenes:
+        sc_shots = shots_by_scene.get(scene.id, [])
+        if sc_shots:
+            primary_shot = sc_shots[0]
+            for idx, sh in enumerate(sc_shots):
+                is_first = idx == 0
+                spec = _build_compile_spec(
+                    ctx=ctx,
+                    scene=scene,
+                    shot=sh,
+                    primary_shot=primary_shot,
+                    provider_target=provider_target,
+                    ignore_existing_preview=ignore_existing_preview,
+                    suppress_primary_preview_until_unlock=(not is_first and ignore_existing_preview),
+                )
+                target_entries.append(
+                    {
+                        "scene": scene,
+                        "shot": sh,
+                        "is_first": is_first,
+                        "spec": spec,
+                    }
+                )
+        else:
+            spec = _build_compile_spec(
+                ctx=ctx,
+                scene=scene,
+                shot=None,
+                primary_shot=None,
+                provider_target=provider_target,
+                ignore_existing_preview=ignore_existing_preview,
+            )
+            target_entries.append(
+                {
+                    "scene": scene,
+                    "shot": None,
+                    "is_first": True,
+                    "spec": spec,
+                }
+            )
+
+    sem = asyncio.Semaphore(max(1, rag_concurrency))
+
+    async def _compile_one(kwargs: dict[str, Any]) -> dict[str, Any]:
+        async with sem:
+            return await LivePromptTranspiler.transpile_with_rag(**kwargs)
+
+    compiled_results = await asyncio.gather(
+        *[_compile_one(entry["spec"]["transpile_kwargs"]) for entry in target_entries]
+    )
+
+    base_now = datetime.now(timezone.utc)
+    shot1_job_id_by_scene: dict[uuid.UUID, uuid.UUID] = {}
+    created_jobs: list[FlowImageJobModel] = []
+
+    for seq_idx, (entry, transpile_res) in enumerate(zip(target_entries, compiled_results)):
+        scene: SceneModel = entry["scene"]
+        shot: ShotModel | None = entry["shot"]
+        is_first: bool = entry["is_first"]
+        spec: dict[str, Any] = entry["spec"]
+
+        job_id = uuid.uuid4()
+        if is_first:
+            shot1_job_id_by_scene[scene.id] = job_id
+            depends_on = None
+            job_status = "queued"
+        else:
+            depends_on = shot1_job_id_by_scene[scene.id]
+            job_status = "waiting_parent"
+
+        job = FlowImageJobModel(
+            id=job_id,
+            project_id=scene.project_id,
+            scene_id=scene.id,
+            shot_id=shot.id if shot else None,
+            prompt=transpile_res["positive_prompt"],
+            aspect_ratio=spec["aspect_ratio"],
+            reference_image_paths=spec["validated_refs"] or None,
+            status=job_status,
+            retry_count=0,
+            max_retries=spec["max_retries"],
+            failed_account_ids=[],
+            batch_id=batch_id,
+            depends_on_job_id=depends_on,
+            ignore_existing_preview=ignore_existing_preview,
+            delete_old_file=delete_old_file,
+            created_at=base_now + timedelta(milliseconds=seq_idx),
+        )
+        session.add(job)
+        created_jobs.append(job)
+
+    for scene in scenes:
+        scene.status = "GENERATING"
+
+    await session.flush()
+    return created_jobs
+
+
+def _run_coro_in_fresh_thread(coro_factory) -> dict[str, Any]:
+    """Execute an async coroutine via asyncio.run() inside a clean worker thread."""
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-sync") as executor:
+        fut = executor.submit(lambda: asyncio.run(coro_factory()))
+        return fut.result(timeout=30.0)
+
+
+def _transpile_with_rag_sync(**kwargs: Any) -> dict[str, Any]:
+    """Run LivePromptTranspiler.transpile_with_rag safely even inside Playwright's event loop."""
+    try:
+        try:
+            asyncio.get_running_loop()
+            has_running_loop = True
+        except RuntimeError:
+            has_running_loop = False
+
+        if has_running_loop:
+            return _run_coro_in_fresh_thread(
+                lambda: LivePromptTranspiler.transpile_with_rag(**kwargs)
+            )
+        return asyncio.run(LivePromptTranspiler.transpile_with_rag(**kwargs))
+    except Exception as exc:
+        logger.warning(f"[BatchOrchestrator] transpile_with_rag fallback to sync transpile: {exc}")
+        return LivePromptTranspiler.transpile(
+            provider_target=kwargs.get("provider_target", "google_flow"),
+            style_code=kwargs.get("style_code", "#Style 01"),
+            camera_code=kwargs.get("camera_code", "#Cam 01"),
+            lens_code=kwargs.get("lens_code", "#Lens 01"),
+            comp_code=kwargs.get("comp_code", "#Comp 01"),
+            light_code=kwargs.get("light_code", "#Light 01"),
+            act_code=kwargs.get("act_code", "#Act 01"),
+            speed_code=kwargs.get("speed_code", "#Speed 01"),
+            character_dna=kwargs.get("character_dna", ""),
+            state_code=kwargs.get("state_code", "#State 01"),
+            wardrobe=kwargs.get("wardrobe", ""),
+            action_description=kwargs.get("action_description", ""),
+            dialogue=kwargs.get("dialogue"),
+            transition_type=kwargs.get("transition_type", "NONE"),
+            aspect_ratio=kwargs.get("aspect_ratio", "16:9"),
+            audio_lead_seconds=kwargs.get("audio_lead_seconds"),
+            character_name=kwargs.get("character_name", ""),
+            emotional_anchor=kwargs.get("emotional_anchor", ""),
+            physical_damage=kwargs.get("physical_damage", ""),
+            slugline=kwargs.get("slugline", ""),
+            narrative_goal=kwargs.get("narrative_goal", ""),
+            duration_seconds=kwargs.get("duration_seconds"),
+        )
+
+
+def _load_lead_character_refs_sqlite(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None,
+    narrative_goal: str,
+    act_number: int,
+) -> tuple[str | None, str | None]:
+    """Load lead character face/front anchor paths from SQLite if characters table exists."""
+    if not project_id:
+        return None, None
+    tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='characters'"
+    ).fetchone()
+    if not tbl:
+        return None, None
+
+    char_rows = conn.execute(
+        "SELECT id, name, base_prompt, closeup_image_url, front_image_url FROM characters WHERE project_id = ? ORDER BY created_at ASC",
+        (project_id,),
+    ).fetchall()
+    chars_dicts = [dict(r) for r in char_rows]
+    if not chars_dicts:
+        return None, None
+
+    states_by_char: dict[str, list[dict[str, Any]]] = {}
+    st_tbl = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='character_states'"
+    ).fetchone()
+    if st_tbl:
+        placeholders = ",".join("?" for _ in chars_dicts)
+        st_rows = conn.execute(
+            f"SELECT character_id, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
+            tuple(str(c["id"]) for c in chars_dicts),
+        ).fetchall()
+        for st in st_rows:
+            states_by_char.setdefault(str(st["character_id"]), []).append(dict(st))
+
+    lead_char, _ = _select_lead_character_and_state(
+        chars_dicts,
+        states_by_char,
+        narrative_goal,
+        act_number,
+    )
+    if not lead_char:
+        return None, None
+    return lead_char.get("closeup_image_url"), lead_char.get("front_image_url")
+
+
+def resolve_batch_target_reference_paths_sync(
+    conn: sqlite3.Connection,
+    *,
+    scene_row: sqlite3.Row | None,
+    shot_row: sqlite3.Row | None,
+    primary_shot_row: sqlite3.Row | None,
+    ignore_existing_preview: bool,
+    is_primary_or_first_shot: bool = False,
+) -> list[str]:
+    """Compile and validate reference_image_paths after Shot #1 commits its preview_url."""
+    active_shot = shot_row or primary_shot_row
+    shot_layers = _parse_json_dict(active_shot["fg_bg_layers"] if active_shot else None)
+    primary_layers = _parse_json_dict(primary_shot_row["fg_bg_layers"] if primary_shot_row else None)
+
+    bg_cand = resolve_target_background_candidate(
+        shot_layers=shot_layers,
+        primary_shot_layers=primary_layers,
+        is_primary_or_first_shot=is_primary_or_first_shot,
+        ignore_existing_preview=ignore_existing_preview,
+    )
+
+    project_id = str(scene_row["project_id"]) if (scene_row and "project_id" in scene_row.keys() and scene_row["project_id"]) else None
+    narrative_goal = str(scene_row["narrative_goal"] or "") if (scene_row and "narrative_goal" in scene_row.keys()) else ""
+    act_number = int(scene_row["act_number"] or 1) if (scene_row and "act_number" in scene_row.keys() and scene_row["act_number"] is not None) else 1
+
+    face_cand, front_cand = _load_lead_character_refs_sqlite(
+        conn,
+        project_id=project_id,
+        narrative_goal=narrative_goal,
+        act_number=act_number,
+    )
+
+    return validate_reference_image_paths(
+        background_path=bg_cand,
+        char_face_path=face_cand,
+        char_front_path=front_cand,
+    )
+
+
+def compile_and_enqueue_batch_target_sync(
+    conn: sqlite3.Connection,
+    *,
+    batch_id: str,
+    scene_row: sqlite3.Row,
+    shot_row: sqlite3.Row | None,
+    primary_shot_row: sqlite3.Row | None,
+    ignore_existing_preview: bool,
+    delete_old_file: bool,
+    depends_on_job_id: str | None = None,
+    initial_status: str = "queued",
+) -> str:
+    """Sync sqlite3 counterpart used by flow_image_worker to enqueue or recover a shot job."""
+    project_id = str(scene_row["project_id"])
+    scene_id = str(scene_row["id"])
+
+    proj_row = conn.execute(
+        "SELECT aspect_ratio, target_style_code, settings FROM projects WHERE id = ?",
+        (project_id,),
+    ).fetchone()
+    bible_row = conn.execute(
+        "SELECT style_parameters FROM master_production_bibles WHERE project_id = ? ORDER BY version DESC LIMIT 1",
+        (project_id,),
+    ).fetchone()
+
+    bible_styles = _parse_json_dict(bible_row["style_parameters"] if bible_row else None)
+    style_code = (
+        bible_styles.get("master_style_code")
+        or (proj_row["target_style_code"] if proj_row else None)
+        or "#Style 01"
+    )
+    proj_settings = _parse_json_dict(proj_row["settings"] if proj_row else None)
+    proj_genre = proj_settings.get("genre") or proj_settings.get("genre_tone")
+    eff_aspect = (proj_row["aspect_ratio"] if proj_row else None) or "16:9"
+
+    char_rows = conn.execute(
+        "SELECT id, name, base_prompt, closeup_image_url, front_image_url FROM characters WHERE project_id = ? ORDER BY created_at ASC",
+        (project_id,),
+    ).fetchall()
+    chars_dicts = [dict(r) for r in char_rows]
+
+    states_by_char: dict[str, list[dict[str, Any]]] = {}
+    if chars_dicts:
+        placeholders = ",".join("?" for _ in chars_dicts)
+        st_rows = conn.execute(
+            f"SELECT character_id, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
+            tuple(str(c["id"]) for c in chars_dicts),
+        ).fetchall()
+        for st in st_rows:
+            states_by_char.setdefault(str(st["character_id"]), []).append(dict(st))
+
+    lead_char, lead_state = _select_lead_character_and_state(
+        chars_dicts,
+        states_by_char,
+        scene_row["narrative_goal"] or "",
+        int(scene_row["act_number"] or 1),
+    )
+
+    active_shot = shot_row or primary_shot_row
+    shot_layers = _parse_json_dict(active_shot["fg_bg_layers"] if active_shot else None)
+    primary_layers = _parse_json_dict(primary_shot_row["fg_bg_layers"] if primary_shot_row else None)
+
+    transpile_res = _transpile_with_rag_sync(
+        provider_target="google_flow",
+        style_code=style_code,
+        camera_code=active_shot["camera_code"] if active_shot else "#Cam 01",
+        lens_code=active_shot["lens_code"] if active_shot else "#Lens 01",
+        comp_code=active_shot["comp_code"] if active_shot else "#Comp 01",
+        light_code=active_shot["light_code"] if active_shot else "#Light 01",
+        act_code=active_shot["act_code"] if active_shot else "#Act 01",
+        speed_code=active_shot["speed_code"] if active_shot else "#Speed 01",
+        character_dna=lead_char["base_prompt"] if lead_char else "",
+        character_name=lead_char["name"] if lead_char else "",
+        state_code=lead_state["state_code"] if lead_state else "#State 01",
+        wardrobe=lead_state["wardrobe"] if lead_state else "",
+        physical_damage=lead_state["injuries_and_wear"] if lead_state else "",
+        emotional_anchor=lead_state["expression_anchor"] if lead_state else "",
+        slugline=scene_row["slugline"] or "",
+        narrative_goal=scene_row["narrative_goal"] or "",
+        action_description=str(shot_layers.get("prompt_override") or "").strip()
+        or f"{scene_row['slugline']}, {scene_row['narrative_goal']}",
+        dialogue=active_shot["dialogue"] if active_shot else None,
+        transition_type=active_shot["transition_type"] if active_shot else "NONE",
+        audio_lead_seconds=shot_layers.get("audio_lead_seconds"),
+        aspect_ratio=eff_aspect,
+        genre=proj_genre,
+        act_number=int(scene_row["act_number"] or 1),
+        duration_seconds=float(active_shot["duration_seconds"]) if active_shot else float(scene_row["duration_target"] or 10.0),
+    )
+
+    is_first = (
+        shot_row is None
+        or (primary_shot_row is not None and str(shot_row["id"]) == str(primary_shot_row["id"]))
+        or (shot_row is not None and int(shot_row["shot_number"] or 1) == 1 and primary_shot_row is None)
+    )
+    bg_cand = resolve_target_background_candidate(
+        shot_layers=shot_layers,
+        primary_shot_layers=primary_layers,
+        is_primary_or_first_shot=is_first,
+        ignore_existing_preview=ignore_existing_preview,
+    )
+    face_cand = lead_char["closeup_image_url"] if lead_char else None
+    front_cand = lead_char["front_image_url"] if lead_char else None
+
+    validated_refs = validate_reference_image_paths(
+        background_path=bg_cand,
+        char_face_path=face_cand,
+        char_front_path=front_cand,
+    )
+
+    active_row = conn.execute("SELECT COUNT(*) FROM flow_accounts WHERE status = 'active'").fetchone()
+    active_count = int(active_row[0]) if active_row else 0
+    max_retries = max(active_count - 1, 0)
+
+    new_job_id = str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).isoformat()
+    shot_id_val = str(shot_row["id"]) if shot_row else None
+    ref_json = json.dumps(validated_refs) if validated_refs else None
+
+    cols = {c[1] for c in conn.execute("PRAGMA table_info(flow_image_jobs)").fetchall()}
+    insert_cols = [
+        "id",
+        "project_id",
+        "scene_id",
+        "shot_id",
+        "prompt",
+        "aspect_ratio",
+        "reference_image_paths",
+        "status",
+        "retry_count",
+        "max_retries",
+        "created_at",
+    ]
+    insert_vals: list[Any] = [
+        new_job_id,
+        project_id,
+        scene_id,
+        shot_id_val,
+        transpile_res["positive_prompt"],
+        eff_aspect,
+        ref_json,
+        initial_status,
+        0,
+        max_retries,
+        now_iso,
+    ]
+    if "failed_account_ids" in cols:
+        insert_cols.append("failed_account_ids")
+        insert_vals.append("[]")
+    if "batch_id" in cols:
+        insert_cols.append("batch_id")
+        insert_vals.append(str(batch_id))
+    if "depends_on_job_id" in cols:
+        insert_cols.append("depends_on_job_id")
+        insert_vals.append(str(depends_on_job_id) if depends_on_job_id else None)
+    if "ignore_existing_preview" in cols:
+        insert_cols.append("ignore_existing_preview")
+        insert_vals.append(1 if ignore_existing_preview else 0)
+    if "delete_old_file" in cols:
+        insert_cols.append("delete_old_file")
+        insert_vals.append(1 if delete_old_file else 0)
+
+    placeholders = ", ".join("?" for _ in insert_cols)
+    col_str = ", ".join(insert_cols)
+
+    def _insert_tx(tx_conn: sqlite3.Connection) -> None:
+        tx_conn.execute(
+            f"INSERT INTO flow_image_jobs ({col_str}) VALUES ({placeholders})",
+            tuple(insert_vals),
+        )
+        tx_conn.execute(
+            "UPDATE scenes SET status = 'GENERATING' WHERE id = ?",
+            (scene_id,),
+        )
+
+    run_sqlite_immediate_tx(conn, _insert_tx)
+    return new_job_id

@@ -92,7 +92,8 @@ def _ensure_sqlite_schema_sync(connection) -> None:
     Base.metadata.create_all(connection)
 
     inspector = sa_inspect(connection)
-    if "characters" in inspector.get_table_names():
+    tables = set(inspector.get_table_names())
+    if "characters" in tables:
         columns = {col["name"] for col in inspector.get_columns("characters")}
         if "sheet_overrides" not in columns:
             connection.execute(
@@ -101,8 +102,78 @@ def _ensure_sqlite_schema_sync(connection) -> None:
                     "ADD COLUMN sheet_overrides JSON NOT NULL DEFAULT '{}'"
                 )
             )
+        if "imported_from_bank_id" not in columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE characters "
+                    "ADD COLUMN imported_from_bank_id CHAR(36)"
+                )
+            )
+
+    if "flow_image_jobs" in tables:
+        flow_job_cols = {col["name"] for col in inspector.get_columns("flow_image_jobs")}
+        if "failed_account_ids" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN failed_account_ids JSON NOT NULL DEFAULT '[]'"
+                )
+            )
+        if "batch_id" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN batch_id CHAR(36)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_flow_image_jobs_batch_id "
+                    "ON flow_image_jobs (batch_id)"
+                )
+            )
+        if "ignore_existing_preview" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN ignore_existing_preview BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
+        if "delete_old_file" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN delete_old_file BOOLEAN NOT NULL DEFAULT 0"
+                )
+            )
+        if "depends_on_job_id" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN depends_on_job_id CHAR(36)"
+                )
+            )
+            connection.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_flow_image_jobs_depends_on_job_id "
+                    "ON flow_image_jobs (depends_on_job_id)"
+                )
+            )
+
+    if "scene_render_batches" in tables:
+        batch_cols = {col["name"] for col in inspector.get_columns("scene_render_batches")}
+        if "failed_shots" not in batch_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE scene_render_batches "
+                    "ADD COLUMN failed_shots INTEGER NOT NULL DEFAULT 0"
+                )
+            )
 
     _seed_flow_pool_if_empty(connection)
+    if "production_presets" in inspector.get_table_names():
+        from backend.app.infrastructure.database.blueprint_preset_seeder import seed_master_blueprint_presets_sync
+        seed_master_blueprint_presets_sync(connection)
 
 
 def create_app() -> FastAPI:

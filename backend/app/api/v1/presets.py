@@ -309,7 +309,7 @@ async def save_project_as_preset(
         },
         "storyboard_defaults": {
             "total_scenes": len(scenes) if scenes else 50,
-            "default_scene_duration": scenes[0].duration_target if scenes else 5.0,
+            "default_scene_duration": min(10.0, float(scenes[0].duration_target)) if scenes else 10.0,
         },
         "transpiler_rules": {
             "default_matrix_codes": {

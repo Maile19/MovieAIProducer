@@ -5,7 +5,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
@@ -116,6 +116,12 @@ async def create_flow_job(
     valid_aspect_ratios = ["16:9", "3:4", "1:1", "9:16", "4:3"]
     aspect_ratio = request.aspect_ratio if request.aspect_ratio in valid_aspect_ratios else "16:9"
 
+    active_acc_count = (
+        await session.execute(
+            select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
+        )
+    ).scalar() or 0
+
     job = FlowImageJobModel(
         id=uuid.uuid4(),
         project_id=request.project_id,
@@ -127,7 +133,8 @@ async def create_flow_job(
         preferred_account_id=request.preferred_account_id,
         status="queued",
         retry_count=0,
-        max_retries=3,
+        max_retries=max(int(active_acc_count) - 1, 0),
+        failed_account_ids=[],
         created_at=datetime.now(timezone.utc),
     )
 

@@ -8,18 +8,20 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
 from backend.app.api.deps import get_current_user, get_session
 from backend.app.core.config import get_settings
+from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
 from backend.app.domain.transpiler import LivePromptTranspiler
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
-from backend.app.infrastructure.database.models.flow import FlowImageJobModel
+from backend.app.infrastructure.database.models.flow import FlowAccountModel, FlowImageJobModel
+from backend.app.services.scene_batch_orchestrator import resolve_target_background_candidate
 from backend.app.infrastructure.database.models.pipeline import AssetModel
 from backend.app.infrastructure.database.models.project import MasterProductionBibleModel, ProjectModel
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
@@ -85,6 +87,18 @@ class GeneratePreviewRequest(BaseModel):
     provider: str | None = Field(default=None, description="Provider: '9router', 'sd35_large_hf', 'mock', 'auto'")
     model: str | None = Field(default=None, description="Model/combo identifier (e.g. 'gemini-3.1-flash-image')")
     enable_fallback: bool = Field(default=True, description="Enable automated failover on rate limit / quota exhaustion")
+    respect_provider_override: bool = Field(
+        default=False,
+        description="Respect explicit per-request provider over global apply_to_all_scenes setting",
+    )
+    ignore_existing_preview: bool = Field(
+        default=False,
+        description="Ignore existing Shot #1 preview_url as reference background anchor during overwrite",
+    )
+    delete_old_file: bool = Field(
+        default=False,
+        description="Safely delete old /media/images/ preview file from disk after attaching new result",
+    )
 
 
 @router.get("/previews/providers", status_code=status.HTTP_200_OK)
@@ -209,13 +223,17 @@ async def generate_scene_preview(
         requested_model=payload.model,
         ignored_override_values=("sd35_large_hf", "default", None),
         default_provider=settings.image_provider_default,
+        respect_request_provider=payload.respect_provider_override,
     )
     effective_provider = resolved_render["provider_id"]
     model_to_use = resolved_render["model_id"]
     base_url_to_use = resolved_render["base_url"]
     api_key_to_use = resolved_render["api_key"]
     use_universal_adapter = resolved_render["use_universal_adapter"]
-    if not use_universal_adapter and effective_provider == "sd35_large_hf":
+    if normalize_provider_id(effective_provider) == "mock":
+        effective_provider = "mock"
+        use_universal_adapter = False
+    elif not use_universal_adapter and effective_provider == "sd35_large_hf":
         effective_provider = "9router"
 
     # Load primary shot, bible, and cast character + act-mapped #State DNA before compiling prompt
@@ -288,6 +306,7 @@ async def generate_scene_preview(
             aspect_ratio=payload.aspect_ratio,
             genre=proj_genre,
             act_number=scene.act_number,
+            duration_seconds=primary_shot.duration_seconds if primary_shot else scene.duration_target,
         )
         prompt = transpile_res["positive_prompt"]
         transpiled_negative = transpile_res.get("negative_prompt")
@@ -296,6 +315,7 @@ async def generate_scene_preview(
             provider_target=effective_provider,
             style_code=style_code,
             model=payload.model,
+            duration_seconds=primary_shot.duration_seconds if primary_shot else scene.duration_target,
         ).get("negative_prompt")
 
     effective_negative = _resolve_effective_negative_prompt(
@@ -308,10 +328,16 @@ async def generate_scene_preview(
     steps = payload.steps or settings.sd35_default_steps
 
     # Validate reference image paths strictly in canonical order for Scene: [background_path, char_face_path, char_front_path]
-    bg_cand = (
-        primary_shot.fg_bg_layers.get("custom_background") or primary_shot.fg_bg_layers.get("preview_url")
+    primary_layers = (
+        primary_shot.fg_bg_layers
         if (primary_shot and isinstance(primary_shot.fg_bg_layers, dict))
-        else None
+        else {}
+    )
+    bg_cand = resolve_target_background_candidate(
+        shot_layers=primary_layers,
+        primary_shot_layers=primary_layers,
+        is_primary_or_first_shot=True,
+        ignore_existing_preview=payload.ignore_existing_preview,
     )
 
     face_cand = lead_char.closeup_image_url if lead_char else None
@@ -324,6 +350,11 @@ async def generate_scene_preview(
     )
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        active_acc_count = (
+            await session.execute(
+                select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
+            )
+        ).scalar() or 0
         flow_job = FlowImageJobModel(
             id=uuid.uuid4(),
             project_id=scene.project_id,
@@ -334,7 +365,10 @@ async def generate_scene_preview(
             reference_image_paths=validated_refs if validated_refs else None,
             status="queued",
             retry_count=0,
-            max_retries=3,
+            max_retries=max(int(active_acc_count) - 1, 0),
+            failed_account_ids=[],
+            ignore_existing_preview=payload.ignore_existing_preview,
+            delete_old_file=payload.delete_old_file,
             created_at=datetime.now(timezone.utc),
         )
         session.add(flow_job)
@@ -398,7 +432,7 @@ async def generate_scene_preview(
             height=height,
             guidance_scale=4.5,
             num_inference_steps=steps,
-            provider=payload.provider,
+            provider=effective_provider if payload.respect_provider_override else payload.provider,
             model=payload.model,
             enable_fallback=payload.enable_fallback,
         )
@@ -449,11 +483,15 @@ async def generate_scene_preview(
     shots = (await session.execute(shots_stmt)).scalars().all()
     primary_shot = shots[0] if shots else None
 
+    old_preview_url = None
     if primary_shot:
         current_layers = dict(primary_shot.fg_bg_layers or {})
+        old_preview_url = current_layers.get("preview_url")
         current_layers["preview_url"] = res_url
+        current_layers["preview_provider"] = res_provider
         current_layers["preview_seed"] = res_seed
         primary_shot.fg_bg_layers = current_layers
+        flag_modified(primary_shot, "fg_bg_layers")
     else:
         primary_shot = ShotModel(
             id=uuid.uuid4(),
@@ -466,7 +504,7 @@ async def generate_scene_preview(
             light_code="#Light 01",
             act_code="#Act 01",
             speed_code="#Speed 01",
-            fg_bg_layers={"preview_url": res_url, "preview_seed": res_seed},
+            fg_bg_layers={"preview_url": res_url, "preview_provider": res_provider, "preview_seed": res_seed},
             status="PLANNED",
             created_at=datetime.now(timezone.utc),
         )
@@ -496,6 +534,13 @@ async def generate_scene_preview(
         asset.shot_id = primary_shot.id
 
     await session.commit()
+
+    await safe_delete_old_media_file_async(
+        session,
+        old_preview_url,
+        res_url,
+        delete_old_file=payload.delete_old_file,
+    )
 
     return {
         "data": {
@@ -542,13 +587,17 @@ async def generate_project_concept_preview(
         requested_model=payload.model,
         ignored_override_values=("sd35_large_hf", "default", None),
         default_provider=settings.image_provider_default,
+        respect_request_provider=payload.respect_provider_override,
     )
     effective_provider = resolved_render["provider_id"]
     model_to_use = resolved_render["model_id"]
     base_url_to_use = resolved_render["base_url"]
     api_key_to_use = resolved_render["api_key"]
     use_universal_adapter = resolved_render["use_universal_adapter"]
-    if not use_universal_adapter and effective_provider == "sd35_large_hf":
+    if normalize_provider_id(effective_provider) == "mock":
+        effective_provider = "mock"
+        use_universal_adapter = False
+    elif not use_universal_adapter and effective_provider == "sd35_large_hf":
         effective_provider = "9router"
 
     # Build prompt if not overridden
@@ -620,7 +669,7 @@ async def generate_project_concept_preview(
             height=height,
             guidance_scale=4.5,
             num_inference_steps=steps,
-            provider=payload.provider,
+            provider=effective_provider if payload.respect_provider_override else payload.provider,
             model=payload.model,
             enable_fallback=payload.enable_fallback,
         )
@@ -658,12 +707,13 @@ async def generate_project_concept_preview(
             sha256_checksum=sha_ck,
             file_size_bytes=file_sz,
             mime_type=res_mime,
-            duration_seconds=5.0,
+            duration_seconds=10.0,
         )
         session.add(asset)
 
     # Persist preview in project.settings for studio reloads
     current_settings = dict(project.settings or {})
+    old_project_preview_url = current_settings.get("preview_url")
     current_settings["preview_url"] = res_url
     current_settings["preview_seed"] = res_seed
     current_settings["preview_provider"] = res_provider
@@ -673,6 +723,13 @@ async def generate_project_concept_preview(
     flag_modified(project, "settings")
 
     await session.commit()
+
+    await safe_delete_old_media_file_async(
+        session,
+        old_project_preview_url,
+        res_url,
+        delete_old_file=payload.delete_old_file,
+    )
 
     return {
         "status": "success",
@@ -730,13 +787,17 @@ async def generate_shot_preview(
         requested_model=payload.model,
         ignored_override_values=("sd35_large_hf", "default", None),
         default_provider=settings.image_provider_default,
+        respect_request_provider=payload.respect_provider_override,
     )
     effective_provider = resolved_render["provider_id"]
     model_to_use = resolved_render["model_id"]
     base_url_to_use = resolved_render["base_url"]
     api_key_to_use = resolved_render["api_key"]
     use_universal_adapter = resolved_render["use_universal_adapter"]
-    if not use_universal_adapter and effective_provider == "sd35_large_hf":
+    if normalize_provider_id(effective_provider) == "mock":
+        effective_provider = "mock"
+        use_universal_adapter = False
+    elif not use_universal_adapter and effective_provider == "sd35_large_hf":
         effective_provider = "9router"
 
     # Load Character + act-mapped #State DNA before compiling shot prompt
@@ -810,6 +871,7 @@ async def generate_shot_preview(
             aspect_ratio=payload.aspect_ratio,
             genre=proj_genre,
             act_number=scene.act_number if scene else None,
+            duration_seconds=shot.duration_seconds,
         )
         prompt = transpile_res["positive_prompt"]
         transpiled_negative = transpile_res.get("negative_prompt")
@@ -818,6 +880,7 @@ async def generate_shot_preview(
             provider_target=effective_provider,
             style_code=shot_style_code,
             model=payload.model,
+            duration_seconds=shot.duration_seconds,
         ).get("negative_prompt")
 
     effective_negative = _resolve_effective_negative_prompt(
@@ -831,18 +894,25 @@ async def generate_shot_preview(
 
     # Validate reference image paths strictly in canonical order for Shot: [background_path, char_face_path, char_front_path]
     shot_layers = dict(shot.fg_bg_layers or {}) if isinstance(shot.fg_bg_layers, dict) else {}
-    custom_bg = shot_layers.get("custom_background")
 
     primary_shot_stmt = select(ShotModel).where(ShotModel.scene_id == shot.scene_id).order_by(ShotModel.shot_number.asc())
     all_shots = (await session.execute(primary_shot_stmt)).scalars().all()
     primary_shot = all_shots[0] if all_shots else None
-    scene_bg = (
-        primary_shot.fg_bg_layers.get("preview_url")
+    primary_layers = (
+        dict(primary_shot.fg_bg_layers or {})
         if (primary_shot and isinstance(primary_shot.fg_bg_layers, dict))
-        else None
+        else {}
+    )
+    is_first_shot = (primary_shot is not None and shot.id == primary_shot.id) or (
+        primary_shot is None and shot.shot_number == 1
     )
 
-    bg_cand = custom_bg or scene_bg
+    bg_cand = resolve_target_background_candidate(
+        shot_layers=shot_layers,
+        primary_shot_layers=primary_layers,
+        is_primary_or_first_shot=is_first_shot,
+        ignore_existing_preview=payload.ignore_existing_preview,
+    )
 
     face_cand = lead_char.closeup_image_url if lead_char else None
     front_cand = lead_char.front_image_url if lead_char else None
@@ -854,6 +924,11 @@ async def generate_shot_preview(
     )
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        active_acc_count = (
+            await session.execute(
+                select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
+            )
+        ).scalar() or 0
         flow_job = FlowImageJobModel(
             id=uuid.uuid4(),
             project_id=scene.project_id if scene else None,
@@ -864,7 +939,10 @@ async def generate_shot_preview(
             reference_image_paths=validated_refs if validated_refs else None,
             status="queued",
             retry_count=0,
-            max_retries=3,
+            max_retries=max(int(active_acc_count) - 1, 0),
+            failed_account_ids=[],
+            ignore_existing_preview=payload.ignore_existing_preview,
+            delete_old_file=payload.delete_old_file,
             created_at=datetime.now(timezone.utc),
         )
         session.add(flow_job)
@@ -929,7 +1007,7 @@ async def generate_shot_preview(
             height=height,
             guidance_scale=4.5,
             num_inference_steps=steps,
-            provider=payload.provider,
+            provider=effective_provider if payload.respect_provider_override else payload.provider,
             model=payload.model,
             enable_fallback=payload.enable_fallback,
         )
@@ -977,9 +1055,12 @@ async def generate_shot_preview(
 
     # Update shot
     current_layers = dict(shot.fg_bg_layers or {})
+    old_shot_preview_url = current_layers.get("preview_url")
     current_layers["preview_url"] = res_url
+    current_layers["preview_provider"] = res_provider
     current_layers["preview_seed"] = res_seed
     shot.fg_bg_layers = current_layers
+    flag_modified(shot, "fg_bg_layers")
 
     # Register in AssetModel (CAS deduplication)
     if scene:
@@ -1005,6 +1086,13 @@ async def generate_shot_preview(
             asset.shot_id = shot.id
 
     await session.commit()
+
+    await safe_delete_old_media_file_async(
+        session,
+        old_shot_preview_url,
+        res_url,
+        delete_old_file=payload.delete_old_file,
+    )
 
     return {
         "data": {

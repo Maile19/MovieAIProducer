@@ -173,12 +173,29 @@ class _InstanceOrClassMethod:
         return self._func.__get__(target, owner)
 
 
-def empty_rag_result() -> dict[str, Any]:
-    """Return a canonical empty retrieval payload."""
+def empty_rag_result(
+    *,
+    status: str = "empty",
+    error: str | None = None,
+    style_filter: str | None = None,
+    latency_ms: float = 0.0,
+) -> dict[str, Any]:
+    """Return a canonical empty retrieval payload with explicit RAG provenance telemetry."""
     return {
         "director_context": "",
         "shots": [],
         "grammars": [],
+        "telemetry": {
+            "service": "director_8765",
+            "endpoint": "/api/v1/director/retrieve",
+            "status": status,
+            "shots_hits": 0,
+            "grammars_hits": 0,
+            "hits": 0,
+            "style_filter": style_filter,
+            "error": error,
+            "latency_ms": round(latency_ms, 2),
+        },
     }
 
 
@@ -202,7 +219,8 @@ class DirectorRAGClient:
         self.enabled = settings.polia_rag_enabled if enabled is None else enabled
         self.base_url = (base_url or settings.polia_rag_url or "http://127.0.0.1:8765").rstrip("/")
         self.token = settings.polia_rag_token if token is None else token
-        self.timeout_sec = settings.polia_rag_timeout_sec if timeout_sec is None else timeout_sec
+        raw_timeout = settings.polia_rag_timeout_sec if timeout_sec is None else timeout_sec
+        self.timeout_sec = max(8.0, float(raw_timeout or 8.0)) if timeout_sec is None else float(raw_timeout)
 
     @_InstanceOrClassMethod
     async def retrieve(
@@ -213,14 +231,14 @@ class DirectorRAGClient:
         top_k: int = 4,
         style_code: str | None = None,
     ) -> dict[str, Any]:
-        """Query `/api/v1/director/retrieve` with strict timeout and empty fallback."""
+        """Query `/api/v1/director/retrieve` with 8.0s timeout, 1x retry, and explicit RAG telemetry."""
         if not self.enabled:
             logger.debug("Director RAG disabled via POLIA_RAG_ENABLED")
-            return empty_rag_result()
+            return empty_rag_result(status="disabled")
 
         cleaned_beat = (scene_beat or "").strip()
         if not cleaned_beat:
-            return empty_rag_result()
+            return empty_rag_result(status="empty")
 
         mapped_engine = map_target_engine(engine)
         clamped_top_k = max(1, min(int(top_k), 20))
@@ -235,47 +253,78 @@ class DirectorRAGClient:
         if self.token:
             headers["X-Polia-Token"] = self.token
 
+        import time
         url = f"{self.base_url}/api/v1/director/retrieve"
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-                resp = await client.post(url, json=payload, headers=headers)
-                if resp.status_code != 200:
-                    logger.warning("Director RAG HTTP %s from bridge; using empty fallback", resp.status_code)
-                    return empty_rag_result()
-                data = resp.json()
-                if (
-                    isinstance(data, dict)
-                    and resolved_style is not None
-                    and not (data.get("shots") or data.get("grammars"))
-                ):
-                    # Safe client fallback if targeted style has no records in Vector DB yet
-                    fallback_payload = {**payload, "genre": None}
-                    fb_resp = await client.post(url, json=fallback_payload, headers=headers)
-                    if fb_resp.status_code == 200 and isinstance(fb_resp.json(), dict):
-                        data = fb_resp.json()
-        except httpx.TimeoutException:
-            logger.warning("Director RAG timed out after %.2fs; using empty fallback", self.timeout_sec)
-            return empty_rag_result()
-        except httpx.HTTPError as exc:
-            logger.warning("Director RAG connection/HTTP error (%s); using empty fallback", type(exc).__name__)
-            return empty_rag_result()
-        except Exception as exc:
-            logger.warning("Director RAG unexpected error (%s); using empty fallback", type(exc).__name__)
-            return empty_rag_result()
+        t0 = time.perf_counter()
+        data: Any = None
+        last_status = "degraded_error"
+        last_err = ""
+        used_unfiltered_fallback = False
 
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+                    resp = await client.post(url, json=payload, headers=headers)
+                    if resp.status_code != 200:
+                        last_status = f"degraded_http_{resp.status_code}"
+                        last_err = f"HTTP {resp.status_code}: {resp.text[:160]}"
+                        logger.warning("Director RAG HTTP %s from bridge (attempt %d)", resp.status_code, attempt + 1)
+                        continue
+                    data = resp.json()
+                    if (
+                        isinstance(data, dict)
+                        and resolved_style is not None
+                        and not (data.get("shots") or data.get("grammars"))
+                    ):
+                        fallback_payload = {**payload, "genre": None}
+                        fb_resp = await client.post(url, json=fallback_payload, headers=headers)
+                        if fb_resp.status_code == 200 and isinstance(fb_resp.json(), dict):
+                            data = fb_resp.json()
+                            used_unfiltered_fallback = True
+                    break
+            except httpx.TimeoutException:
+                last_status = "degraded_timeout"
+                last_err = f"Timed out after {self.timeout_sec:.1f}s"
+                logger.warning("Director RAG timed out after %.2fs (attempt %d)", self.timeout_sec, attempt + 1)
+            except httpx.HTTPError as exc:
+                last_status = "degraded_offline"
+                last_err = f"{type(exc).__name__}: {exc}"
+                logger.warning("Director RAG connection/HTTP error (%s)", type(exc).__name__)
+                break
+            except Exception as exc:
+                last_status = "degraded_error"
+                last_err = f"{type(exc).__name__}: {exc}"
+                logger.warning("Director RAG unexpected error (%s)", type(exc).__name__)
+                break
+
+        elapsed = (time.perf_counter() - t0) * 1000.0
         if not isinstance(data, dict):
-            return empty_rag_result()
+            return empty_rag_result(
+                status=last_status,
+                error=last_err,
+                style_filter=resolved_style,
+                latency_ms=elapsed,
+            )
 
         shots = data.get("shots") if isinstance(data.get("shots"), list) else []
         grammars = data.get("grammars") if isinstance(data.get("grammars"), list) else []
-        if not shots and not grammars:
-            logger.debug("Director RAG returned empty KB results for query")
-            return empty_rag_result()
-
+        total_hits = len(shots) + len(grammars)
         return {
             "director_context": str(data.get("director_context") or ""),
             "shots": shots,
             "grammars": grammars,
+            "telemetry": {
+                "service": "director_8765",
+                "endpoint": "/api/v1/director/retrieve",
+                "status": "ok" if total_hits > 0 else "empty",
+                "shots_hits": len(shots),
+                "grammars_hits": len(grammars),
+                "hits": total_hits,
+                "style_filter": resolved_style,
+                "unfiltered_fallback": used_unfiltered_fallback,
+                "error": None,
+                "latency_ms": round(elapsed, 2),
+            },
         }
 
     @staticmethod

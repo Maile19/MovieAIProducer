@@ -120,12 +120,12 @@ class Settings(BaseSettings):
     polia_rag_enabled: bool = True
     polia_rag_url: str = "http://127.0.0.1:8765"
     polia_rag_token: str = ""
-    polia_rag_timeout_sec: float = 1.5
+    polia_rag_timeout_sec: float = 8.0
 
     # Polia AI Screenwriter RAG Bridge (Local Port 8766)
     screenwriter_rag_enabled: bool = True
     screenwriter_rag_url: str = "http://127.0.0.1:8766"
-    screenwriter_rag_timeout: float = 1.5
+    screenwriter_rag_timeout: float = 8.0
 
     @property
     def allowed_users_list(self) -> list[str]:

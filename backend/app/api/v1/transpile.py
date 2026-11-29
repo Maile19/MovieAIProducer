@@ -56,6 +56,7 @@ class TranspileRequest(BaseModel):
     is_non_verbal: bool = Field(default=False, description="Whether non-verbal mode is active")
     model: str | None = Field(default=None, description="Model identifier e.g. ag/gemini-3.8-flash for 9Router")
     genre: str | None = Field(default=None, description="Optional cinematic genre for Director RAG")
+    duration_seconds: float | None = Field(default=None, ge=1.0, le=10.0, description="Shot or scene duration in seconds (max 10.0)")
 
 
 def _safe_uuid(raw: str | None) -> uuid.UUID | None:
@@ -217,6 +218,16 @@ async def transpile_prompt(
     if not preset_rules and bible_world.get("negative_prompts"):
         preset_rules = {"negative_prompts": bible_world.get("negative_prompts")}
 
+    resolved_duration = (
+        payload.duration_seconds
+        if "duration_seconds" in fields_set and payload.duration_seconds is not None
+        else (
+            shot.duration_seconds
+            if shot and shot.duration_seconds
+            else (scene.duration_target if scene and scene.duration_target else 10.0)
+        )
+    )
+
     result = await LivePromptTranspiler.transpile_with_rag(
         provider_target=payload.provider_target,
         style_code=style_code,
@@ -249,5 +260,6 @@ async def transpile_prompt(
         slugline=slugline,
         narrative_goal=narrative_goal,
         act_number=scene.act_number if scene else None,
+        duration_seconds=resolved_duration,
     )
     return {"data": result}

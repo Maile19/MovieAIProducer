@@ -1,0 +1,617 @@
+"""Polya AI Director Batch Shot Architect & Forensic Blueprint Linter.
+
+Replaces static SHOT_CAMERA_TEMPLATES / _STYLE_FAMILY_OPTICS_DEFAULTS bypasses
+with sequence-clustered (5-6 scenes/batch) Polya AI Director shot planning
+backed by Port 8765 RAG, 7-Layer DaVinci Obsidian Matrix validation,
+bounded retry/repair (max_retries=2), and shot-granular reference hooks.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import re
+from typing import Any, Awaitable, Callable
+
+from backend.app.domain.blueprint_presets import (
+    BlueprintRuntimeContract,
+    CustomReferenceHook,
+    resolve_blueprint_contract,
+)
+from backend.app.domain.catalog import (
+    ACTING_MATRIX,
+    CAMERA_MATRIX,
+    COMPOSITION_MATRIX,
+    LENS_MATRIX,
+    LIGHTING_MATRIX,
+    SPEED_MATRIX,
+    validate_matrix_code,
+)
+from backend.app.domain.director_rag import DirectorRAGClient
+
+logger = logging.getLogger("polya.director_blueprint")
+
+_VALID_TRANSITIONS = {"J_CUT", "L_CUT", "HARD_CUT", "MATCH_CUT", "NONE"}
+_ALL_CAMS = [c["code"] for c in CAMERA_MATRIX]
+_ALL_LENSES = [l["code"] for l in LENS_MATRIX]
+_ALL_COMPS = [c["code"] for c in COMPOSITION_MATRIX]
+_ALL_LIGHTS = [l["code"] for l in LIGHTING_MATRIX]
+_ALL_ACTS = [a["code"] for a in ACTING_MATRIX]
+_ALL_SPEEDS = [s["code"] for s in SPEED_MATRIX]
+
+_DIRECTOR_BATCH_SYSTEM_PROMPT = """You are Polya AI Director — Chief Cinematographer & Shot Architect for DaVinci Obsidian AI Studio.
+Your mandate is to translate Screenwriter scenes into shot-by-shot 7-Layer DaVinci Obsidian Matrix plans.
+Rules:
+1. Respect the active BlueprintRuntimeContract: use ONLY allowed #Cam, #Lens, #Comp, #Light, #Act, and #Speed codes, and NEVER use forbidden #Cam codes.
+2. Honor the Act's target shot density (auto-split shot count & duration sum matching scene.duration_target exactly).
+3. Enforce editorial continuity: apply J_CUT (negative audio_lead_seconds), L_CUT (positive audio_lead_seconds), MATCH_CUT (visual geometry/motif continuity), or HARD_CUT per transition_rules.
+4. If spoken_dialogue_allowed is false (Non-Verbal mode), emit ZERO spoken words; write expressive [SFX: ...] or [VOCALIZATION: ...] cues only.
+5. Output STRICT valid JSON only. No markdown prose outside JSON."""
+
+
+def _count_spoken_words(text: str | None) -> int:
+    if not text:
+        return 0
+    spoken_only = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", str(text)).strip()
+    words = re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", spoken_only)
+    return len(words)
+
+
+class ForensicBlueprintLinter:
+    """Deterministic pre-persistence linter verifying Screenwriter + Director outputs against contract invariants."""
+
+    @staticmethod
+    def lint_director_batch(
+        scenes: list[dict[str, Any]],
+        scene_plans_by_num: dict[int, list[dict[str, Any]]],
+        contract: BlueprintRuntimeContract,
+        act_number: int,
+    ) -> tuple[list[str], list[str]]:
+        """Return (critical_errors, soft_warnings) for a batch of scenes and shot plans."""
+        critical_errors: list[str] = []
+        soft_warnings: list[str] = []
+
+        dir_cfg = contract.director_matrix_defaults
+        dlg_cfg = contract.screenwriter_config.dialogue_calibration
+        tr_cfg = contract.transition_rules
+        allowed_speeds = set(
+            dir_cfg.speed_progression_by_act.get(str(act_number))
+            or dir_cfg.speed_progression_by_act.get("1")
+            or _ALL_SPEEDS
+        )
+        forbidden_cams = set(dir_cfg.forbidden_cams)
+
+        for sc in scenes:
+            s_num = int(sc["scene_number"])
+            dur_target = float(sc.get("duration_target") or 10.0)
+            shots = scene_plans_by_num.get(s_num) or []
+            if not shots:
+                critical_errors.append(f"Scene {s_num}: missing shot plan from Director.")
+                continue
+
+            total_dur = round(sum(float(sh.get("duration_seconds") or 0.0) for sh in shots), 2)
+            if abs(total_dur - dur_target) > 0.6:
+                critical_errors.append(
+                    f"Scene {s_num}: shot duration sum ({total_dur}s) != scene duration_target ({dur_target}s)."
+                )
+
+            scene_spoken_words = 0
+            has_bridge = False
+            for idx, sh in enumerate(shots, start=1):
+                for layer, key in (
+                    ("cam", "camera_code"),
+                    ("lens", "lens_code"),
+                    ("comp", "comp_code"),
+                    ("light", "light_code"),
+                    ("act", "act_code"),
+                    ("speed", "speed_code"),
+                ):
+                    raw_val = sh.get(key)
+                    try:
+                        canon = validate_matrix_code(layer, str(raw_val or ""))
+                    except ValueError:
+                        canon = None
+                    if not canon:
+                        critical_errors.append(
+                            f"Scene {s_num} Shot {idx}: invalid {key} '{raw_val}'."
+                        )
+
+                cam = str(sh.get("camera_code") or "").strip()
+                if cam in forbidden_cams:
+                    critical_errors.append(
+                        f"Scene {s_num} Shot {idx}: camera_code {cam} is forbidden by preset '{contract.preset_id}'."
+                    )
+
+                spd = str(sh.get("speed_code") or "").strip()
+                if spd and spd not in allowed_speeds:
+                    soft_warnings.append(
+                        f"Scene {s_num} Shot {idx}: speed {spd} outside Act {act_number} progression {sorted(allowed_speeds)}."
+                    )
+
+                trans = str(sh.get("transition_type") or "NONE").strip().upper()
+                if trans not in _VALID_TRANSITIONS:
+                    critical_errors.append(
+                        f"Scene {s_num} Shot {idx}: invalid transition_type '{trans}'."
+                    )
+                elif trans != "NONE":
+                    has_bridge = True
+
+                dlg = sh.get("dialogue")
+                wc = _count_spoken_words(dlg)
+                scene_spoken_words += wc
+                if not dlg_cfg.spoken_dialogue_allowed and wc > 0:
+                    critical_errors.append(
+                        f"Scene {s_num} Shot {idx}: spoken words ({wc}w) violate non-verbal preset lock."
+                    )
+
+            if dlg_cfg.spoken_dialogue_allowed and scene_spoken_words > 0:
+                max_allowed = max(4, int(math.ceil(dur_target * dlg_cfg.wps_max)) + 2)
+                if scene_spoken_words > max_allowed:
+                    soft_warnings.append(
+                        f"Scene {s_num}: spoken words ({scene_spoken_words}w) exceed {dlg_cfg.wps_max:.1f} WPS envelope ({max_allowed}w)."
+                    )
+                if tr_cfg.dialogue_carry_over and not has_bridge:
+                    soft_warnings.append(
+                        f"Scene {s_num}: spoken dialogue present without J_CUT/L_CUT/MATCH_CUT bridge."
+                    )
+
+        return critical_errors, soft_warnings
+
+
+class PolyaDirectorBlueprintEngine:
+    """Sequence-clustered Polya AI Director shot planner with bounded retry/repair."""
+
+    BATCH_SIZE = 5
+    MAX_RETRIES = 2
+
+    def __init__(
+        self,
+        llm_caller: Callable[[list[dict[str, str]], bool], Awaitable[dict[str, Any]]] | None = None,
+    ):
+        self._llm_caller = llm_caller
+
+    async def _invoke_llm(self, messages: list[dict[str, str]]) -> dict[str, Any]:
+        if self._llm_caller is not None:
+            return await self._llm_caller(messages, True)
+        from backend.app.domain.screenwriter import PolyaScreenwriterEngine
+        engine = PolyaScreenwriterEngine()
+        return await engine._call_llm(messages, retry_on_parse_error=True)
+
+    @staticmethod
+    def _expected_shots_for_scene(
+        scene: dict[str, Any],
+        contract: BlueprintRuntimeContract,
+        act_number: int,
+        auto_split_shots: bool,
+        legacy_preset_data: dict[str, Any] | None = None,
+    ) -> list[float]:
+        dur = min(10.0, max(1.0, float(scene.get("duration_target") or 10.0)))
+        if not auto_split_shots:
+            return [round(dur, 1)]
+
+        # Respect explicit legacy cold-open 2-shot structure when legacy preset is active
+        if legacy_preset_data:
+            legacy_co = (legacy_preset_data.get("storyboard_defaults") or {}).get("cold_open_30s") or {}
+            if legacy_co.get("enabled") and int(scene["scene_number"]) in (1, 2, 3) and dur <= 10.0:
+                return [5.0, 5.0]
+
+        policy = contract.director_matrix_defaults.shot_split_policy
+        target_cnt = int(policy.shots_per_scene_by_act.get(str(act_number), 2))
+        if dur <= 5.0:
+            cnt = 1
+        elif dur <= 10.0:
+            cnt = min(max(1, target_cnt), 3)
+        else:
+            cnt = min(max(1, target_cnt), 3)
+
+        if cnt == 1:
+            return [round(dur, 1)]
+        per = round(dur / cnt, 1)
+        durations = [per] * cnt
+        diff = round(dur - sum(durations), 1)
+        durations[-1] = round(durations[-1] + diff, 1)
+        return durations
+
+    @staticmethod
+    def _split_dialogue_across_shots(dialogue: str, shot_count: int) -> list[str | None]:
+        raw = (dialogue or "").strip()
+        if not raw:
+            return [None] * shot_count
+        if shot_count <= 1:
+            return [raw]
+        clauses = [c.strip() for c in re.split(r"(?<=[.!?;,])\s+", raw) if c.strip()]
+        if len(clauses) >= shot_count:
+            chunks = clauses[: shot_count - 1] + [" ".join(clauses[shot_count - 1 :])]
+            return chunks
+        return [raw] + [None] * (shot_count - 1)
+
+    @staticmethod
+    def _apply_reference_hooks(
+        shots: list[dict[str, Any]],
+        hook: CustomReferenceHook | None,
+    ) -> list[dict[str, Any]]:
+        if not hook or not shots:
+            return shots
+        prim_layers = dict(shots[0].get("fg_bg_layers") or {})
+        if hook.scene_preview_bg:
+            prim_layers["preview_url"] = hook.scene_preview_bg.strip()
+            prim_layers["preview_provider"] = "blueprint_hook"
+        elif hook.background_url_or_env_code:
+            val = hook.background_url_or_env_code.strip()
+            if val.startswith("#Env") or val.startswith("#ENV"):
+                prim_layers["environment_code"] = val
+            else:
+                prim_layers["preview_url"] = val
+                prim_layers["preview_provider"] = "blueprint_hook"
+        if hook.director_note:
+            prim_layers["director_reference_note"] = hook.director_note.strip()
+        shots[0]["fg_bg_layers"] = prim_layers
+
+        for sh in shots:
+            s_key = str(sh.get("shot_number"))
+            bg_val = hook.shot_backgrounds.get(s_key)
+            if bg_val:
+                layers = dict(sh.get("fg_bg_layers") or {})
+                layers["custom_background"] = bg_val.strip()
+                layers["background_source"] = "custom"
+                sh["fg_bg_layers"] = layers
+        return shots
+
+    @classmethod
+    def _deterministic_schema_repair(
+        cls,
+        scenes: list[dict[str, Any]],
+        raw_plans: dict[int, list[dict[str, Any]]],
+        contract: BlueprintRuntimeContract,
+        act_number: int,
+        auto_split_shots: bool,
+        rag_shots: list[dict[str, Any]],
+        hooks_by_scene: dict[int, CustomReferenceHook],
+        legacy_preset_data: dict[str, Any] | None = None,
+    ) -> dict[int, list[dict[str, Any]]]:
+        """Coerce any missing or invalid Director fields strictly to the active preset contract."""
+        dir_cfg = contract.director_matrix_defaults
+        tr_cfg = contract.transition_rules
+        dlg_cfg = contract.screenwriter_config.dialogue_calibration
+
+        allowed_cams = [c for c in dir_cfg.allowed_cams if c not in dir_cfg.forbidden_cams] or _ALL_CAMS[:4]
+        allowed_lenses = dir_cfg.allowed_lenses or _ALL_LENSES[:2]
+        allowed_comps = dir_cfg.allowed_comps or _ALL_COMPS[:2]
+        allowed_lights = dir_cfg.allowed_lights or _ALL_LIGHTS[:2]
+        allowed_acts = dir_cfg.allowed_acts or _ALL_ACTS[:2]
+        allowed_speeds = (
+            dir_cfg.speed_progression_by_act.get(str(act_number))
+            or dir_cfg.speed_progression_by_act.get("1")
+            or ["#Speed 03"]
+        )
+
+        # Optional legacy cinematography_matrix fallback (for backward compatibility with legacy kids seed)
+        legacy_raw_touch = (
+            (legacy_preset_data or {})
+            .get("bible_blueprint", {})
+            .get("style_parameters", {})
+            .get("cinematography_matrix", {})
+            .get("raw_authentic_touch", {})
+        )
+
+        rag_matrix_pool: list[dict[str, str]] = [
+            s.get("matrix_codes") or {}
+            for s in rag_shots
+            if isinstance(s, dict) and isinstance(s.get("matrix_codes"), dict)
+        ]
+
+        repaired: dict[int, list[dict[str, Any]]] = {}
+        for sc in scenes:
+            s_num = int(sc["scene_number"])
+            shot_durs = cls._expected_shots_for_scene(
+                sc, contract, act_number, auto_split_shots, legacy_preset_data=legacy_preset_data
+            )
+            dlg_parts = cls._split_dialogue_across_shots(str(sc.get("dialogue") or ""), len(shot_durs))
+            cand_list = raw_plans.get(s_num) or []
+
+            built_shots: list[dict[str, Any]] = []
+            for idx, dur_sec in enumerate(shot_durs):
+                cand = cand_list[idx] if idx < len(cand_list) and isinstance(cand_list[idx], dict) else {}
+                rag_mc = rag_matrix_pool[(s_num + idx) % len(rag_matrix_pool)] if rag_matrix_pool else {}
+
+                def _pick(layer: str, key: str, allowed: list[str], fallback_idx: int) -> str:
+                    for src in (cand.get(key), rag_mc.get(key)):
+                        if src:
+                            try:
+                                c = validate_matrix_code(layer, str(src))
+                                if c and (layer != "cam" or c not in dir_cfg.forbidden_cams):
+                                    return c
+                            except ValueError:
+                                pass
+                    return allowed[fallback_idx % len(allowed)]
+
+                cam_code = _pick("cam", "camera_code", allowed_cams, s_num + idx)
+                lens_code = _pick("lens", "lens_code", allowed_lenses, s_num + idx)
+                comp_code = _pick("comp", "comp_code", allowed_comps, idx)
+                light_code = _pick("light", "light_code", allowed_lights, act_number + idx)
+                act_code = _pick("act", "act_code", allowed_acts, s_num + idx)
+                speed_code = _pick("speed", "speed_code", allowed_speeds, idx)
+
+                # Legacy kids cold-open cinematography_matrix alignment if legacy seed is used
+                if legacy_raw_touch and s_num in (1, 2, 3):
+                    hook_cams = legacy_raw_touch.get("hook_cameras") or []
+                    react_cam = legacy_raw_touch.get("reaction_camera") or {}
+                    if s_num == 1 and idx < len(hook_cams) and hook_cams[idx].get("code"):
+                        cam_code = hook_cams[idx]["code"]
+                    elif s_num == 2 and idx == 0 and react_cam.get("code"):
+                        cam_code = react_cam["code"]
+
+                raw_trans = str(cand.get("transition_type") or "").strip().upper()
+                if raw_trans not in _VALID_TRANSITIONS or raw_trans == "NONE":
+                    if s_num in (3,) and idx == len(shot_durs) - 1 and legacy_raw_touch:
+                        raw_trans = "L_CUT"
+                    elif idx == 0:
+                        raw_trans = tr_cfg.primary_transition
+                    elif idx == len(shot_durs) - 1:
+                        raw_trans = tr_cfg.secondary_transition
+                    else:
+                        raw_trans = "HARD_CUT"
+
+                lead_sec = cand.get("audio_lead_seconds")
+                if lead_sec is None:
+                    if raw_trans == "J_CUT":
+                        lead_sec = tr_cfg.j_cut_offset_sec
+                    elif raw_trans == "L_CUT":
+                        lead_sec = tr_cfg.l_cut_offset_sec
+                    else:
+                        lead_sec = 0.0
+
+                shot_dlg = cand.get("dialogue") if cand.get("dialogue") is not None else dlg_parts[idx]
+                if not dlg_cfg.spoken_dialogue_allowed:
+                    if not shot_dlg or _count_spoken_words(shot_dlg) > 0:
+                        beat_words = " ".join(str(sc.get("narrative_goal") or "kinetic action").split()[:8])
+                        shot_dlg = f"[SFX: Physical pantomime foley — {beat_words}]"
+                elif shot_dlg is None and (not any(dlg_parts) or (legacy_raw_touch and s_num in (1, 2, 3))):
+                    beat_words = " ".join(str(sc.get("narrative_goal") or "SCENE").split()[:6])
+                    shot_dlg = f"[SFX: Atmospheric audio bridge — {beat_words}]"
+
+                layers: dict[str, Any] = {
+                    "audio_lead_seconds": float(lead_sec),
+                    "transition_policy": raw_trans,
+                }
+                if cand.get("visual_motif_cue") or sc.get("visual_motif_cue"):
+                    layers["visual_motif_cue"] = str(cand.get("visual_motif_cue") or sc.get("visual_motif_cue"))
+
+                built_shots.append({
+                    "shot_number": idx + 1,
+                    "duration_seconds": dur_sec,
+                    "camera_code": cam_code,
+                    "lens_code": lens_code,
+                    "comp_code": comp_code,
+                    "light_code": light_code,
+                    "act_code": act_code,
+                    "speed_code": speed_code,
+                    "dialogue": shot_dlg,
+                    "transition_type": raw_trans,
+                    "fg_bg_layers": layers,
+                })
+
+            repaired[s_num] = cls._apply_reference_hooks(built_shots, hooks_by_scene.get(s_num))
+        return repaired
+
+    async def plan_act_shots(
+        self,
+        *,
+        scenes: list[dict[str, Any]],
+        act_number: int,
+        contract: BlueprintRuntimeContract | None = None,
+        auto_split_shots: bool = True,
+        style_code: str | None = None,
+        legacy_preset_data: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Plan full 7-Layer DaVinci Matrix shots for all scenes in an Act via sequence-cluster batches."""
+        eff_contract = contract or resolve_blueprint_contract(
+            preset_id="mythic_freytag_saga",
+            total_scenes=max(50, len(scenes) * 4),
+            project_style_code=style_code,
+        )
+        eff_style = style_code or eff_contract.director_matrix_defaults.default_style_code
+
+        hooks_by_scene: dict[int, CustomReferenceHook] = {
+            h.scene_number: h for h in (eff_contract.user_overrides.custom_reference_hooks or [])
+        }
+
+        all_shots_by_scene: dict[int, list[dict[str, Any]]] = {}
+        rag_telemetry: list[dict[str, Any]] = []
+        soft_warnings: list[str] = []
+        repaired_scenes: list[int] = []
+        batches_executed = 0
+
+        for start_idx in range(0, len(scenes), self.BATCH_SIZE):
+            batch = scenes[start_idx : start_idx + self.BATCH_SIZE]
+            batches_executed += 1
+
+            beat_summary = " | ".join(
+                f"Sc{sc['scene_number']}: {sc.get('slugline', '')} - {str(sc.get('narrative_goal', ''))[:90]}"
+                for sc in batch
+            )
+            rag_res = await DirectorRAGClient.retrieve(
+                scene_beat=beat_summary,
+                style_code=eff_style,
+                engine="veo",
+                top_k=6,
+            )
+            if isinstance(rag_res.get("telemetry"), dict):
+                rag_telemetry.append({
+                    **rag_res["telemetry"],
+                    "batch_scenes": [int(s["scene_number"]) for s in batch],
+                })
+
+            rag_shots = rag_res.get("shots") or []
+            rag_context_str = DirectorRAGClient.format_act_context(rag_res)
+
+            scene_specs_lines: list[str] = []
+            for sc in batch:
+                s_num = int(sc["scene_number"])
+                shot_durs = self._expected_shots_for_scene(
+                    sc, eff_contract, act_number, auto_split_shots, legacy_preset_data=legacy_preset_data
+                )
+                hook = hooks_by_scene.get(s_num)
+                hook_str = f" | REF_HOOK: {hook.model_dump(mode='json')}" if hook else ""
+                scene_specs_lines.append(
+                    f"- Scene {s_num} (duration={sc.get('duration_target', 10.0)}s, required_shots={len(shot_durs)} {shot_durs}): "
+                    f"{sc.get('slugline')} | Goal: {sc.get('narrative_goal')} | Dialogue: {sc.get('dialogue', '')} "
+                    f"| Intent: {sc.get('transition_intent', '')}{hook_str}"
+                )
+
+            dir_cfg = eff_contract.director_matrix_defaults
+            tr_cfg = eff_contract.transition_rules
+            dlg_cfg = eff_contract.screenwriter_config.dialogue_calibration
+            act_speeds = dir_cfg.speed_progression_by_act.get(str(act_number), ["#Speed 03"])
+
+            base_prompt = (
+                f"POLYA AI DIRECTOR BATCH SHOT ARCHITECTURE (Act {act_number} | Preset: {eff_contract.name})\n"
+                f"Active #Style: {eff_style}\n"
+                f"Allowed #Cam: {dir_cfg.allowed_cams}\n"
+                f"FORBIDDEN #Cam: {dir_cfg.forbidden_cams}\n"
+                f"Allowed #Lens: {dir_cfg.allowed_lenses} | Allowed #Comp: {dir_cfg.allowed_comps}\n"
+                f"Allowed #Light: {dir_cfg.allowed_lights} | Allowed #Act: {dir_cfg.allowed_acts}\n"
+                f"Act {act_number} #Speed Progression: {act_speeds}\n"
+                f"Transition Grammar: primary={tr_cfg.primary_transition}, secondary={tr_cfg.secondary_transition}, "
+                f"j_cut_offset={tr_cfg.j_cut_offset_sec}s, l_cut_offset={tr_cfg.l_cut_offset_sec}s, "
+                f"match_cut_policy={tr_cfg.match_cut_policy}, motif={tr_cfg.recurring_motif_mandate}\n"
+                f"Non-Verbal Lock: spoken_dialogue_allowed={dlg_cfg.spoken_dialogue_allowed}\n\n"
+                f"[PORT 8765 DIRECTOR RAG GRAMMAR]\n{rag_context_str or 'No RAG grammar hits; adhere strictly to allowed matrices.'}\n\n"
+                f"SCENES IN BATCH:\n" + "\n".join(scene_specs_lines) + "\n\n"
+                "Return STRICT valid JSON:\n"
+                "{\n"
+                '  "scene_plans": [\n'
+                "    {\n"
+                '      "scene_number": 1,\n'
+                '      "shots": [\n'
+                "        {\n"
+                '          "shot_number": 1, "duration_seconds": 5.0,\n'
+                '          "camera_code": "#Cam 04", "lens_code": "#Lens 02", "comp_code": "#Comp 01",\n'
+                '          "light_code": "#Light 03", "act_code": "#Act 01", "speed_code": "#Speed 03",\n'
+                '          "dialogue": "...", "transition_type": "J_CUT|L_CUT|HARD_CUT|MATCH_CUT|NONE",\n'
+                '          "audio_lead_seconds": -1.2, "visual_motif_cue": "..."\n'
+                "        }\n"
+                "      ]\n"
+                "    }\n"
+                "  ]\n"
+                "}"
+            )
+
+            messages = [
+                {"role": "system", "content": _DIRECTOR_BATCH_SYSTEM_PROMPT},
+                {"role": "user", "content": base_prompt},
+            ]
+
+            parsed_plans: dict[int, list[dict[str, Any]]] = {}
+            batch_crit: list[str] = []
+            batch_warn: list[str] = []
+            used_repair = False
+
+            for attempt in range(self.MAX_RETRIES + 1):
+                try:
+                    llm_out = await self._invoke_llm(messages)
+                except Exception as exc:
+                    logger.warning("Director batch LLM call failed (attempt %d): %s", attempt + 1, exc)
+                    llm_out = {}
+
+                raw_list = llm_out.get("scene_plans") if isinstance(llm_out, dict) else None
+                parsed_plans = {}
+                if isinstance(raw_list, list):
+                    for sp in raw_list:
+                        if isinstance(sp, dict) and sp.get("scene_number") is not None:
+                            try:
+                                sn = int(sp["scene_number"])
+                                if isinstance(sp.get("shots"), list):
+                                    parsed_plans[sn] = [x for x in sp["shots"] if isinstance(x, dict)]
+                            except (ValueError, TypeError):
+                                continue
+
+                batch_crit, batch_warn = ForensicBlueprintLinter.lint_director_batch(
+                    batch, parsed_plans, eff_contract, act_number
+                )
+                if not batch_crit:
+                    break
+
+                if attempt < self.MAX_RETRIES:
+                    messages.append({"role": "assistant", "content": str(llm_out)[:1200]})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Forensic Linter detected critical violations in your shot plan:\n- "
+                            + "\n- ".join(batch_crit[:10])
+                            + "\nFix ALL violations immediately and return valid JSON with 'scene_plans'."
+                        ),
+                    })
+
+            if batch_crit or len(parsed_plans) < len(batch):
+                used_repair = True
+                repaired_scenes.extend(int(s["scene_number"]) for s in batch)
+                if batch_crit:
+                    soft_warnings.append(
+                        f"Batch {[int(s['scene_number']) for s in batch]} applied deterministic schema repair after max_retries={self.MAX_RETRIES}: {batch_crit[0]}"
+                    )
+                finalized_batch = self._deterministic_schema_repair(
+                    batch,
+                    parsed_plans,
+                    eff_contract,
+                    act_number,
+                    auto_split_shots,
+                    rag_shots,
+                    hooks_by_scene,
+                    legacy_preset_data=legacy_preset_data,
+                )
+            else:
+                finalized_batch = {}
+                for sc in batch:
+                    s_num = int(sc["scene_number"])
+                    shots_norm: list[dict[str, Any]] = []
+                    for idx, sh in enumerate(parsed_plans[s_num], start=1):
+                        trans = str(sh.get("transition_type") or eff_contract.transition_rules.primary_transition).strip().upper()
+                        lead = sh.get("audio_lead_seconds")
+                        if lead is None:
+                            lead = (
+                                eff_contract.transition_rules.j_cut_offset_sec
+                                if trans == "J_CUT"
+                                else (eff_contract.transition_rules.l_cut_offset_sec if trans == "L_CUT" else 0.0)
+                            )
+                        layers = {
+                            "audio_lead_seconds": float(lead),
+                            "transition_policy": trans,
+                        }
+                        if sh.get("visual_motif_cue") or sc.get("visual_motif_cue"):
+                            layers["visual_motif_cue"] = str(sh.get("visual_motif_cue") or sc.get("visual_motif_cue"))
+                        shots_norm.append({
+                            "shot_number": idx,
+                            "duration_seconds": min(10.0, float(sh.get("duration_seconds") or 5.0)),
+                            "camera_code": validate_matrix_code("cam", str(sh.get("camera_code"))) or dir_cfg.allowed_cams[0],
+                            "lens_code": validate_matrix_code("lens", str(sh.get("lens_code"))) or dir_cfg.allowed_lenses[0],
+                            "comp_code": validate_matrix_code("comp", str(sh.get("comp_code"))) or dir_cfg.allowed_comps[0],
+                            "light_code": validate_matrix_code("light", str(sh.get("light_code"))) or dir_cfg.allowed_lights[0],
+                            "act_code": validate_matrix_code("act", str(sh.get("act_code"))) or dir_cfg.allowed_acts[0],
+                            "speed_code": validate_matrix_code("speed", str(sh.get("speed_code"))) or act_speeds[0],
+                            "dialogue": sh.get("dialogue"),
+                            "transition_type": trans,
+                            "fg_bg_layers": layers,
+                        })
+                    finalized_batch[s_num] = self._apply_reference_hooks(shots_norm, hooks_by_scene.get(s_num))
+                if batch_warn:
+                    soft_warnings.extend(batch_warn)
+
+            all_shots_by_scene.update(finalized_batch)
+            if used_repair:
+                # Re-run linter post-repair so telemetry reflects final clean status
+                post_crit, post_warn = ForensicBlueprintLinter.lint_director_batch(
+                    batch, finalized_batch, eff_contract, act_number
+                )
+                if post_crit:
+                    soft_warnings.extend(post_crit)
+                if post_warn:
+                    soft_warnings.extend(post_warn)
+
+        return {
+            "shots_by_scene": all_shots_by_scene,
+            "batches_executed": batches_executed,
+            "repaired_scenes": repaired_scenes,
+            "soft_warnings": soft_warnings,
+            "rag_telemetry": rag_telemetry,
+        }

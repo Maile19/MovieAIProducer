@@ -58,6 +58,7 @@ from backend.app.domain.screenwriter import (
     get_style_family,
     sanitize_negative_prompts_for_style,
 )
+from backend.app.services.character_bank_sync import sync_character_to_bank_async
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, check_socks5_health, get_cached_socks5_health
 from backend.app.infrastructure.database.models.flow import FlowAccountModel, FlowImageJobModel, FlowSettingModel
 from backend.app.infrastructure.database.models.project import (
@@ -1095,6 +1096,14 @@ async def generate_rules_invariants_endpoint(
     }
 
 
+async def _safe_sync_character_to_bank(session: AsyncSession, character_id: Any) -> None:
+    """Best-effort auto-sync of a character with generated visuals into the Global Character Bank."""
+    try:
+        await sync_character_to_bank_async(session, character_id, commit=True)
+    except Exception as exc:
+        logger.warning("character_bank_auto_sync_failed character_id=%s error=%s", character_id, exc)
+
+
 # Character & State Management endpoints
 
 
@@ -1139,6 +1148,7 @@ async def list_characters(
                 "action_image_url": c.action_image_url,
                 "expression_image_url": c.expression_image_url,
                 "dna_seed": seed_val,
+                "imported_from_bank_id": str(c.imported_from_bank_id) if getattr(c, "imported_from_bank_id", None) else None,
                 "sheet_metadata": meta,
                 "states": [
                     {
@@ -1287,6 +1297,8 @@ async def create_character(
     session.add(char)
     await session.commit()
     await session.refresh(char)
+    if char.closeup_image_url or char.front_image_url or char.expression_image_url:
+        await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "data": {
@@ -1796,6 +1808,7 @@ async def update_character_endpoint(
 
     await session.commit()
     await session.refresh(char)
+    await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "status": "success",
@@ -1869,6 +1882,7 @@ async def create_character_state(
     session.add(state)
     await session.commit()
     await session.refresh(state)
+    await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "data": {
@@ -2141,6 +2155,7 @@ async def update_character_state(
 
     await session.commit()
     await session.refresh(state)
+    await _safe_sync_character_to_bank(session, c_uuid)
 
     return {
         "data": {
@@ -2230,6 +2245,7 @@ async def delete_character_state(
 
     await session.delete(state)
     await session.commit()
+    await _safe_sync_character_to_bank(session, c_uuid)
 
     return {
         "status": "success",
@@ -3946,6 +3962,7 @@ async def _save_uploaded_state_image(
     await session.commit()
     await session.refresh(char)
     await session.refresh(target_state)
+    await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "status": "completed",
@@ -4258,6 +4275,7 @@ async def upload_character_sheet(
 
     await session.commit()
     await session.refresh(char)
+    await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "status": "completed",
@@ -4610,6 +4628,7 @@ async def generate_character_asset(
         flag_modified(char, "sheet_metadata")
 
     await session.commit()
+    await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "status": "completed",
@@ -4764,6 +4783,7 @@ async def attach_character_job_result(
         flag_modified(char, "sheet_metadata")
 
     await session.commit()
+    await _safe_sync_character_to_bank(session, char.id)
     return {
         "status": "success",
         "message": "Image successfully linked and saved to Persistent SQLite Storage",
@@ -5780,6 +5800,7 @@ async def upscale_character_asset_2k(
     char.sheet_metadata = meta
     flag_modified(char, "sheet_metadata")
     await session.commit()
+    await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "status": "completed",
@@ -5862,6 +5883,7 @@ async def _revert_character_asset_impl(
     char.sheet_metadata = meta
     flag_modified(char, "sheet_metadata")
     await session.commit()
+    await _safe_sync_character_to_bank(session, char.id)
 
     return {
         "status": "reverted",

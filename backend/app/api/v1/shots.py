@@ -15,10 +15,29 @@ from backend.app.infrastructure.database.models.story import SceneModel, ShotMod
 
 router = APIRouter(tags=["Cinematography Shots"])
 
+VALID_SHOT_STATUSES = {"PLANNED", "COMPILED", "GENERATING", "APPROVED", "COMPLETED"}
+
+
+def _parse_uuid(raw_id: str, label: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(raw_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid {label} UUID")
+
+
+def _normalize_shot_status(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().upper()
+    if not normalized or normalized not in VALID_SHOT_STATUSES:
+        allowed = ", ".join(sorted(VALID_SHOT_STATUSES))
+        raise ValueError(f"Invalid shot status '{value}'. Allowed values: {allowed}")
+    return normalized
+
 
 class ShotCreateRequest(BaseModel):
     shot_number: int = Field(default=1, description="Sequential shot order in scene")
-    duration_seconds: float = Field(default=5.0, ge=1.0, le=60.0, description="Duration in seconds (e.g. 5.0, 10.0, 15.0)")
+    duration_seconds: float = Field(default=5.0, ge=1.0, le=10.0, description="Duration in seconds (e.g. 5.0, 10.0; max 10.0)")
     camera_code: str = Field(default="#Cam 01", description="#Cam 01 to #Cam 34")
     lens_code: str = Field(default="#Lens 01", description="#Lens 01 to #Lens 06")
     comp_code: str = Field(default="#Comp 01", description="#Comp 01 to #Comp 08")
@@ -50,10 +69,15 @@ class ShotCreateRequest(BaseModel):
     def _validate_shot_matrix_codes(cls, value: str | None, info: ValidationInfo) -> str | None:
         return validate_matrix_code(info.field_name or "", value)
 
+    @field_validator("status")
+    @classmethod
+    def _validate_create_status(cls, value: str) -> str:
+        return _normalize_shot_status(value) or "PLANNED"
+
 
 class ShotUpdateRequest(BaseModel):
     shot_number: int | None = None
-    duration_seconds: float | None = Field(default=None, ge=1.0, le=60.0)
+    duration_seconds: float | None = Field(default=None, ge=1.0, le=10.0)
     camera_code: str | None = None
     lens_code: str | None = None
     comp_code: str | None = None
@@ -86,6 +110,11 @@ class ShotUpdateRequest(BaseModel):
     def _validate_shot_update_matrix_codes(cls, value: str | None, info: ValidationInfo) -> str | None:
         return validate_matrix_code(info.field_name or "", value)
 
+    @field_validator("status")
+    @classmethod
+    def _validate_update_status(cls, value: str | None) -> str | None:
+        return _normalize_shot_status(value)
+
 
 class SetCustomBackgroundRequest(BaseModel):
     custom_background: str = Field(..., min_length=1, description="URL or local path of custom background")
@@ -100,7 +129,7 @@ async def list_scene_shots(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Retrieve all shots sequenced within a scene."""
-    s_uuid = uuid.UUID(scene_id)
+    s_uuid = _parse_uuid(scene_id, "scene")
     stmt = select(ShotModel).where(ShotModel.scene_id == s_uuid).order_by(ShotModel.shot_number.asc())
     shots = (await session.execute(stmt)).scalars().all()
 
@@ -156,7 +185,7 @@ async def create_shot(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Append a new cinematographic shot to the scene."""
-    s_uuid = uuid.UUID(scene_id)
+    s_uuid = _parse_uuid(scene_id, "scene")
     scene_stmt = select(SceneModel).where(SceneModel.id == s_uuid)
     scene = (await session.execute(scene_stmt)).scalar_one_or_none()
     if not scene:
@@ -218,7 +247,7 @@ async def get_shot(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Retrieve shot details."""
-    s_uuid = uuid.UUID(shot_id)
+    s_uuid = _parse_uuid(shot_id, "shot")
     stmt = select(ShotModel).where(ShotModel.id == s_uuid)
     shot = (await session.execute(stmt)).scalar_one_or_none()
     if not shot:
@@ -254,7 +283,7 @@ async def update_shot(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Update shot matrix codes or dialogue."""
-    s_uuid = uuid.UUID(shot_id)
+    s_uuid = _parse_uuid(shot_id, "shot")
     stmt = select(ShotModel).where(ShotModel.id == s_uuid)
     shot = (await session.execute(stmt)).scalar_one_or_none()
     if not shot:
@@ -331,7 +360,7 @@ async def reset_shot_background_override(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Reset shot background override back to auto-inherit from Scene level."""
-    s_uuid = uuid.UUID(shot_id)
+    s_uuid = _parse_uuid(shot_id, "shot")
     stmt = select(ShotModel).where(ShotModel.id == s_uuid)
     shot = (await session.execute(stmt)).scalar_one_or_none()
     if not shot:
@@ -361,7 +390,7 @@ async def set_shot_custom_background(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Set custom background override for this specific shot."""
-    s_uuid = uuid.UUID(shot_id)
+    s_uuid = _parse_uuid(shot_id, "shot")
     stmt = select(ShotModel).where(ShotModel.id == s_uuid)
     shot = (await session.execute(stmt)).scalar_one_or_none()
     if not shot:
@@ -390,7 +419,7 @@ async def delete_shot(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Delete a shot."""
-    s_uuid = uuid.UUID(shot_id)
+    s_uuid = _parse_uuid(shot_id, "shot")
     stmt = select(ShotModel).where(ShotModel.id == s_uuid)
     shot = (await session.execute(stmt)).scalar_one_or_none()
     if not shot:

@@ -117,6 +117,7 @@ class LivePromptTranspiler:
         color_grade_emulation: str = "",
         slugline: str = "",
         narrative_goal: str = "",
+        duration_seconds: float | None = None,
     ) -> dict[str, Any]:
         target = provider_target.lower().strip()
 
@@ -420,6 +421,12 @@ class LivePromptTranspiler:
             j_offset = None
             l_offset = None
 
+        resolved_duration = (
+            round(min(10.0, max(1.0, float(duration_seconds))), 2)
+            if duration_seconds is not None
+            else 10.0
+        )
+
         if target in ("comfyui", "sd35", "sd35_large", "huggingface", "sd35_large_hf"):
             engine_params = {"cfg_scale": 5.5 if "sd35" in target else 6.5, "steps": 28, "sampler": "dpmpp_2m"}
         elif target in ("flux", "flux_dev", "flux_schnell"):
@@ -427,7 +434,7 @@ class LivePromptTranspiler:
         elif target in ("9router", "nine_router", "9router_ai", "gemini_image", "multimodel"):
             engine_params = {"model": model or "ag/gemini-3.8-flash", "aspect_ratio": aspect_ratio}
         else:
-            engine_params = {"fps": 24, "duration_seconds": 5.0, "aspect_ratio": aspect_ratio}
+            engine_params = {"fps": 24, "duration_seconds": resolved_duration, "aspect_ratio": aspect_ratio}
 
         prompt_tokens_est = max(1, round(len(positive.split()) * 1.35))
 
@@ -503,6 +510,7 @@ class LivePromptTranspiler:
         slugline: str = "",
         narrative_goal: str = "",
         act_number: int | None = None,
+        duration_seconds: float | None = None,
     ) -> dict[str, Any]:
         """Compile prompt deterministically then enrich with Dual-RAG (8765 Director + 8766 Screenwriter)."""
         base = LivePromptTranspiler.transpile(
@@ -535,6 +543,7 @@ class LivePromptTranspiler:
             color_grade_emulation=color_grade_emulation,
             slugline=slugline,
             narrative_goal=narrative_goal,
+            duration_seconds=duration_seconds,
         )
 
         beat_parts = [p.strip() for p in (slugline, narrative_goal, action_description, env_dna) if p and p.strip()]
@@ -634,6 +643,7 @@ class LivePromptTranspiler:
                 color_grade_emulation=color_grade_emulation,
                 slugline=slugline,
                 narrative_goal=narrative_goal,
+                duration_seconds=duration_seconds,
             )
             eng_pos = eng_res["positive_prompt"]
             if sw_cues_text:

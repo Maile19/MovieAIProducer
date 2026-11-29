@@ -5,11 +5,13 @@ from backend.app.api.v1.audio import router as audio_router
 from backend.app.api.v1.auth import router as auth_router
 from backend.app.api.v1.bible import router as bible_router
 from backend.app.api.v1.catalog import router as catalog_router
+from backend.app.api.v1.character_bank import router as character_bank_router
 from backend.app.api.v1.export import router as export_router
 from backend.app.api.v1.presets import router as presets_router
 from backend.app.api.v1.previews import router as previews_router
 from backend.app.api.v1.projects import router as projects_router
 from backend.app.api.v1.qc import router as qc_router
+from backend.app.api.v1.render_batches import router as render_batches_router
 from backend.app.api.v1.scenes import router as scenes_router
 from backend.app.api.v1.shots import router as shots_router
 from backend.app.api.v1.transpile import router as transpile_router
@@ -24,6 +26,7 @@ v1_router.include_router(projects_router)
 v1_router.include_router(render_settings_router)
 v1_router.include_router(presets_router)
 v1_router.include_router(bible_router)
+v1_router.include_router(character_bank_router)
 v1_router.include_router(look_dev_router)
 v1_router.include_router(scenes_router)
 v1_router.include_router(shots_router)
@@ -33,6 +36,7 @@ v1_router.include_router(qc_router)
 v1_router.include_router(export_router)
 v1_router.include_router(audio_router)
 v1_router.include_router(previews_router)
+v1_router.include_router(render_batches_router)
 v1_router.include_router(flow_router)
 v1_router.include_router(hermes_nova_router)
 

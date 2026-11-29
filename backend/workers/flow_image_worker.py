@@ -14,6 +14,7 @@ Features:
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
 import io
@@ -38,10 +39,20 @@ from PIL import Image, ImageChops, ImageStat
 from playwright.sync_api import BrowserContext, Page, sync_playwright
 
 from backend.app.core.anchor_optimizer import get_optimized_anchor_path
+from backend.app.core.media_cleanup import safe_delete_old_media_file_sqlite
 from backend.app.core.proxy_health import (
     DEFAULT_SOCKS5_URL,
     check_socks5_health,
     get_cached_socks5_health,
+)
+from backend.app.infrastructure.database.engine import (
+    is_sqlite_locked_error,
+    run_sqlite_immediate_tx,
+)
+from backend.app.services.character_bank_sync import sync_character_to_bank_sqlite
+from backend.app.services.scene_batch_orchestrator import (
+    compile_and_enqueue_batch_target_sync,
+    resolve_batch_target_reference_paths_sync,
 )
 
 logging.basicConfig(
@@ -64,33 +75,149 @@ DEFAULT_MAX_CONCURRENT_BROWSERS = 2
 _LAUNCH_LOCK = threading.Lock()
 _LAST_LAUNCH_TIME = 0.0
 
-# Thread-safe per-job failed account tracking for multi-account failover
+# Thread-safe per-job failed account tracking (SQLite-backed + in-memory cache for test compatibility)
 _FAILED_ACCOUNTS_LOCK = threading.Lock()
 _FAILED_ACCOUNTS_BY_JOB: dict[str, set[int]] = {}
 _FAILED_ACCOUNT_ORDER_BY_JOB: dict[str, list[int]] = {}
+_BATCH_TRANSITION_LOCK = threading.Lock()
+
+# Thread-safe in-process tracking of job IDs actively executing on live worker threads
+_ACTIVE_PROCESSING_JOBS_LOCK = threading.Lock()
+ACTIVE_PROCESSING_JOB_IDS: set[str] = set()
 
 
-def record_failed_account_for_job(job_id: str, account_id: int) -> list[int]:
-    """Record an account_id that failed for job_id and return ordered tried account IDs."""
+def register_active_processing_job(job_id: str) -> None:
+    """Register job_id as actively executing in-process."""
+    with _ACTIVE_PROCESSING_JOBS_LOCK:
+        ACTIVE_PROCESSING_JOB_IDS.add(str(job_id))
+
+
+def unregister_active_processing_job(job_id: str) -> None:
+    """Unregister job_id when in-process execution finishes or aborts."""
+    with _ACTIVE_PROCESSING_JOBS_LOCK:
+        ACTIVE_PROCESSING_JOB_IDS.discard(str(job_id))
+
+
+def get_active_processing_job_ids() -> set[str]:
+    """Return a snapshot of job IDs actively executing in-process."""
+    with _ACTIVE_PROCESSING_JOBS_LOCK:
+        return set(ACTIVE_PROCESSING_JOB_IDS)
+
+
+@contextmanager
+def track_active_processing_job(job_id: str):
+    """Context manager marking job_id as actively processing in-process for the execution block."""
+    register_active_processing_job(job_id)
+    try:
+        yield
+    finally:
+        unregister_active_processing_job(job_id)
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
+
+
+def _get_table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
+    if not _table_exists(conn, table_name):
+        return set()
+    return {c[1] for c in conn.execute(f"PRAGMA table_info({table_name})").fetchall()}
+
+
+def _read_db_failed_accounts(conn: sqlite3.Connection, job_id: str) -> list[int]:
+    if "failed_account_ids" not in _get_table_columns(conn, "flow_image_jobs"):
+        return []
+    row = conn.execute(
+        "SELECT failed_account_ids FROM flow_image_jobs WHERE id = ?",
+        (str(job_id),),
+    ).fetchone()
+    if not row:
+        return []
+    raw = row[0] if not isinstance(row, sqlite3.Row) else row["failed_account_ids"]
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else list(raw)
+        return [int(x) for x in parsed if x is not None]
+    except Exception:
+        return []
+
+
+def record_failed_account_for_job(
+    job_id: str,
+    account_id: int,
+    conn: sqlite3.Connection | None = None,
+) -> list[int]:
+    """Record an account_id that failed for job_id in SQLite + memory and return ordered tried account IDs."""
+    key = str(job_id)
+    acc_int = int(account_id)
+    with _FAILED_ACCOUNTS_LOCK:
+        order_list = list(_FAILED_ACCOUNT_ORDER_BY_JOB.get(key, []))
+        if conn is not None:
+            for db_acc in _read_db_failed_accounts(conn, key):
+                if db_acc not in order_list:
+                    order_list.append(db_acc)
+        if acc_int not in order_list:
+            order_list.append(acc_int)
+        _FAILED_ACCOUNT_ORDER_BY_JOB[key] = list(order_list)
+        _FAILED_ACCOUNTS_BY_JOB[key] = set(order_list)
+
+    if conn is not None and "failed_account_ids" in _get_table_columns(conn, "flow_image_jobs"):
+        try:
+            run_sqlite_immediate_tx(
+                conn,
+                lambda c: c.execute(
+                    "UPDATE flow_image_jobs SET failed_account_ids = ? WHERE id = ?",
+                    (json.dumps(order_list), key),
+                ),
+            )
+        except Exception as exc:
+            logger.warning(f"[Failover] Gagal menyimpan failed_account_ids ke SQLite untuk job {key}: {exc}")
+
+    return list(order_list)
+
+
+def get_failed_accounts_for_job(
+    job_id: str,
+    conn: sqlite3.Connection | None = None,
+) -> set[int]:
+    """Return account IDs that already failed for job_id (merged from SQLite and memory)."""
     key = str(job_id)
     with _FAILED_ACCOUNTS_LOCK:
-        failed_set = _FAILED_ACCOUNTS_BY_JOB.setdefault(key, set())
-        order_list = _FAILED_ACCOUNT_ORDER_BY_JOB.setdefault(key, [])
-        if account_id not in failed_set:
-            failed_set.add(account_id)
-            order_list.append(account_id)
-        return list(order_list)
+        result = set(_FAILED_ACCOUNTS_BY_JOB.get(key, ()))
+    if conn is not None:
+        db_list = _read_db_failed_accounts(conn, key)
+        if db_list:
+            result.update(db_list)
+            with _FAILED_ACCOUNTS_LOCK:
+                order_list = list(_FAILED_ACCOUNT_ORDER_BY_JOB.get(key, []))
+                for db_acc in db_list:
+                    if db_acc not in order_list:
+                        order_list.append(db_acc)
+                _FAILED_ACCOUNT_ORDER_BY_JOB[key] = order_list
+                _FAILED_ACCOUNTS_BY_JOB[key] = set(order_list)
+    return result
 
 
-def get_failed_accounts_for_job(job_id: str) -> set[int]:
-    """Return a snapshot copy of account IDs that already failed for job_id."""
+def get_failed_account_order_for_job(
+    job_id: str,
+    conn: sqlite3.Connection | None = None,
+) -> list[int]:
+    """Return ordered list of account IDs that already failed for job_id."""
     key = str(job_id)
+    get_failed_accounts_for_job(key, conn=conn)
     with _FAILED_ACCOUNTS_LOCK:
-        return set(_FAILED_ACCOUNTS_BY_JOB.get(key, ()))
+        if key in _FAILED_ACCOUNT_ORDER_BY_JOB:
+            return list(_FAILED_ACCOUNT_ORDER_BY_JOB[key])
+        return sorted(_FAILED_ACCOUNTS_BY_JOB.get(key, ()))
 
 
 def clear_failed_accounts_for_job(job_id: str) -> None:
-    """Remove per-job failover tracking entry once job reaches terminal state."""
+    """Remove per-job in-memory failover tracking entry once job reaches terminal state."""
     key = str(job_id)
     with _FAILED_ACCOUNTS_LOCK:
         _FAILED_ACCOUNTS_BY_JOB.pop(key, None)
@@ -189,12 +316,76 @@ class ProxyOfflineError(Exception):
     pass
 
 
+class RateLimitError(Exception):
+    """Raised when Google Flow returns a rate-limit / quota indicator."""
+    pass
+
+
+def ensure_worker_sqlite_schema(conn: sqlite3.Connection) -> None:
+    """Idempotently ensure batch table and late-added flow_image_jobs columns exist on SQLite."""
+    def _migrate(tx_conn: sqlite3.Connection) -> None:
+        tx_conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS scene_render_batches (
+                id CHAR(36) NOT NULL PRIMARY KEY,
+                project_id CHAR(36) NOT NULL,
+                status VARCHAR(20) NOT NULL DEFAULT 'running',
+                provider VARCHAR(32) NOT NULL DEFAULT 'google_flow',
+                overwrite BOOLEAN NOT NULL DEFAULT 1,
+                delete_old_files BOOLEAN NOT NULL DEFAULT 1,
+                total_scenes INTEGER NOT NULL DEFAULT 0,
+                completed_scenes INTEGER NOT NULL DEFAULT 0,
+                total_shots INTEGER NOT NULL DEFAULT 0,
+                completed_shots INTEGER NOT NULL DEFAULT 0,
+                failed_shots INTEGER NOT NULL DEFAULT 0,
+                current_scene_index INTEGER NOT NULL DEFAULT 0,
+                current_scene_id CHAR(36),
+                current_scene_number INTEGER,
+                current_shot_index INTEGER NOT NULL DEFAULT 0,
+                current_shot_id CHAR(36),
+                current_shot_number INTEGER,
+                active_flow_job_id CHAR(36),
+                last_error TEXT,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL,
+                completed_at DATETIME
+            )
+            """
+        )
+        tx_conn.execute(
+            "CREATE INDEX IF NOT EXISTS ix_scene_render_batches_project_id ON scene_render_batches (project_id)"
+        )
+        batch_cols = _get_table_columns(tx_conn, "scene_render_batches")
+        if batch_cols and "failed_shots" not in batch_cols:
+            tx_conn.execute(
+                "ALTER TABLE scene_render_batches ADD COLUMN failed_shots INTEGER NOT NULL DEFAULT 0"
+            )
+        cols = _get_table_columns(tx_conn, "flow_image_jobs")
+        if cols:
+            if "failed_account_ids" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN failed_account_ids JSON NOT NULL DEFAULT '[]'")
+            if "batch_id" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN batch_id CHAR(36)")
+                tx_conn.execute("CREATE INDEX IF NOT EXISTS ix_flow_image_jobs_batch_id ON flow_image_jobs (batch_id)")
+            if "depends_on_job_id" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN depends_on_job_id CHAR(36)")
+                tx_conn.execute(
+                    "CREATE INDEX IF NOT EXISTS ix_flow_image_jobs_depends_on_job_id ON flow_image_jobs (depends_on_job_id)"
+                )
+            if "ignore_existing_preview" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN ignore_existing_preview BOOLEAN NOT NULL DEFAULT 0")
+            if "delete_old_file" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN delete_old_file BOOLEAN NOT NULL DEFAULT 0")
+
+    run_sqlite_immediate_tx(conn, _migrate)
+
+
 def get_db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH), timeout=20.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute("PRAGMA busy_timeout=10000;")
+    conn.execute("PRAGMA busy_timeout=15000;")
     return conn
 
 
@@ -215,21 +406,24 @@ def get_flow_settings(conn: sqlite3.Connection) -> dict[str, str]:
 
 def reset_daily_counts_if_needed(conn: sqlite3.Connection):
     today_wib = datetime.now(WIB_TZ).strftime("%Y-%m-%d")
-    with conn:
-        conn.execute(
+    run_sqlite_immediate_tx(
+        conn,
+        lambda c: c.execute(
             """
             UPDATE flow_accounts
             SET daily_count = 0, last_reset_date = ?
             WHERE last_reset_date != ?
             """,
             (today_wib, today_wib),
-        )
+        ),
+    )
 
 
 def auto_recover_cooldown_accounts(conn: sqlite3.Connection):
     now_utc = datetime.now(timezone.utc).isoformat()
-    with conn:
-        conn.execute(
+    run_sqlite_immediate_tx(
+        conn,
+        lambda c: c.execute(
             """
             UPDATE flow_accounts
             SET status = 'active', cooldown_until = NULL, consecutive_failures = 0
@@ -238,14 +432,16 @@ def auto_recover_cooldown_accounts(conn: sqlite3.Connection):
               AND cooldown_until <= ?
             """,
             (now_utc,),
-        )
+        ),
+    )
 
 
 def recover_all_busy_accounts_on_startup(conn: sqlite3.Connection):
     """Reset all accounts marked 'busy' to 'active' on worker startup (no active browser)."""
     now_utc = datetime.now(timezone.utc).isoformat()
-    with conn:
-        cursor = conn.cursor()
+
+    def _tx(c: sqlite3.Connection) -> tuple[int, int]:
+        cursor = c.cursor()
         cursor.execute(
             """
             UPDATE flow_accounts
@@ -254,7 +450,7 @@ def recover_all_busy_accounts_on_startup(conn: sqlite3.Connection):
             """,
             (now_utc,),
         )
-        acc_count = cursor.rowcount
+        acc_cnt = cursor.rowcount
         cursor.execute(
             """
             UPDATE flow_image_jobs
@@ -262,7 +458,10 @@ def recover_all_busy_accounts_on_startup(conn: sqlite3.Connection):
             WHERE status = 'processing'
             """
         )
-        job_count = cursor.rowcount
+        job_cnt = cursor.rowcount
+        return acc_cnt, job_cnt
+
+    acc_count, job_count = run_sqlite_immediate_tx(conn, _tx)
     logger.info(
         f"Startup Recovery: {acc_count} akun 'busy' di-reset ke 'active', "
         f"{job_count} job 'processing' dikembalikan ke 'queued'."
@@ -273,8 +472,9 @@ def cleanup_stale_busy_accounts(conn: sqlite3.Connection, stale_threshold_minute
     """Recover accounts stuck in 'busy' status for longer than threshold without active progress."""
     now_utc = datetime.now(timezone.utc)
     cutoff = (now_utc - timedelta(minutes=stale_threshold_minutes)).isoformat()
-    with conn:
-        cursor = conn.cursor()
+
+    def _tx(c: sqlite3.Connection) -> int:
+        cursor = c.cursor()
         cursor.execute(
             """
             UPDATE flow_accounts
@@ -284,25 +484,93 @@ def cleanup_stale_busy_accounts(conn: sqlite3.Connection, stale_threshold_minute
             """,
             (now_utc.isoformat(), cutoff),
         )
-        if cursor.rowcount > 0:
-            logger.warning(
-                f"Cleanup Stale Busy: Membebaskan {cursor.rowcount} akun 'busy' stale (> {stale_threshold_minutes}m)."
-            )
+        return cursor.rowcount
+
+    cleaned = run_sqlite_immediate_tx(conn, _tx)
+    if cleaned > 0:
+        logger.warning(
+            f"Cleanup Stale Busy: Membebaskan {cleaned} akun 'busy' stale (> {stale_threshold_minutes}m)."
+        )
+
+
+def requeue_stale_processing_jobs(
+    conn: sqlite3.Connection,
+    stale_threshold_minutes: int = 10,
+) -> int:
+    """Atomically requeue stale 'processing' jobs not actively tracked by live worker threads."""
+    now_utc = datetime.now(timezone.utc)
+    cutoff_dt = now_utc - timedelta(minutes=stale_threshold_minutes)
+    cutoff_iso = cutoff_dt.isoformat()
+
+    def _requeue_tx(tx_conn: sqlite3.Connection) -> int:
+        active_ids = get_active_processing_job_ids()
+        cursor = tx_conn.cursor()
+        cursor.execute(
+            """
+            SELECT id, started_at
+            FROM flow_image_jobs
+            WHERE status = 'processing'
+              AND started_at IS NOT NULL
+            """
+        )
+        stale_ids: list[str] = []
+        for row in cursor.fetchall():
+            jid = str(row["id"])
+            if jid in active_ids:
+                continue
+            started_raw = row["started_at"]
+            if not started_raw:
+                continue
+            try:
+                started_dt = datetime.fromisoformat(str(started_raw).replace("Z", "+00:00"))
+                if started_dt.tzinfo is None:
+                    started_dt = started_dt.replace(tzinfo=timezone.utc)
+                is_stale = started_dt <= cutoff_dt
+            except Exception:
+                is_stale = str(started_raw) <= cutoff_iso
+            if is_stale:
+                stale_ids.append(jid)
+
+        if not stale_ids:
+            return 0
+
+        placeholders = ",".join("?" for _ in stale_ids)
+        cursor.execute(
+            f"""
+            UPDATE flow_image_jobs
+            SET status = 'queued',
+                assigned_account_id = NULL,
+                started_at = NULL
+            WHERE id IN ({placeholders})
+              AND status = 'processing'
+            """,
+            tuple(stale_ids),
+        )
+        return cursor.rowcount
+
+    requeued = run_sqlite_immediate_tx(conn, _requeue_tx)
+    if requeued > 0:
+        logger.warning(
+            f"Requeue Stale Processing: Mengembalikan {requeued} job 'processing' stale (> {stale_threshold_minutes}m) ke 'queued'."
+        )
+    return requeued
 
 
 def touch_account_busy_timestamp(conn: sqlite3.Connection, account_id: int) -> None:
     """Refresh flow_accounts.updated_at between Phase 1 and Phase 2 to prevent stale-busy reclamation."""
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
-        with conn:
-            conn.execute(
+        run_sqlite_immediate_tx(
+            conn,
+            lambda c: c.execute(
                 """
                 UPDATE flow_accounts
                 SET updated_at = ?
                 WHERE id = ? AND status = 'busy'
                 """,
                 (now_iso, account_id),
-            )
+            ),
+        )
     except Exception:
         pass
 
@@ -324,13 +592,13 @@ def _finalize_unrecoverable_queued_job(
     if viable_ids:
         return
 
-    with _FAILED_ACCOUNTS_LOCK:
-        order_list = list(_FAILED_ACCOUNT_ORDER_BY_JOB.get(job_id, sorted(failed_accounts)))
+    order_list = get_failed_account_order_for_job(job_id, conn=conn)
     tried_str = ", ".join(f"Akun #{aid}" for aid in order_list) if order_list else "tidak ada akun aktif"
     prev_err = (job["error_message"] if "error_message" in job.keys() else None) or "Tidak ada akun Google Flow aktif yang tersisa."
     final_err = f"Gagal di semua akun Google Flow yang dicoba ({tried_str}): {prev_err}"
     update_job_status(conn, job_id, "failed", error_message=final_err)
     clear_failed_accounts_for_job(job_id)
+    advance_render_batch_on_job_terminal(conn, job_id, "failed", final_err)
     logger.error(f"[FailoverExhausted] Job {job_id} tidak memiliki sisa akun aktif; ditandai failed ({tried_str}).")
 
 
@@ -344,7 +612,7 @@ def claim_next_job_and_lock_account(
         SELECT * FROM flow_image_jobs
         WHERE status = 'queued'
         ORDER BY created_at ASC
-        LIMIT 20
+        LIMIT 100
         """
     )
     jobs = cursor.fetchall()
@@ -365,7 +633,7 @@ def claim_next_job_and_lock_account(
 
     for job in jobs:
         job_id = str(job["id"])
-        failed_accounts = get_failed_accounts_for_job(job_id)
+        failed_accounts = get_failed_accounts_for_job(job_id, conn=conn)
         pref_id = job["preferred_account_id"] if "preferred_account_id" in job.keys() else None
         candidate_accounts = [
             a for a in active_accounts
@@ -386,15 +654,15 @@ def claim_next_job_and_lock_account(
                 continue
 
             try:
-                with conn:
-                    cursor.execute("SELECT status FROM flow_accounts WHERE id = ?", (acc_id,))
-                    row = cursor.fetchone()
+                def _claim_tx(tx_conn: sqlite3.Connection) -> str:
+                    tx_cur = tx_conn.cursor()
+                    tx_cur.execute("SELECT status FROM flow_accounts WHERE id = ?", (acc_id,))
+                    row = tx_cur.fetchone()
                     if not row or row["status"] != "active":
-                        lock.release()
-                        continue
+                        return "account_unavailable"
 
                     now_iso = datetime.now(timezone.utc).isoformat()
-                    cursor.execute(
+                    tx_cur.execute(
                         """
                         UPDATE flow_image_jobs
                         SET status = 'processing', assigned_account_id = ?, started_at = ?
@@ -402,11 +670,10 @@ def claim_next_job_and_lock_account(
                         """,
                         (acc_id, now_iso, job["id"]),
                     )
-                    if cursor.rowcount == 0:
-                        lock.release()
-                        continue
+                    if tx_cur.rowcount == 0:
+                        return "job_already_claimed"
 
-                    cursor.execute(
+                    tx_cur.execute(
                         """
                         UPDATE flow_accounts
                         SET status = 'busy', updated_at = ?
@@ -414,6 +681,15 @@ def claim_next_job_and_lock_account(
                         """,
                         (now_iso, acc_id),
                     )
+                    return "claimed"
+
+                outcome = run_sqlite_immediate_tx(conn, _claim_tx)
+                if outcome == "account_unavailable":
+                    lock.release()
+                    continue
+                if outcome == "job_already_claimed":
+                    lock.release()
+                    break
 
                 logger.info(
                     f"[AtomicClaim] Job {job['id']} assigned to Akun #{acc_id} "
@@ -437,8 +713,8 @@ def claim_job_for_specific_account(
     """Atomically claim the next queued job eligible for a currently held warm account.
     Enforces strict character isolation and excludes jobs that already failed on account_id.
     """
-    cursor = conn.cursor()
-    with conn:
+    def _warm_claim_tx(tx_conn: sqlite3.Connection) -> sqlite3.Row | None:
+        cursor = tx_conn.cursor()
         if character_id:
             cursor.execute(
                 """
@@ -447,7 +723,7 @@ def claim_job_for_specific_account(
                   AND (preferred_account_id IS NULL OR preferred_account_id = ?)
                   AND character_id = ?
                 ORDER BY created_at ASC
-                LIMIT 10
+                LIMIT 50
                 """,
                 (account_id, character_id),
             )
@@ -458,14 +734,14 @@ def claim_job_for_specific_account(
                 WHERE status = 'queued'
                   AND (preferred_account_id IS NULL OR preferred_account_id = ?)
                 ORDER BY created_at ASC
-                LIMIT 10
+                LIMIT 50
                 """,
                 (account_id,),
             )
         jobs = cursor.fetchall()
         for job in jobs:
             job_id = str(job["id"])
-            if account_id in get_failed_accounts_for_job(job_id):
+            if account_id in get_failed_accounts_for_job(job_id, conn=tx_conn):
                 continue
 
             now_iso = datetime.now(timezone.utc).isoformat()
@@ -490,7 +766,45 @@ def claim_job_for_specific_account(
                     f"[WarmClaim] Job {job['id']} (char={job['character_id']}) claimed by warm Akun #{account_id}."
                 )
                 return job
-    return None
+        return None
+
+    return run_sqlite_immediate_tx(conn, _warm_claim_tx)
+
+
+def release_unstarted_claimed_job(conn: sqlite3.Connection, job_id: str) -> bool:
+    """Release a claimed 'processing' job back to 'queued' if execution did not start."""
+    def _release_tx(tx_conn: sqlite3.Connection) -> bool:
+        cursor = tx_conn.cursor()
+        cursor.execute(
+            """
+            UPDATE flow_image_jobs
+            SET status = 'queued',
+                assigned_account_id = NULL,
+                started_at = NULL
+            WHERE id = ? AND status = 'processing'
+            """,
+            (str(job_id),),
+        )
+        return cursor.rowcount > 0
+
+    released = run_sqlite_immediate_tx(conn, _release_tx)
+    if released:
+        logger.info(f"[ReleaseUnstarted] Job {job_id} dikembalikan dari 'processing' ke 'queued'.")
+    return released
+
+
+def claim_warm_subsequent_job(
+    conn: sqlite3.Connection,
+    account_id: int,
+    *,
+    warm_batch_count: int,
+    max_batch_size: int,
+    character_id: str | None = None,
+) -> sqlite3.Row | None:
+    """Claim a subsequent warm-session job only when warm_batch_count < max_batch_size."""
+    if warm_batch_count >= max_batch_size:
+        return None
+    return claim_job_for_specific_account(conn, account_id, character_id=character_id)
 
 
 def has_queued_jobs_for_other_accounts(
@@ -504,7 +818,7 @@ def has_queued_jobs_for_other_accounts(
         """
         SELECT id, preferred_account_id, character_id FROM flow_image_jobs
         WHERE status = 'queued'
-        LIMIT 20
+        LIMIT 100
         """
     )
     for row in cursor.fetchall():
@@ -515,7 +829,7 @@ def has_queued_jobs_for_other_accounts(
             return True
         if current_character_id and job_char != current_character_id:
             return True
-        if current_account_id in get_failed_accounts_for_job(job_id):
+        if current_account_id in get_failed_accounts_for_job(job_id, conn=conn):
             return True
         if not current_character_id and pref_id is None:
             return True
@@ -534,9 +848,9 @@ def mark_account_status(
     if status == "cooldown":
         cooldown_until = (now_utc + timedelta(minutes=cooldown_minutes)).isoformat()
 
-    with conn:
+    def _mark_tx(tx_conn: sqlite3.Connection) -> None:
         if status == "cooldown":
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE flow_accounts
                 SET status = ?, cooldown_until = ?, last_error = ?, updated_at = ?
@@ -545,7 +859,7 @@ def mark_account_status(
                 (status, cooldown_until, last_error, now_utc.isoformat(), account_id),
             )
         elif status == "need_relogin":
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE flow_accounts
                 SET status = ?, last_error = ?, updated_at = ?
@@ -554,7 +868,7 @@ def mark_account_status(
                 (status, last_error, now_utc.isoformat(), account_id),
             )
         else:
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE flow_accounts
                 SET status = ?, updated_at = ?
@@ -562,6 +876,8 @@ def mark_account_status(
                 """,
                 (status, now_utc.isoformat(), account_id),
             )
+
+    run_sqlite_immediate_tx(conn, _mark_tx)
 
 
 def normalize_asset_slot(slot: str | None) -> str:
@@ -620,20 +936,52 @@ def save_flow_image_jpeg(raw_image: bytes, dest_path: Path, quality: int = 95) -
     return dims
 
 
+def _maybe_mark_scene_completed_if_all_shots_rendered(conn: sqlite3.Connection, scene_id: str | None) -> None:
+    """Update scenes.status = 'COMPLETED' if scenes.status exists and all shots in the scene have preview_url."""
+    if not scene_id:
+        return
+    scene_cols = _get_table_columns(conn, "scenes")
+    if "status" not in scene_cols:
+        return
+    shot_rows = conn.execute(
+        "SELECT fg_bg_layers FROM shots WHERE scene_id = ?",
+        (scene_id,),
+    ).fetchall()
+    if not shot_rows:
+        return
+    for row in shot_rows:
+        raw_layers = row[0] if not isinstance(row, sqlite3.Row) else row["fg_bg_layers"]
+        layers = {}
+        if raw_layers:
+            try:
+                layers = json.loads(raw_layers) if isinstance(raw_layers, str) else dict(raw_layers)
+            except Exception:
+                layers = {}
+        if not str(layers.get("preview_url") or "").strip():
+            return
+    conn.execute("UPDATE scenes SET status = 'COMPLETED' WHERE id = ?", (scene_id,))
+
+
 def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str):
     """Atomically auto-attach completed Google Flow image result to character, state, or scene shot in SQLite."""
-    try:
+    def _attach_tx(tx_conn: sqlite3.Connection) -> None:
         # Introspect columns to support both full production schema and isolated test schemas
-        cols = [c[1] for c in conn.execute("PRAGMA table_info(flow_image_jobs)").fetchall()]
+        cols = _get_table_columns(tx_conn, "flow_image_jobs")
         has_scene_id = "scene_id" in cols
         has_shot_id = "shot_id" in cols
+        has_batch_id = "batch_id" in cols
+        has_delete_old = "delete_old_file" in cols
         select_clause = "character_id, asset_slot, target_type, state_id, prompt, reference_image_paths, aspect_ratio"
         if has_scene_id:
             select_clause += ", scene_id"
         if has_shot_id:
             select_clause += ", shot_id"
+        if has_batch_id:
+            select_clause += ", batch_id"
+        if has_delete_old:
+            select_clause += ", delete_old_file"
 
-        row = conn.execute(
+        row = tx_conn.execute(
             f"SELECT {select_clause} FROM flow_image_jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
@@ -659,16 +1007,30 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
         if has_scene_id:
             idx += 1
         direct_shot_id = str(row[idx]) if has_shot_id and len(row) > idx and row[idx] else None
+        if has_shot_id:
+            idx += 1
+        batch_id = str(row[idx]) if has_batch_id and len(row) > idx and row[idx] else None
+        if has_batch_id:
+            idx += 1
+        delete_old_file = bool(row[idx]) if has_delete_old and len(row) > idx and row[idx] is not None else False
+
+        if batch_id and not delete_old_file and _table_exists(tx_conn, "scene_render_batches"):
+            b_row = tx_conn.execute(
+                "SELECT delete_old_files FROM scene_render_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if b_row is not None:
+                delete_old_file = bool(b_row[0])
 
         if target_type == "state" and state_id:
-            cur = conn.execute(
+            cur = tx_conn.execute(
                 "UPDATE character_states SET image_url = ? WHERE id = ?",
                 (image_url, state_id),
             )
             parent_char_id = char_id
             if not parent_char_id:
                 try:
-                    st_row = conn.execute(
+                    st_row = tx_conn.execute(
                         "SELECT character_id FROM character_states WHERE id = ?",
                         (state_id,),
                     ).fetchone()
@@ -679,7 +1041,7 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
 
             if parent_char_id:
                 try:
-                    char_row = conn.execute(
+                    char_row = tx_conn.execute(
                         "SELECT sheet_metadata, dna_seed FROM characters WHERE id = ?",
                         (parent_char_id,),
                     ).fetchone()
@@ -705,15 +1067,24 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                             "rendered_at": now_iso,
                             "status": "completed",
                         }
-                        conn.execute(
+                        tx_conn.execute(
                             "UPDATE characters SET sheet_metadata = ? WHERE id = ?",
                             (json.dumps(existing_meta), parent_char_id),
                         )
                 except Exception as meta_exc:
+                    if is_sqlite_locked_error(meta_exc):
+                        raise
                     logger.warning(f"[AutoAttach] State sheet_metadata merge warning for state={state_id}: {meta_exc}")
 
             if cur.rowcount > 0:
                 logger.info(f"[AutoAttach] Attached {job_id} -> character_state={state_id} (is_2k={is_2k_flag})")
+                if parent_char_id:
+                    try:
+                        sync_character_to_bank_sqlite(tx_conn, parent_char_id)
+                    except Exception as bank_exc:
+                        if is_sqlite_locked_error(bank_exc):
+                            raise
+                        logger.warning(f"[AutoAttach] CharacterBank sync warning for char={parent_char_id}: {bank_exc}")
             else:
                 logger.warning(f"[AutoAttach] CharacterState {state_id} not found for job {job_id}")
             return
@@ -732,7 +1103,7 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
             }
             target_col = col_map.get(slot_key, "front_image_url")
 
-            char_row = conn.execute(
+            char_row = tx_conn.execute(
                 "SELECT sheet_metadata, dna_seed FROM characters WHERE id = ?",
                 (char_id,),
             ).fetchone()
@@ -765,30 +1136,38 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 "status": "completed",
             }
 
-            cur = conn.execute(
+            cur = tx_conn.execute(
                 f"UPDATE characters SET {target_col} = ?, sheet_metadata = ? WHERE id = ?",
                 (image_url, json.dumps(existing_meta), char_id),
             )
             if cur.rowcount > 0:
                 logger.info(f"[AutoAttach] Attached {job_id} -> character={char_id} slot={slot_key} (col={target_col}, is_2k={is_2k_flag})")
+                try:
+                    sync_character_to_bank_sqlite(tx_conn, char_id)
+                except Exception as bank_exc:
+                    if is_sqlite_locked_error(bank_exc):
+                        raise
+                    logger.warning(f"[AutoAttach] CharacterBank sync warning for char={char_id}: {bank_exc}")
             else:
                 logger.warning(f"[AutoAttach] Zero rows updated for character {char_id}")
             return
 
         if direct_shot_id:
-            shot_row = conn.execute(
-                "SELECT id, fg_bg_layers FROM shots WHERE id = ?",
+            shot_row = tx_conn.execute(
+                "SELECT id, scene_id, fg_bg_layers FROM shots WHERE id = ?",
                 (direct_shot_id,),
             ).fetchone()
             if shot_row:
                 s_id = str(shot_row[0])
-                raw_layers = shot_row[1]
+                shot_scene_id = str(shot_row[1]) if shot_row[1] else scene_id
+                raw_layers = shot_row[2]
                 existing_layers = {}
                 if raw_layers:
                     try:
                         existing_layers = json.loads(raw_layers) if isinstance(raw_layers, str) else dict(raw_layers)
                     except Exception:
                         existing_layers = {}
+                old_preview_url = existing_layers.get("preview_url")
                 existing_layers["preview_url"] = image_url
                 existing_layers["preview_provider"] = "google_flow"
                 existing_layers["job_id"] = job_id
@@ -796,15 +1175,23 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 existing_layers["preview_height"] = actual_h
                 existing_layers["is_2k"] = is_2k_flag
                 existing_layers["updated_at"] = now_iso
-                conn.execute(
+                tx_conn.execute(
                     "UPDATE shots SET fg_bg_layers = ? WHERE id = ?",
                     (json.dumps(existing_layers), s_id),
+                )
+                if not batch_id:
+                    _maybe_mark_scene_completed_if_all_shots_rendered(tx_conn, shot_scene_id)
+                safe_delete_old_media_file_sqlite(
+                    tx_conn,
+                    old_preview_url,
+                    image_url,
+                    delete_old_file=delete_old_file,
                 )
                 logger.info(f"[AutoAttach] Attached {job_id} -> direct shot={s_id} (is_2k={is_2k_flag})")
                 return
 
         if scene_id:
-            shot_row = conn.execute(
+            shot_row = tx_conn.execute(
                 "SELECT id, fg_bg_layers FROM shots WHERE scene_id = ? ORDER BY shot_number ASC LIMIT 1",
                 (scene_id,),
             ).fetchone()
@@ -819,6 +1206,7 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                     except Exception:
                         existing_layers = {}
 
+                old_preview_url = existing_layers.get("preview_url")
                 # Non-destructive JSON merge: retain old keys, only add/update preview fields
                 existing_layers["preview_url"] = image_url
                 existing_layers["preview_provider"] = "google_flow"
@@ -828,18 +1216,26 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 existing_layers["is_2k"] = is_2k_flag
                 existing_layers["updated_at"] = now_iso
 
-                cur = conn.execute(
+                cur = tx_conn.execute(
                     "UPDATE shots SET fg_bg_layers = ? WHERE id = ?",
                     (json.dumps(existing_layers), shot_id),
                 )
                 if cur.rowcount > 0:
+                    if not batch_id:
+                        _maybe_mark_scene_completed_if_all_shots_rendered(tx_conn, scene_id)
+                    safe_delete_old_media_file_sqlite(
+                        tx_conn,
+                        old_preview_url,
+                        image_url,
+                        delete_old_file=delete_old_file,
+                    )
                     logger.info(f"[AutoAttach] Attached {job_id} -> scene={scene_id} shot={shot_id} (is_2k={is_2k_flag})")
                 else:
                     logger.warning(f"[AutoAttach] Zero rows updated for shot {shot_id} in scene {scene_id}")
             else:
                 # If scene has no shots yet, create shot #1
-                s_row = conn.execute("SELECT duration_target FROM scenes WHERE id = ?", (scene_id,)).fetchone()
-                dur = float(s_row[0]) if (s_row and s_row[0]) else 5.0
+                s_row = tx_conn.execute("SELECT duration_target FROM scenes WHERE id = ?", (scene_id,)).fetchone()
+                dur = min(10.0, float(s_row[0])) if (s_row and s_row[0]) else 10.0
                 new_shot_id = str(uuid.uuid4())
                 layers = {
                     "preview_url": image_url,
@@ -850,7 +1246,7 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                     "is_2k": is_2k_flag,
                     "updated_at": now_iso,
                 }
-                conn.execute(
+                tx_conn.execute(
                     """
                     INSERT INTO shots (
                         id, scene_id, shot_number, duration_seconds, camera_code, lens_code,
@@ -859,9 +1255,16 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                     """,
                     (new_shot_id, scene_id, dur, json.dumps(layers), now_iso),
                 )
+                if not batch_id:
+                    _maybe_mark_scene_completed_if_all_shots_rendered(tx_conn, scene_id)
                 logger.info(f"[AutoAttach] Created shot #1 and attached {job_id} -> scene={scene_id} shot={new_shot_id} (is_2k={is_2k_flag})")
             return
+
+    try:
+        run_sqlite_immediate_tx(conn, _attach_tx)
     except Exception as exc:
+        if is_sqlite_locked_error(exc):
+            raise
         logger.error(f"[AutoAttach] Failed to auto-attach job {job_id}: {exc}", exc_info=True)
 
 
@@ -877,8 +1280,9 @@ def update_job_status(
     increment_retry: bool = False,
 ):
     now_utc = datetime.now(timezone.utc).isoformat()
-    with conn:
-        cursor = conn.cursor()
+
+    def _update_tx(tx_conn: sqlite3.Connection) -> None:
+        cursor = tx_conn.cursor()
         cursor.execute("SELECT status FROM flow_image_jobs WHERE id = ?", (job_id,))
         curr = cursor.fetchone()
         if curr and curr["status"] == "cancelled":
@@ -886,7 +1290,7 @@ def update_job_status(
             return
 
         if status == "completed":
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE flow_image_jobs
                 SET status = ?, output_filename = ?, image_url = ?, completed_at = ?
@@ -894,9 +1298,9 @@ def update_job_status(
                 """,
                 (status, output_filename, image_url, now_utc, job_id),
             )
-            auto_attach_job_result(conn, job_id, image_url)
+            auto_attach_job_result(tx_conn, job_id, image_url)
         elif status == "failed":
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE flow_image_jobs
                 SET status = ?, error_message = ?, debug_screenshot_url = ?, completed_at = ?
@@ -905,7 +1309,7 @@ def update_job_status(
                 (status, error_message, debug_screenshot_url, now_utc, job_id),
             )
         elif status == "processing":
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE flow_image_jobs
                 SET status = ?, assigned_account_id = ?, started_at = ?
@@ -914,7 +1318,7 @@ def update_job_status(
                 (status, assigned_account_id, now_utc, job_id),
             )
         elif status == "queued" and increment_retry:
-            conn.execute(
+            tx_conn.execute(
                 """
                 UPDATE flow_image_jobs
                 SET status = 'queued',
@@ -928,11 +1332,14 @@ def update_job_status(
                 (error_message, debug_screenshot_url, job_id),
             )
 
+    run_sqlite_immediate_tx(conn, _update_tx)
+
 
 def record_account_success(conn: sqlite3.Connection, account_id: int):
     now_utc = datetime.now(timezone.utc).isoformat()
-    with conn:
-        conn.execute(
+    run_sqlite_immediate_tx(
+        conn,
+        lambda tx_conn: tx_conn.execute(
             """
             UPDATE flow_accounts
             SET status = 'active',
@@ -944,7 +1351,8 @@ def record_account_success(conn: sqlite3.Connection, account_id: int):
             WHERE id = ?
             """,
             (now_utc, now_utc, account_id),
-        )
+        ),
+    )
 
 
 def record_account_failure(
@@ -954,8 +1362,9 @@ def record_account_failure(
     cooldown_minutes: int = 15,
 ):
     now_utc = datetime.now(timezone.utc).isoformat()
-    with conn:
-        cursor = conn.cursor()
+
+    def _fail_acc_tx(tx_conn: sqlite3.Connection) -> None:
+        cursor = tx_conn.cursor()
         cursor.execute("SELECT consecutive_failures FROM flow_accounts WHERE id = ?", (account_id,))
         row = cursor.fetchone()
         if row is not None:
@@ -986,6 +1395,8 @@ def record_account_failure(
             )
             logger.info(f"Akun #{account_id} kegagalan {fails}/3 dicatat. Status di-reset ke 'active' (LRU updated).")
 
+    run_sqlite_immediate_tx(conn, _fail_acc_tx)
+
 
 def handle_job_failure_and_failover(
     conn: sqlite3.Connection,
@@ -995,73 +1406,862 @@ def handle_job_failure_and_failover(
     *,
     is_permission_error: bool = False,
     is_proxy_offline: bool = False,
+    is_rate_limit: bool = False,
     debug_screenshot_url: str | None = None,
     cooldown_minutes: int = 15,
 ) -> str:
     """Update account state and either requeue job for another active Flow account or mark final failed."""
-    if is_proxy_offline or "SOCKS5_PROXY_OFFLINE" in error_msg:
-        mark_account_status(conn, account_id, "active")
-        update_job_status(conn, job_id, "failed", error_message="SOCKS5_PROXY_OFFLINE")
+    def _failover_tx(tx_conn: sqlite3.Connection) -> str:
+        if is_proxy_offline or "SOCKS5_PROXY_OFFLINE" in error_msg:
+            mark_account_status(tx_conn, account_id, "active")
+            update_job_status(tx_conn, job_id, "failed", error_message="SOCKS5_PROXY_OFFLINE")
+            clear_failed_accounts_for_job(job_id)
+            advance_render_batch_on_job_terminal(tx_conn, job_id, "failed", "SOCKS5_PROXY_OFFLINE")
+            return "failed"
+
+        if is_permission_error:
+            mark_account_status(tx_conn, account_id, "need_relogin", last_error=error_msg)
+            logger.warning(f"[AuthExpired] Akun #{account_id} butuh relogin -> status diubah ke 'need_relogin'.")
+        elif is_rate_limit:
+            mark_account_status(
+                tx_conn,
+                account_id,
+                "cooldown",
+                last_error=error_msg,
+                cooldown_minutes=cooldown_minutes,
+            )
+            logger.warning(
+                f"[RateLimit] Akun #{account_id} terkena rate limit -> langsung masuk cooldown {cooldown_minutes}m."
+            )
+        else:
+            record_account_failure(tx_conn, account_id, error_msg, cooldown_minutes=cooldown_minutes)
+
+        tried_accounts = record_failed_account_for_job(job_id, account_id, conn=tx_conn)
+        failed_set = set(tried_accounts)
+
+        cursor = tx_conn.cursor()
+        cursor.execute(
+            "SELECT status, retry_count, max_retries, preferred_account_id FROM flow_image_jobs WHERE id = ?",
+            (job_id,),
+        )
+        job_row = cursor.fetchone()
+        if not job_row or job_row["status"] == "cancelled":
+            clear_failed_accounts_for_job(job_id)
+            advance_render_batch_on_job_terminal(tx_conn, job_id, "cancelled", "Job cancelled")
+            return "cancelled"
+
+        current_retry = int(job_row["retry_count"] or 0)
+        pref_id = job_row["preferred_account_id"]
+
+        cursor.execute("SELECT id FROM flow_accounts WHERE status = 'active' ORDER BY id ASC")
+        remaining_active_ids = [
+            r["id"] for r in cursor.fetchall()
+            if r["id"] not in failed_set and (not pref_id or r["id"] == pref_id)
+        ]
+
+        if remaining_active_ids:
+            update_job_status(
+                tx_conn,
+                job_id,
+                "queued",
+                debug_screenshot_url=debug_screenshot_url,
+                error_message=error_msg,
+                increment_retry=True,
+            )
+            logger.warning(
+                f"[Failover] Job {job_id} gagal di Akun #{account_id} ({error_msg}) -> "
+                f"requeued ke antrean untuk akun Google Flow berikutnya "
+                f"(retry {current_retry + 1}; remaining_active={remaining_active_ids}; tried={tried_accounts})"
+            )
+            return "requeued"
+
+        tried_str = ", ".join(f"Akun #{aid}" for aid in tried_accounts)
+        final_err = f"Gagal di semua akun Google Flow yang dicoba ({tried_str}): {error_msg}"
+        update_job_status(
+            tx_conn,
+            job_id,
+            "failed",
+            error_message=final_err,
+            debug_screenshot_url=debug_screenshot_url,
+        )
         clear_failed_accounts_for_job(job_id)
+        advance_render_batch_on_job_terminal(tx_conn, job_id, "failed", final_err)
+        logger.error(f"[FailoverExhausted] Job {job_id} gagal permanen setelah mencoba [{tried_str}]: {error_msg}")
         return "failed"
 
-    if is_permission_error:
-        mark_account_status(conn, account_id, "need_relogin", last_error=error_msg)
-        logger.warning(f"[AuthExpired] Akun #{account_id} butuh relogin -> status diubah ke 'need_relogin'.")
-    else:
-        record_account_failure(conn, account_id, error_msg, cooldown_minutes=cooldown_minutes)
+    return run_sqlite_immediate_tx(conn, _failover_tx)
 
-    tried_accounts = record_failed_account_for_job(job_id, account_id)
-    failed_set = set(tried_accounts)
 
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT status, retry_count, max_retries, preferred_account_id FROM flow_image_jobs WHERE id = ?",
-        (job_id,),
-    )
-    job_row = cursor.fetchone()
-    if not job_row or job_row["status"] == "cancelled":
-        clear_failed_accounts_for_job(job_id)
-        return "cancelled"
+def _compute_batch_rollups_sqlite(conn: sqlite3.Connection, batch_id: str) -> dict[str, int]:
+    """Compute authoritative COUNT(*) rollups for a batch inside the active transaction."""
+    row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS total_jobs,
+            COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_shots,
+            COALESCE(SUM(CASE WHEN status IN ('failed', 'cancelled') THEN 1 ELSE 0 END), 0) AS failed_shots,
+            COALESCE(SUM(CASE WHEN status IN ('queued', 'processing', 'waiting_parent') THEN 1 ELSE 0 END), 0) AS remaining_jobs
+        FROM flow_image_jobs
+        WHERE batch_id = ?
+        """,
+        (batch_id,),
+    ).fetchone()
+    sc_row = conn.execute(
+        """
+        SELECT COUNT(*) FROM (
+            SELECT scene_id
+            FROM flow_image_jobs
+            WHERE batch_id = ? AND scene_id IS NOT NULL
+            GROUP BY scene_id
+            HAVING COUNT(*) > 0
+               AND SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) = COUNT(*)
+        )
+        """,
+        (batch_id,),
+    ).fetchone()
+    return {
+        "total_jobs": int(row[0]) if row else 0,
+        "completed_shots": int(row[1]) if row else 0,
+        "failed_shots": int(row[2]) if row else 0,
+        "remaining_jobs": int(row[3]) if row else 0,
+        "completed_scenes": int(sc_row[0]) if sc_row else 0,
+    }
 
-    current_retry = int(job_row["retry_count"] or 0)
-    effective_max_retries = max(int(job_row["max_retries"] or 3), 4)
-    pref_id = job_row["preferred_account_id"]
 
-    cursor.execute("SELECT id FROM flow_accounts WHERE status = 'active' ORDER BY id ASC")
-    remaining_active_ids = [
-        r["id"] for r in cursor.fetchall()
-        if r["id"] not in failed_set and (not pref_id or r["id"] == pref_id)
-    ]
+def _is_parallel_batch_sqlite(
+    conn: sqlite3.Connection,
+    batch_row: sqlite3.Row,
+    job_cols: set[str],
+) -> bool:
+    """Return True if batch uses pre-enqueued parallel jobs with parent dependencies."""
+    batch_id = str(batch_row["id"])
+    total_jobs_row = conn.execute(
+        "SELECT COUNT(*) FROM flow_image_jobs WHERE batch_id = ?",
+        (batch_id,),
+    ).fetchone()
+    total_jobs = int(total_jobs_row[0]) if total_jobs_row else 0
+    if "depends_on_job_id" in job_cols:
+        dep_row = conn.execute(
+            "SELECT 1 FROM flow_image_jobs WHERE batch_id = ? AND (depends_on_job_id IS NOT NULL OR status = 'waiting_parent') LIMIT 1",
+            (batch_id,),
+        ).fetchone()
+        if dep_row is not None:
+            return True
+    total_shots = int(batch_row["total_shots"] or 0)
+    return total_shots > 0 and total_jobs >= total_shots
 
-    if remaining_active_ids and current_retry < effective_max_retries:
-        update_job_status(
+
+def _unlock_dependent_jobs_for_parent_tx(
+    conn: sqlite3.Connection,
+    parent_job_id: str,
+    batch_id: str,
+) -> int:
+    """Atomically unlock waiting_parent Shot #2..N jobs after Shot #1 commits preview_url."""
+    job_cols = _get_table_columns(conn, "flow_image_jobs")
+    if "depends_on_job_id" not in job_cols:
+        return 0
+    has_ignore_col = "ignore_existing_preview" in job_cols
+    select_cols = "id, scene_id, shot_id" + (", ignore_existing_preview" if has_ignore_col else "")
+    deps = conn.execute(
+        f"""
+        SELECT {select_cols} FROM flow_image_jobs
+        WHERE batch_id = ? AND depends_on_job_id = ? AND status = 'waiting_parent'
+        ORDER BY created_at ASC
+        """,
+        (batch_id, str(parent_job_id)),
+    ).fetchall()
+    if not deps:
+        return 0
+
+    has_scenes_tbl = _table_exists(conn, "scenes")
+    has_shots_tbl = _table_exists(conn, "shots")
+    unlocked = 0
+    for dep in deps:
+        dep_id = str(dep["id"])
+        dep_scene_id = str(dep["scene_id"]) if dep["scene_id"] else None
+        dep_shot_id = str(dep["shot_id"]) if dep["shot_id"] else None
+        ignore_prev = bool(dep["ignore_existing_preview"]) if has_ignore_col else True
+
+        scene_row = (
+            conn.execute("SELECT * FROM scenes WHERE id = ?", (dep_scene_id,)).fetchone()
+            if (has_scenes_tbl and dep_scene_id)
+            else None
+        )
+        shot_row = (
+            conn.execute("SELECT * FROM shots WHERE id = ?", (dep_shot_id,)).fetchone()
+            if (has_shots_tbl and dep_shot_id)
+            else None
+        )
+        primary_shot_row = (
+            conn.execute(
+                "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC LIMIT 1",
+                (dep_scene_id,),
+            ).fetchone()
+            if (has_shots_tbl and dep_scene_id)
+            else None
+        )
+        validated_refs = resolve_batch_target_reference_paths_sync(
             conn,
-            job_id,
-            "queued",
-            debug_screenshot_url=debug_screenshot_url,
-            error_message=error_msg,
-            increment_retry=True,
+            scene_row=scene_row,
+            shot_row=shot_row,
+            primary_shot_row=primary_shot_row,
+            ignore_existing_preview=ignore_prev,
+            is_primary_or_first_shot=False,
         )
-        logger.warning(
-            f"[Failover] Job {job_id} gagal di Akun #{account_id} ({error_msg}) -> "
-            f"requeued ke antrean untuk akun Google Flow berikutnya "
-            f"(retry {current_retry + 1}/{effective_max_retries}; tried={tried_accounts})"
+        ref_json = json.dumps(validated_refs) if validated_refs else None
+        cur = conn.execute(
+            """
+            UPDATE flow_image_jobs
+            SET status = 'queued', reference_image_paths = ?
+            WHERE id = ? AND status = 'waiting_parent'
+            """,
+            (ref_json, dep_id),
         )
-        return "requeued"
+        if cur.rowcount > 0:
+            unlocked += 1
+            logger.info(
+                f"[BatchOrchestrator] Unlocked dependent job {dep_id} (parent={parent_job_id}, refs={validated_refs})"
+            )
+    return unlocked
 
-    tried_str = ", ".join(f"Akun #{aid}" for aid in tried_accounts)
-    final_err = f"Gagal di semua akun Google Flow yang dicoba ({tried_str}): {error_msg}"
-    update_job_status(
-        conn,
-        job_id,
-        "failed",
-        error_message=final_err,
-        debug_screenshot_url=debug_screenshot_url,
+
+def _cancel_dependent_jobs_for_parent_tx(
+    conn: sqlite3.Connection,
+    parent_job_id: str,
+    batch_id: str,
+    scene_id: str | None,
+    error_message: str | None,
+    now_iso: str,
+) -> int:
+    """Cancel waiting_parent jobs in the same scene when their parent job fails terminally."""
+    job_cols = _get_table_columns(conn, "flow_image_jobs")
+    if "depends_on_job_id" not in job_cols:
+        return 0
+    if scene_id:
+        deps = conn.execute(
+            """
+            SELECT id, shot_id FROM flow_image_jobs
+            WHERE batch_id = ? AND status = 'waiting_parent'
+              AND (depends_on_job_id = ? OR scene_id = ?)
+            """,
+            (batch_id, str(parent_job_id), scene_id),
+        ).fetchall()
+    else:
+        deps = conn.execute(
+            """
+            SELECT id, shot_id FROM flow_image_jobs
+            WHERE batch_id = ? AND status = 'waiting_parent' AND depends_on_job_id = ?
+            """,
+            (batch_id, str(parent_job_id)),
+        ).fetchall()
+
+    if not deps:
+        return 0
+
+    cancel_reason = f"Dibatalkan karena Shot #1 gagal: {error_message or 'failed'}"
+    shot_cols = _get_table_columns(conn, "shots")
+    cancelled_cnt = 0
+    for dep in deps:
+        cur = conn.execute(
+            """
+            UPDATE flow_image_jobs
+            SET status = 'cancelled', error_message = ?, completed_at = ?
+            WHERE id = ? AND status = 'waiting_parent'
+            """,
+            (cancel_reason, now_iso, str(dep["id"])),
+        )
+        if cur.rowcount > 0:
+            cancelled_cnt += 1
+        if dep["shot_id"] and "status" in shot_cols:
+            conn.execute(
+                "UPDATE shots SET status = 'CANCELLED' WHERE id = ?",
+                (str(dep["shot_id"]),),
+            )
+    return cancelled_cnt
+
+
+def _sync_parallel_batch_progress_tx(
+    conn: sqlite3.Connection,
+    batch_row: sqlite3.Row,
+    *,
+    last_error: str | None = None,
+    preserve_existing_error: bool = True,
+) -> None:
+    """Recompute authoritative COUNT(*) rollups and update/finalize scene_render_batches."""
+    batch_id = str(batch_row["id"])
+    now_iso = datetime.now(timezone.utc).isoformat()
+    rollups = _compute_batch_rollups_sqlite(conn, batch_id)
+    completed_shots = rollups["completed_shots"]
+    failed_shots = rollups["failed_shots"]
+    remaining_jobs = rollups["remaining_jobs"]
+    completed_scenes = rollups["completed_scenes"]
+
+    batch_cols = _get_table_columns(conn, "scene_render_batches")
+    has_failed_shots_col = "failed_shots" in batch_cols
+
+    eff_error = last_error if last_error is not None else (batch_row["last_error"] if preserve_existing_error else None)
+
+    if remaining_jobs == 0:
+        final_status = "failed" if (completed_shots == 0 and failed_shots > 0) else "completed"
+        completed_at_val = now_iso if final_status == "completed" else None
+        if final_status == "completed" and failed_shots == 0:
+            eff_error = None
+        elif final_status == "completed" and failed_shots > 0 and not eff_error:
+            eff_error = f"{failed_shots} shot gagal; {completed_scenes}/{batch_row['total_scenes']} scene selesai."
+
+        set_parts = [
+            "status = ?",
+            "completed_shots = ?",
+            "completed_scenes = ?",
+            "active_flow_job_id = NULL",
+            "last_error = ?",
+            "completed_at = ?",
+            "updated_at = ?",
+        ]
+        params: list[Any] = [
+            final_status,
+            completed_shots,
+            completed_scenes,
+            eff_error,
+            completed_at_val,
+            now_iso,
+        ]
+        if has_failed_shots_col:
+            set_parts.append("failed_shots = ?")
+            params.append(failed_shots)
+        params.append(batch_id)
+
+        conn.execute(
+            f"UPDATE scene_render_batches SET {', '.join(set_parts)} WHERE id = ? AND status = 'running'",
+            tuple(params),
+        )
+        logger.info(
+            f"[BatchOrchestrator] Batch {batch_id} selesai ({final_status}): "
+            f"{completed_scenes}/{batch_row['total_scenes']} scenes, "
+            f"{completed_shots}/{batch_row['total_shots']} shots, failed={failed_shots}."
+        )
+        return
+
+    rep_job = conn.execute(
+        """
+        SELECT id, scene_id, shot_id FROM flow_image_jobs
+        WHERE batch_id = ? AND status IN ('processing', 'queued')
+        ORDER BY CASE WHEN status = 'processing' THEN 0 ELSE 1 END ASC, created_at ASC
+        LIMIT 1
+        """,
+        (batch_id,),
+    ).fetchone()
+
+    rep_job_id = str(rep_job["id"]) if rep_job else None
+    rep_scene_id = str(rep_job["scene_id"]) if (rep_job and rep_job["scene_id"]) else batch_row["current_scene_id"]
+    rep_shot_id = str(rep_job["shot_id"]) if (rep_job and rep_job["shot_id"]) else batch_row["current_shot_id"]
+    rep_scene_num = batch_row["current_scene_number"]
+    rep_shot_num = batch_row["current_shot_number"]
+
+    if rep_scene_id and _table_exists(conn, "scenes"):
+        sc_num_row = conn.execute("SELECT scene_number FROM scenes WHERE id = ?", (str(rep_scene_id),)).fetchone()
+        if sc_num_row is not None:
+            rep_scene_num = int(sc_num_row[0])
+    if rep_shot_id and _table_exists(conn, "shots"):
+        sh_num_row = conn.execute("SELECT shot_number FROM shots WHERE id = ?", (str(rep_shot_id),)).fetchone()
+        if sh_num_row is not None:
+            rep_shot_num = int(sh_num_row[0])
+
+    set_parts = [
+        "completed_shots = ?",
+        "completed_scenes = ?",
+        "current_scene_id = ?",
+        "current_scene_number = ?",
+        "current_shot_id = ?",
+        "current_shot_number = ?",
+        "active_flow_job_id = ?",
+        "last_error = ?",
+        "updated_at = ?",
+    ]
+    params = [
+        completed_shots,
+        completed_scenes,
+        str(rep_scene_id) if rep_scene_id else None,
+        rep_scene_num,
+        str(rep_shot_id) if rep_shot_id else None,
+        rep_shot_num,
+        rep_job_id,
+        eff_error,
+        now_iso,
+    ]
+    if has_failed_shots_col:
+        set_parts.append("failed_shots = ?")
+        params.append(failed_shots)
+    params.append(batch_id)
+
+    conn.execute(
+        f"UPDATE scene_render_batches SET {', '.join(set_parts)} WHERE id = ? AND status = 'running'",
+        tuple(params),
     )
-    clear_failed_accounts_for_job(job_id)
-    logger.error(f"[FailoverExhausted] Job {job_id} gagal permanen setelah mencoba [{tried_str}]: {error_msg}")
-    return "failed"
+
+
+def advance_render_batch_on_job_terminal(
+    conn: sqlite3.Connection,
+    job_id: str,
+    terminal_status: str,
+    error_message: str | None = None,
+) -> None:
+    """Persistently advance, unlock dependents, or finalize a scene_render_batches run."""
+    if not _table_exists(conn, "scene_render_batches"):
+        return
+    job_cols = _get_table_columns(conn, "flow_image_jobs")
+    if "batch_id" not in job_cols:
+        return
+
+    with _BATCH_TRANSITION_LOCK:
+        def _advance_tx(tx_conn: sqlite3.Connection) -> None:
+            select_job_cols = "id, batch_id"
+            if "scene_id" in job_cols:
+                select_job_cols += ", scene_id"
+            if "shot_id" in job_cols:
+                select_job_cols += ", shot_id"
+            job_row = tx_conn.execute(
+                f"SELECT {select_job_cols} FROM flow_image_jobs WHERE id = ?",
+                (str(job_id),),
+            ).fetchone()
+            if not job_row or not job_row["batch_id"]:
+                return
+            batch_id = str(job_row["batch_id"])
+
+            batch = tx_conn.execute(
+                "SELECT * FROM scene_render_batches WHERE id = ?",
+                (batch_id,),
+            ).fetchone()
+            if not batch or batch["status"] != "running":
+                return
+
+            now_iso = datetime.now(timezone.utc).isoformat()
+            is_parallel = _is_parallel_batch_sqlite(tx_conn, batch, job_cols)
+
+            if is_parallel:
+                job_scene_id = str(job_row["scene_id"]) if ("scene_id" in job_row.keys() and job_row["scene_id"]) else None
+                job_shot_id = str(job_row["shot_id"]) if ("shot_id" in job_row.keys() and job_row["shot_id"]) else None
+                shot_cols = _get_table_columns(tx_conn, "shots")
+                scene_cols = _get_table_columns(tx_conn, "scenes")
+
+                if terminal_status == "completed":
+                    if job_shot_id and "status" in shot_cols:
+                        tx_conn.execute(
+                            "UPDATE shots SET status = 'COMPLETED' WHERE id = ?",
+                            (job_shot_id,),
+                        )
+                    _unlock_dependent_jobs_for_parent_tx(tx_conn, str(job_id), batch_id)
+                    if job_scene_id and "status" in scene_cols:
+                        sc_counts = tx_conn.execute(
+                            """
+                            SELECT COUNT(*), COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0)
+                            FROM flow_image_jobs
+                            WHERE batch_id = ? AND scene_id = ?
+                            """,
+                            (batch_id, job_scene_id),
+                        ).fetchone()
+                        if sc_counts and int(sc_counts[0]) > 0 and int(sc_counts[0]) == int(sc_counts[1]):
+                            tx_conn.execute(
+                                "UPDATE scenes SET status = 'COMPLETED' WHERE id = ?",
+                                (job_scene_id,),
+                            )
+                    _sync_parallel_batch_progress_tx(tx_conn, batch)
+                    return
+
+                if terminal_status == "failed":
+                    if job_shot_id and "status" in shot_cols:
+                        tx_conn.execute(
+                            "UPDATE shots SET status = 'FAILED' WHERE id = ?",
+                            (job_shot_id,),
+                        )
+                    if job_scene_id and "status" in scene_cols:
+                        tx_conn.execute(
+                            "UPDATE scenes SET status = 'FAILED' WHERE id = ?",
+                            (job_scene_id,),
+                        )
+                    cancelled_deps = _cancel_dependent_jobs_for_parent_tx(
+                        tx_conn,
+                        str(job_id),
+                        batch_id,
+                        job_scene_id,
+                        error_message,
+                        now_iso,
+                    )
+                    logger.error(
+                        f"[BatchOrchestrator] Job {job_id} (scene={job_scene_id}) gagal; "
+                        f"cancelled {cancelled_deps} dependent shots in scene without halting batch {batch_id}: {error_message}"
+                    )
+                    _sync_parallel_batch_progress_tx(
+                        tx_conn,
+                        batch,
+                        last_error=error_message or "Job Google Flow gagal.",
+                    )
+                    return
+
+                if terminal_status == "cancelled":
+                    _cancel_dependent_jobs_for_parent_tx(
+                        tx_conn,
+                        str(job_id),
+                        batch_id,
+                        job_scene_id,
+                        error_message or "Job cancelled",
+                        now_iso,
+                    )
+                    _sync_parallel_batch_progress_tx(
+                        tx_conn,
+                        batch,
+                        last_error=error_message,
+                    )
+                    return
+                return
+
+            # Legacy sequential single-cursor fallback (when jobs were not pre-enqueued up front)
+            active_job_id = str(batch["active_flow_job_id"]) if batch["active_flow_job_id"] else None
+            if active_job_id and active_job_id != str(job_id):
+                return
+
+            if terminal_status == "failed":
+                tx_conn.execute(
+                    """
+                    UPDATE scene_render_batches
+                    SET status = 'failed', last_error = ?, active_flow_job_id = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (error_message or "Job Google Flow gagal.", now_iso, batch_id),
+                )
+                logger.error(f"[BatchOrchestrator] Batch {batch_id} dihentikan (failed) pada job {job_id}: {error_message}")
+                return
+
+            if terminal_status == "cancelled":
+                tx_conn.execute(
+                    """
+                    UPDATE scene_render_batches
+                    SET status = 'cancelled', last_error = ?, active_flow_job_id = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (error_message or "Dibatalkan.", now_iso, batch_id),
+                )
+                logger.info(f"[BatchOrchestrator] Batch {batch_id} ditandai cancelled.")
+                return
+
+            if terminal_status != "completed":
+                return
+
+            project_id = str(batch["project_id"])
+            scenes = tx_conn.execute(
+                "SELECT * FROM scenes WHERE project_id = ? ORDER BY scene_number ASC, created_at ASC",
+                (project_id,),
+            ).fetchall()
+            if not scenes:
+                tx_conn.execute(
+                    """
+                    UPDATE scene_render_batches
+                    SET status = 'completed', active_flow_job_id = NULL, completed_at = ?, updated_at = ?
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (now_iso, now_iso, batch_id),
+                )
+                return
+
+            curr_scene_id = str(batch["current_scene_id"]) if batch["current_scene_id"] else None
+            curr_scene_idx = int(batch["current_scene_index"] or 0)
+            if curr_scene_id:
+                for idx, sc in enumerate(scenes):
+                    if str(sc["id"]) == curr_scene_id:
+                        curr_scene_idx = idx
+                        break
+            curr_scene_idx = max(0, min(curr_scene_idx, len(scenes) - 1))
+            curr_scene = scenes[curr_scene_idx]
+
+            scene_shots = tx_conn.execute(
+                "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC",
+                (str(curr_scene["id"]),),
+            ).fetchall()
+            curr_shot_id = str(batch["current_shot_id"]) if batch["current_shot_id"] else None
+            curr_shot_idx = int(batch["current_shot_index"] or 0)
+            if curr_shot_id and scene_shots:
+                for idx, sh in enumerate(scene_shots):
+                    if str(sh["id"]) == curr_shot_id:
+                        curr_shot_idx = idx
+                        break
+            curr_shot_idx = max(0, curr_shot_idx)
+
+            rollups = _compute_batch_rollups_sqlite(tx_conn, batch_id)
+            new_completed_shots = rollups["completed_shots"]
+
+            if curr_shot_idx + 1 < len(scene_shots):
+                next_scene_idx = curr_scene_idx
+                next_scene = curr_scene
+                next_shot_idx = curr_shot_idx + 1
+                next_shot = scene_shots[next_shot_idx]
+                next_primary_shot = scene_shots[0]
+                completed_sc_row = tx_conn.execute(
+                    "SELECT COUNT(*) FROM scenes WHERE project_id = ? AND status = 'COMPLETED'",
+                    (project_id,),
+                ).fetchone()
+                new_completed_scenes = int(completed_sc_row[0]) if completed_sc_row else int(batch["completed_scenes"] or 0)
+            else:
+                tx_conn.execute(
+                    "UPDATE scenes SET status = 'COMPLETED' WHERE id = ?",
+                    (str(curr_scene["id"]),),
+                )
+                completed_sc_row = tx_conn.execute(
+                    "SELECT COUNT(*) FROM scenes WHERE project_id = ? AND status = 'COMPLETED'",
+                    (project_id,),
+                ).fetchone()
+                new_completed_scenes = int(completed_sc_row[0]) if completed_sc_row else (int(batch["completed_scenes"] or 0) + 1)
+                if curr_scene_idx + 1 < len(scenes):
+                    next_scene_idx = curr_scene_idx + 1
+                    next_scene = scenes[next_scene_idx]
+                    next_shots = tx_conn.execute(
+                        "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC",
+                        (str(next_scene["id"]),),
+                    ).fetchall()
+                    next_shot_idx = 0
+                    next_shot = next_shots[0] if next_shots else None
+                    next_primary_shot = next_shot
+                else:
+                    tx_conn.execute(
+                        """
+                        UPDATE scene_render_batches
+                        SET status = 'completed',
+                            completed_shots = ?,
+                            completed_scenes = ?,
+                            active_flow_job_id = NULL,
+                            last_error = NULL,
+                            completed_at = ?,
+                            updated_at = ?
+                        WHERE id = ? AND status = 'running'
+                        """,
+                        (
+                            new_completed_shots,
+                            new_completed_scenes,
+                            now_iso,
+                            now_iso,
+                            batch_id,
+                        ),
+                    )
+                    logger.info(
+                        f"[BatchOrchestrator] Batch {batch_id} SELESAI 100%! "
+                        f"({new_completed_scenes}/{batch['total_scenes']} scenes, {new_completed_shots}/{batch['total_shots']} shots)"
+                    )
+                    return
+
+            try:
+                new_job_id = compile_and_enqueue_batch_target_sync(
+                    tx_conn,
+                    batch_id=batch_id,
+                    scene_row=next_scene,
+                    shot_row=next_shot,
+                    primary_shot_row=next_primary_shot,
+                    ignore_existing_preview=bool(batch["overwrite"]),
+                    delete_old_file=bool(batch["delete_old_files"]),
+                )
+            except Exception as enq_exc:
+                err_msg = f"Gagal enqueue target berikutnya: {enq_exc}"
+                tx_conn.execute(
+                    """
+                    UPDATE scene_render_batches
+                    SET status = 'failed', last_error = ?, active_flow_job_id = NULL, updated_at = ?
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (err_msg, now_iso, batch_id),
+                )
+                logger.error(f"[BatchOrchestrator] {err_msg}", exc_info=True)
+                return
+
+            next_shot_id_val = str(next_shot["id"]) if next_shot else None
+            next_shot_num_val = int(next_shot["shot_number"]) if next_shot else 1
+            tx_conn.execute(
+                """
+                UPDATE scene_render_batches
+                SET completed_shots = ?,
+                    completed_scenes = ?,
+                    current_scene_index = ?,
+                    current_scene_id = ?,
+                    current_scene_number = ?,
+                    current_shot_index = ?,
+                    current_shot_id = ?,
+                    current_shot_number = ?,
+                    active_flow_job_id = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = 'running'
+                """,
+                (
+                    new_completed_shots,
+                    new_completed_scenes,
+                    next_scene_idx,
+                    str(next_scene["id"]),
+                    int(next_scene["scene_number"]),
+                    next_shot_idx,
+                    next_shot_id_val,
+                    next_shot_num_val,
+                    new_job_id,
+                    now_iso,
+                    batch_id,
+                ),
+            )
+            logger.info(
+                f"[BatchOrchestrator] Batch {batch_id} lanjut ke Scene #{next_scene['scene_number']} "
+                f"Shot #{next_shot_num_val} (job={new_job_id}, progress={new_completed_shots}/{batch['total_shots']})."
+            )
+
+        run_sqlite_immediate_tx(conn, _advance_tx)
+
+
+def reconcile_running_render_batches(conn: sqlite3.Connection) -> None:
+    """Lightweight watchdog: reconcile parallel dependency unlocks/rollups and legacy cursor gaps."""
+    if not _table_exists(conn, "scene_render_batches"):
+        return
+
+    job_cols = _get_table_columns(conn, "flow_image_jobs")
+    batches = conn.execute(
+        "SELECT * FROM scene_render_batches WHERE status = 'running'"
+    ).fetchall()
+    for batch in batches:
+        batch_id = str(batch["id"])
+
+        if _is_parallel_batch_sqlite(conn, batch, job_cols):
+            with _BATCH_TRANSITION_LOCK:
+                def _reconcile_parallel_tx(tx_conn: sqlite3.Connection) -> None:
+                    fresh_batch = tx_conn.execute(
+                        "SELECT * FROM scene_render_batches WHERE id = ? AND status = 'running'",
+                        (batch_id,),
+                    ).fetchone()
+                    if not fresh_batch:
+                        return
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    if "depends_on_job_id" in job_cols:
+                        done_parents = tx_conn.execute(
+                            """
+                            SELECT DISTINCT p.id, p.status, p.scene_id, p.error_message
+                            FROM flow_image_jobs p
+                            JOIN flow_image_jobs c ON c.depends_on_job_id = p.id
+                            WHERE p.batch_id = ?
+                              AND c.batch_id = ?
+                              AND c.status = 'waiting_parent'
+                              AND p.status IN ('completed', 'failed', 'cancelled')
+                            """,
+                            (batch_id, batch_id),
+                        ).fetchall()
+                        for p_row in done_parents:
+                            if p_row["status"] == "completed":
+                                _unlock_dependent_jobs_for_parent_tx(tx_conn, str(p_row["id"]), batch_id)
+                            else:
+                                _cancel_dependent_jobs_for_parent_tx(
+                                    tx_conn,
+                                    str(p_row["id"]),
+                                    batch_id,
+                                    str(p_row["scene_id"]) if p_row["scene_id"] else None,
+                                    p_row["error_message"],
+                                    now_iso,
+                                )
+
+                    scene_cols = _get_table_columns(tx_conn, "scenes")
+                    if "status" in scene_cols:
+                        done_scene_rows = tx_conn.execute(
+                            """
+                            SELECT scene_id
+                            FROM flow_image_jobs
+                            WHERE batch_id = ? AND scene_id IS NOT NULL
+                            GROUP BY scene_id
+                            HAVING COUNT(*) > 0
+                               AND SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) = COUNT(*)
+                            """,
+                            (batch_id,),
+                        ).fetchall()
+                        for sc_r in done_scene_rows:
+                            tx_conn.execute(
+                                "UPDATE scenes SET status = 'COMPLETED' WHERE id = ? AND status != 'COMPLETED'",
+                                (str(sc_r[0]),),
+                            )
+
+                    _sync_parallel_batch_progress_tx(tx_conn, fresh_batch)
+
+                run_sqlite_immediate_tx(conn, _reconcile_parallel_tx)
+            continue
+
+        active_job_id = str(batch["active_flow_job_id"]) if batch["active_flow_job_id"] else None
+        if active_job_id:
+            job_row = conn.execute(
+                "SELECT status, error_message FROM flow_image_jobs WHERE id = ?",
+                (active_job_id,),
+            ).fetchone()
+            if job_row:
+                j_status = job_row["status"]
+                if j_status in ("queued", "processing"):
+                    continue
+                if j_status in ("completed", "failed", "cancelled"):
+                    advance_render_batch_on_job_terminal(
+                        conn,
+                        active_job_id,
+                        j_status,
+                        job_row["error_message"],
+                    )
+                    continue
+
+        # active_flow_job_id is NULL or missing row -> re-enqueue current target (legacy sequential mode)
+        with _BATCH_TRANSITION_LOCK:
+            def _reconcile_legacy_tx(tx_conn: sqlite3.Connection) -> None:
+                fresh_batch = tx_conn.execute(
+                    "SELECT * FROM scene_render_batches WHERE id = ? AND status = 'running'",
+                    (batch_id,),
+                ).fetchone()
+                if not fresh_batch or fresh_batch["active_flow_job_id"]:
+                    return
+
+                project_id = str(fresh_batch["project_id"])
+                scenes = tx_conn.execute(
+                    "SELECT * FROM scenes WHERE project_id = ? ORDER BY scene_number ASC, created_at ASC",
+                    (project_id,),
+                ).fetchall()
+                if not scenes:
+                    return
+                curr_scene_id = str(fresh_batch["current_scene_id"]) if fresh_batch["current_scene_id"] else None
+                curr_scene_idx = int(fresh_batch["current_scene_index"] or 0)
+                target_scene = None
+                if curr_scene_id:
+                    target_scene = next((s for s in scenes if str(s["id"]) == curr_scene_id), None)
+                if target_scene is None and 0 <= curr_scene_idx < len(scenes):
+                    target_scene = scenes[curr_scene_idx]
+                if target_scene is None:
+                    return
+
+                shots = tx_conn.execute(
+                    "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC",
+                    (str(target_scene["id"]),),
+                ).fetchall()
+                curr_shot_id = str(fresh_batch["current_shot_id"]) if fresh_batch["current_shot_id"] else None
+                curr_shot_idx = int(fresh_batch["current_shot_index"] or 0)
+                target_shot = None
+                if curr_shot_id and shots:
+                    target_shot = next((sh for sh in shots if str(sh["id"]) == curr_shot_id), None)
+                if target_shot is None and shots and 0 <= curr_shot_idx < len(shots):
+                    target_shot = shots[curr_shot_idx]
+                primary_shot = shots[0] if shots else None
+
+                new_job_id = compile_and_enqueue_batch_target_sync(
+                    tx_conn,
+                    batch_id=batch_id,
+                    scene_row=target_scene,
+                    shot_row=target_shot,
+                    primary_shot_row=primary_shot,
+                    ignore_existing_preview=bool(fresh_batch["overwrite"]),
+                    delete_old_file=bool(fresh_batch["delete_old_files"]),
+                )
+                tx_conn.execute(
+                    "UPDATE scene_render_batches SET active_flow_job_id = ?, updated_at = ? WHERE id = ? AND status = 'running'",
+                    (new_job_id, datetime.now(timezone.utc).isoformat(), batch_id),
+                )
+                logger.info(
+                    f"[BatchWatchdog] Resumed stalled batch {batch_id} at Scene #{target_scene['scene_number']} "
+                    f"Shot #{target_shot['shot_number'] if target_shot else 1} (job={new_job_id})."
+                )
+
+            try:
+                run_sqlite_immediate_tx(conn, _reconcile_legacy_tx)
+            except Exception as wd_exc:
+                logger.warning(f"[BatchWatchdog] Gagal recovery batch {batch_id}: {wd_exc}")
 
 
 def find_matching_locator(page: Page, selectors: list[str], timeout_ms: int = 3000):
@@ -1611,7 +2811,7 @@ def execute_flow_generation(
     body_text = page.locator("body").inner_text()
     for rl_msg in selectors.get("rate_limit_indicators", []):
         if rl_msg.lower() in body_text.lower():
-            raise TimeoutError(f"Rate limit terdeteksi pada Akun #{account['id']}: {rl_msg}")
+            raise RateLimitError(f"Rate limit terdeteksi pada Akun #{account['id']}: {rl_msg}")
 
     # Buka Project Canvas jika belum
     if "/project/" not in page.url:
@@ -1959,7 +3159,7 @@ def execute_flow_generation(
         page_text = page.locator("body").inner_text()
         for rl_msg in selectors.get("rate_limit_indicators", []):
             if rl_msg.lower() in page_text.lower():
-                raise TimeoutError(f"Rate limit terdeteksi setelah generate: {rl_msg}")
+                raise RateLimitError(f"Rate limit terdeteksi setelah generate: {rl_msg}")
 
         # Guard awal: 4.0s (diturunkan dari 8.0s untuk memangkas latency)
         if elapsed < 4.0:
@@ -2163,6 +3363,28 @@ def execute_flow_generation(
     return result_bytes
 
 
+def _complete_job_and_advance_tx(
+    conn: sqlite3.Connection,
+    job_id: str,
+    account_id: int,
+    img_filename: str,
+    image_url: str,
+) -> None:
+    """Atomically mark job completed, attach shot/character preview, credit account, and unlock/advance batch."""
+    def _tx(tx_conn: sqlite3.Connection) -> None:
+        update_job_status(
+            tx_conn,
+            job_id,
+            "completed",
+            output_filename=img_filename,
+            image_url=image_url,
+        )
+        record_account_success(tx_conn, account_id)
+        advance_render_batch_on_job_terminal(tx_conn, job_id, "completed")
+
+    run_sqlite_immediate_tx(conn, _tx)
+
+
 def worker_thread_loop(worker_slot_id: int):
     """Independent worker thread loop managing warm Chromium context with idle auto-close and atomic claims."""
     logger.info(f"=== Worker Slot #{worker_slot_id} aktif ===")
@@ -2239,89 +3461,117 @@ def worker_thread_loop(worker_slot_id: int):
             if warm_context and warm_account and warm_lock:
                 idle_duration = time.time() - last_activity_time
 
+                if warm_batch_count >= max_batch_size:
+                    logger.info(
+                        f"[WorkerSlot-{worker_slot_id}] Menutup sesi warm Akun #{warm_account['id']} "
+                        f"(idle={idle_duration:.1f}s, batch={warm_batch_count}, max_batch={max_batch_size}). RAM dibebaskan."
+                    )
+                    close_warm_context()
+                    continue
+
                 conn = get_db_connection()
                 try:
-                    subsequent_job = claim_job_for_specific_account(conn, warm_account["id"], character_id=warm_character_id)
+                    subsequent_job = claim_warm_subsequent_job(
+                        conn,
+                        warm_account["id"],
+                        warm_batch_count=warm_batch_count,
+                        max_batch_size=max_batch_size,
+                        character_id=warm_character_id,
+                    )
                     other_queued = has_queued_jobs_for_other_accounts(conn, warm_account["id"], current_character_id=warm_character_id)
                 finally:
                     conn.close()
 
-                if subsequent_job and warm_batch_count < max_batch_size:
-                    # Jalankan job berikutnya dalam sesi warm
+                if subsequent_job:
                     job_id = str(subsequent_job["id"])
+                    if warm_batch_count >= max_batch_size or not running or not warm_page:
+                        conn = get_db_connection()
+                        try:
+                            release_unstarted_claimed_job(conn, job_id)
+                        finally:
+                            conn.close()
+                        logger.warning(
+                            f"[WorkerSlot-{worker_slot_id}] Melepas Job {job_id} kembali ke 'queued' "
+                            f"sebelum eksekusi warm (batch={warm_batch_count}/{max_batch_size}, running={running})."
+                        )
+                        close_warm_context()
+                        continue
+
+                    # Jalankan job berikutnya dalam sesi warm
                     logger.info(
                         f"[WorkerSlot-{worker_slot_id}] Menjalankan Job {job_id} dalam sesi warm "
                         f"Akun #{warm_account['id']} (Batch: {warm_batch_count + 1}/{max_batch_size})..."
                     )
                     selectors = load_selectors()
                     selectors["target_resolution"] = target_resolution
-                    try:
-                        raw_image = execute_flow_generation(
-                            warm_page, selectors, subsequent_job, warm_account, is_warm=True
-                        )
-                        img_filename = f"{job_id}.jpg"
-                        img_disk_path = MEDIA_DIR / img_filename
-                        save_flow_image_jpeg(raw_image, img_disk_path, quality=95)
-                        image_url = f"/media/images/{img_filename}"
-
-                        conn = get_db_connection()
+                    with track_active_processing_job(job_id):
                         try:
-                            update_job_status(
-                                conn, job_id, "completed", output_filename=img_filename, image_url=image_url
+                            raw_image = execute_flow_generation(
+                                warm_page, selectors, subsequent_job, warm_account, is_warm=True
                             )
-                            record_account_success(conn, warm_account["id"])
-                        finally:
-                            conn.close()
-                        clear_failed_accounts_for_job(job_id)
+                            img_filename = f"{job_id}.jpg"
+                            img_disk_path = MEDIA_DIR / img_filename
+                            save_flow_image_jpeg(raw_image, img_disk_path, quality=95)
+                            image_url = f"/media/images/{img_filename}"
 
-                        warm_batch_count += 1
-                        last_activity_time = time.time()
-                        logger.info(f"[WorkerSlot-{worker_slot_id}] Job {job_id} SUKSES! ({image_url})")
-                        time.sleep(1.0)
-                        continue
+                            conn = get_db_connection()
+                            try:
+                                _complete_job_and_advance_tx(
+                                    conn, job_id, warm_account["id"], img_filename, image_url
+                                )
+                            finally:
+                                conn.close()
+                            clear_failed_accounts_for_job(job_id)
 
-                    except PermissionError as e:
-                        err_str = str(e)
-                        failed_acc_id = warm_account["id"]
-                        logger.error(
-                            f"[WorkerSlot-{worker_slot_id}] PermissionError (login expired) pada warm job {job_id} "
-                            f"Akun #{failed_acc_id}: {err_str}"
-                        )
-                        close_warm_context(reset_status_to_active=False)
-                        conn = get_db_connection()
-                        try:
-                            handle_job_failure_and_failover(
-                                conn,
-                                job_id,
-                                failed_acc_id,
-                                err_str,
-                                is_permission_error=True,
-                                cooldown_minutes=cooldown_minutes,
+                            warm_batch_count += 1
+                            last_activity_time = time.time()
+                            logger.info(f"[WorkerSlot-{worker_slot_id}] Job {job_id} SUKSES! ({image_url})")
+                            time.sleep(1.0)
+                            continue
+
+                        except PermissionError as e:
+                            err_str = str(e)
+                            failed_acc_id = warm_account["id"]
+                            logger.error(
+                                f"[WorkerSlot-{worker_slot_id}] PermissionError (login expired) pada warm job {job_id} "
+                                f"Akun #{failed_acc_id}: {err_str}"
                             )
-                        finally:
-                            conn.close()
-                        time.sleep(1.5)
-                        continue
+                            close_warm_context(reset_status_to_active=False)
+                            conn = get_db_connection()
+                            try:
+                                handle_job_failure_and_failover(
+                                    conn,
+                                    job_id,
+                                    failed_acc_id,
+                                    err_str,
+                                    is_permission_error=True,
+                                    cooldown_minutes=cooldown_minutes,
+                                )
+                            finally:
+                                conn.close()
+                            time.sleep(1.5)
+                            continue
 
-                    except Exception as e:
-                        err_str = str(e)
-                        failed_acc_id = warm_account["id"]
-                        logger.error(f"[WorkerSlot-{worker_slot_id}] Error pada warm job {job_id}: {err_str}")
-                        close_warm_context(reset_status_to_active=False)
-                        conn = get_db_connection()
-                        try:
-                            handle_job_failure_and_failover(
-                                conn,
-                                job_id,
-                                failed_acc_id,
-                                err_str,
-                                is_proxy_offline=isinstance(e, ProxyOfflineError) or ("SOCKS5_PROXY_OFFLINE" in err_str),
-                                cooldown_minutes=cooldown_minutes,
-                            )
-                        finally:
-                            conn.close()
-                        time.sleep(2.0)
-                        continue
+                        except Exception as e:
+                            err_str = str(e)
+                            failed_acc_id = warm_account["id"]
+                            logger.error(f"[WorkerSlot-{worker_slot_id}] Error pada warm job {job_id}: {err_str}")
+                            close_warm_context(reset_status_to_active=False)
+                            conn = get_db_connection()
+                            try:
+                                handle_job_failure_and_failover(
+                                    conn,
+                                    job_id,
+                                    failed_acc_id,
+                                    err_str,
+                                    is_proxy_offline=isinstance(e, ProxyOfflineError) or ("SOCKS5_PROXY_OFFLINE" in err_str),
+                                    is_rate_limit=isinstance(e, RateLimitError),
+                                    cooldown_minutes=cooldown_minutes,
+                                )
+                            finally:
+                                conn.close()
+                            time.sleep(2.0)
+                            continue
 
                 # Tidak ada job langsung untuk akun ini: cek idle timeout 75s atau antrean akun lain
                 if idle_duration >= 75.0 or (other_queued and idle_duration >= 4.0) or warm_batch_count >= max_batch_size:
@@ -2348,6 +3598,17 @@ def worker_thread_loop(worker_slot_id: int):
 
             account_id = account["id"]
             job_id = str(job["id"])
+
+            if not running:
+                conn = get_db_connection()
+                try:
+                    release_unstarted_claimed_job(conn, job_id)
+                    mark_account_status(conn, account_id, "active")
+                finally:
+                    conn.close()
+                profile_lock.release()
+                break
+
             profile_dir = account["profile_dir"]
             os.makedirs(profile_dir, exist_ok=True)
 
@@ -2356,154 +3617,156 @@ def worker_thread_loop(worker_slot_id: int):
                 f"({account['label']}) -> Job {job_id}..."
             )
 
-            # Stagger launch minimal 4.0s
-            stagger_browser_launch()
+            with track_active_processing_job(job_id):
+                # Stagger launch minimal 4.0s
+                stagger_browser_launch()
 
-            chrome_args = [
-                "--disable-blink-features=AutomationControlled",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--window-size=1920,1080",
-                "--disable-dev-shm-usage",
-                "--no-sandbox",
-            ]
-            if socks5_proxy:
-                chrome_args.append(f"--proxy-server={socks5_proxy}")
+                chrome_args = [
+                    "--disable-blink-features=AutomationControlled",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--window-size=1920,1080",
+                    "--disable-dev-shm-usage",
+                    "--no-sandbox",
+                    "--disk-cache-size=52428800",
+                ]
+                if socks5_proxy:
+                    chrome_args.append(f"--proxy-server={socks5_proxy}")
 
-            os.environ["DISPLAY"] = ":99"
-            selectors = load_selectors()
-            selectors["target_resolution"] = target_resolution
-            context = None
-            page = None
+                os.environ["DISPLAY"] = ":99"
+                selectors = load_selectors()
+                selectors["target_resolution"] = target_resolution
+                context = None
+                page = None
 
-            try:
-                context = pw.chromium.launch_persistent_context(
-                    user_data_dir=profile_dir,
-                    executable_path="/usr/bin/google-chrome-stable",
-                    headless=False,
-                    args=chrome_args,
-                    viewport={"width": 1920, "height": 1080},
-                    accept_downloads=True,
-                )
-                page = context.pages[0] if context.pages else context.new_page()
-
-                raw_image = execute_flow_generation(page, selectors, job, account, is_warm=False)
-
-                img_filename = f"{job_id}.jpg"
-                img_disk_path = MEDIA_DIR / img_filename
-                save_flow_image_jpeg(raw_image, img_disk_path, quality=95)
-                image_url = f"/media/images/{img_filename}"
-
-                conn = get_db_connection()
                 try:
-                    update_job_status(
-                        conn, job_id, "completed", output_filename=img_filename, image_url=image_url
+                    context = pw.chromium.launch_persistent_context(
+                        user_data_dir=profile_dir,
+                        executable_path="/usr/bin/google-chrome-stable",
+                        headless=False,
+                        args=chrome_args,
+                        viewport={"width": 1920, "height": 1080},
+                        accept_downloads=True,
                     )
-                    record_account_success(conn, account_id)
-                finally:
-                    conn.close()
-                clear_failed_accounts_for_job(job_id)
+                    page = context.pages[0] if context.pages else context.new_page()
 
-                # Simpan context sebagai warm session
-                warm_context = context
-                warm_page = page
-                warm_account = account
-                warm_lock = profile_lock
-                warm_batch_count = 1
-                warm_character_id = str(job["character_id"]) if job["character_id"] else None
-                last_activity_time = time.time()
-                logger.info(
-                    f"[WorkerSlot-{worker_slot_id}] Job {job_id} SUKSES! Browser tetap warm untuk job berikutnya (char={warm_character_id})."
-                )
+                    raw_image = execute_flow_generation(page, selectors, job, account, is_warm=False)
 
-            except PermissionError as e:
-                err_str = str(e)
-                logger.error(
-                    f"[WorkerSlot-{worker_slot_id}] PermissionError (login expired) pada Job {job_id} "
-                    f"Akun #{account_id}: {err_str}"
-                )
-                debug_fn = f"{job_id}_err.png"
-                debug_path = DEBUG_DIR / debug_fn
-                try:
-                    if page:
-                        page.screenshot(path=str(debug_path), full_page=True)
-                        debug_url = f"/media/debug/{debug_fn}"
-                    else:
-                        debug_url = None
-                except Exception:
-                    debug_url = None
+                    img_filename = f"{job_id}.jpg"
+                    img_disk_path = MEDIA_DIR / img_filename
+                    save_flow_image_jpeg(raw_image, img_disk_path, quality=95)
+                    image_url = f"/media/images/{img_filename}"
 
-                if context:
+                    conn = get_db_connection()
                     try:
-                        context.close()
-                    except Exception:
-                        pass
+                        _complete_job_and_advance_tx(
+                            conn, job_id, account_id, img_filename, image_url
+                        )
+                    finally:
+                        conn.close()
+                    clear_failed_accounts_for_job(job_id)
 
-                conn = get_db_connection()
-                try:
-                    handle_job_failure_and_failover(
-                        conn,
-                        job_id,
-                        account_id,
-                        err_str,
-                        is_permission_error=True,
-                        debug_screenshot_url=debug_url,
-                        cooldown_minutes=cooldown_minutes,
+                    # Simpan context sebagai warm session
+                    warm_context = context
+                    warm_page = page
+                    warm_account = account
+                    warm_lock = profile_lock
+                    warm_batch_count = 1
+                    warm_character_id = str(job["character_id"]) if job["character_id"] else None
+                    last_activity_time = time.time()
+                    logger.info(
+                        f"[WorkerSlot-{worker_slot_id}] Job {job_id} SUKSES! Browser tetap warm untuk job berikutnya (char={warm_character_id})."
                     )
-                finally:
-                    conn.close()
 
-                profile_lock.release()
-                warm_context = None
-                warm_page = None
-                warm_account = None
-                warm_lock = None
-                warm_batch_count = 0
-                warm_character_id = None
-                time.sleep(1.5)
-
-            except Exception as e:
-                err_str = str(e)
-                logger.error(f"[WorkerSlot-{worker_slot_id}] Gagal memproses Job {job_id} pada Akun #{account_id}: {err_str}")
-                debug_fn = f"{job_id}_err.png"
-                debug_path = DEBUG_DIR / debug_fn
-                try:
-                    if page:
-                        page.screenshot(path=str(debug_path), full_page=True)
-                        debug_url = f"/media/debug/{debug_fn}"
-                    else:
-                        debug_url = None
-                except Exception:
-                    debug_url = None
-
-                if context:
+                except PermissionError as e:
+                    err_str = str(e)
+                    logger.error(
+                        f"[WorkerSlot-{worker_slot_id}] PermissionError (login expired) pada Job {job_id} "
+                        f"Akun #{account_id}: {err_str}"
+                    )
+                    debug_fn = f"{job_id}_err.png"
+                    debug_path = DEBUG_DIR / debug_fn
                     try:
-                        context.close()
+                        if page:
+                            page.screenshot(path=str(debug_path), full_page=True)
+                            debug_url = f"/media/debug/{debug_fn}"
+                        else:
+                            debug_url = None
                     except Exception:
-                        pass
+                        debug_url = None
 
-                conn = get_db_connection()
-                try:
-                    handle_job_failure_and_failover(
-                        conn,
-                        job_id,
-                        account_id,
-                        err_str,
-                        is_proxy_offline=isinstance(e, ProxyOfflineError) or ("SOCKS5_PROXY_OFFLINE" in err_str),
-                        debug_screenshot_url=debug_url,
-                        cooldown_minutes=cooldown_minutes,
-                    )
-                finally:
-                    conn.close()
+                    if context:
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
 
-                profile_lock.release()
-                warm_context = None
-                warm_page = None
-                warm_account = None
-                warm_lock = None
-                warm_batch_count = 0
-                warm_character_id = None
-                time.sleep(3.0)
+                    conn = get_db_connection()
+                    try:
+                        handle_job_failure_and_failover(
+                            conn,
+                            job_id,
+                            account_id,
+                            err_str,
+                            is_permission_error=True,
+                            debug_screenshot_url=debug_url,
+                            cooldown_minutes=cooldown_minutes,
+                        )
+                    finally:
+                        conn.close()
+
+                    profile_lock.release()
+                    warm_context = None
+                    warm_page = None
+                    warm_account = None
+                    warm_lock = None
+                    warm_batch_count = 0
+                    warm_character_id = None
+                    time.sleep(1.5)
+
+                except Exception as e:
+                    err_str = str(e)
+                    logger.error(f"[WorkerSlot-{worker_slot_id}] Gagal memproses Job {job_id} pada Akun #{account_id}: {err_str}")
+                    debug_fn = f"{job_id}_err.png"
+                    debug_path = DEBUG_DIR / debug_fn
+                    try:
+                        if page:
+                            page.screenshot(path=str(debug_path), full_page=True)
+                            debug_url = f"/media/debug/{debug_fn}"
+                        else:
+                            debug_url = None
+                    except Exception:
+                        debug_url = None
+
+                    if context:
+                        try:
+                            context.close()
+                        except Exception:
+                            pass
+
+                    conn = get_db_connection()
+                    try:
+                        handle_job_failure_and_failover(
+                            conn,
+                            job_id,
+                            account_id,
+                            err_str,
+                            is_proxy_offline=isinstance(e, ProxyOfflineError) or ("SOCKS5_PROXY_OFFLINE" in err_str),
+                            is_rate_limit=isinstance(e, RateLimitError),
+                            debug_screenshot_url=debug_url,
+                            cooldown_minutes=cooldown_minutes,
+                        )
+                    finally:
+                        conn.close()
+
+                    profile_lock.release()
+                    warm_context = None
+                    warm_page = None
+                    warm_account = None
+                    warm_lock = None
+                    warm_batch_count = 0
+                    warm_character_id = None
+                    time.sleep(3.0)
 
         # On shutdown
         close_warm_context()
@@ -2526,7 +3789,9 @@ def main():
     try:
         startup_conn = get_db_connection()
         try:
+            ensure_worker_sqlite_schema(startup_conn)
             recover_all_busy_accounts_on_startup(startup_conn)
+            reconcile_running_render_batches(startup_conn)
         finally:
             startup_conn.close()
 
@@ -2548,6 +3813,8 @@ def main():
                 reset_daily_counts_if_needed(conn)
                 auto_recover_cooldown_accounts(conn)
                 cleanup_stale_busy_accounts(conn, stale_threshold_minutes=6)
+                requeue_stale_processing_jobs(conn, stale_threshold_minutes=10)
+                reconcile_running_render_batches(conn)
             finally:
                 conn.close()
 

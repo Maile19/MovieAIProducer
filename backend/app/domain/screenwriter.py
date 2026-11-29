@@ -380,20 +380,13 @@ def get_act_bounds(total_scenes: int, structure_type: str = "4_act") -> list[tup
     return bounds
 
 
-def _determine_scene_duration(act: int, duration_mode: str) -> float:
-    """Determine duration based on pacing mode: dynamic Hollywood curve, flat_10s, flat_15s, flat_5s."""
-    mode = (duration_mode or "dynamic").lower()
-    if mode == "flat_10s":
-        return 10.0
-    elif mode == "flat_15s":
-        return 15.0
-    elif mode == "flat_5s":
+def _determine_scene_duration(act: int, duration_mode: str = "flat_10s") -> float:
+    """Determine scene duration (max 10.0s; default 10.0s across all acts)."""
+    mode = (duration_mode or "flat_10s").lower()
+    if mode == "flat_5s":
         return 5.0
-    elif mode == "dynamic":
-        # Hollywood cinematic pacing curve across acts 1 to 5:
-        # Odd acts (1, 3, 5): Exposition, character depth, and emotional descent -> 15.0s
-        # Even acts (2, 4): Rising tension, trials, and climactic action -> 10.0s
-        return 15.0 if act % 2 == 1 else 10.0
+    if mode in ("flat_10s", "flat_15s", "dynamic"):
+        return 10.0
     return 10.0
 
 class ProjectNarrativeContext(BaseModel):
@@ -704,10 +697,10 @@ Your principles:
    - Act II-B: Descent, betrayal, systemic pressure, and the devastating All Is Lost crisis.
    - Act III/IV: Climax, philosophical reckonings, catharsis, and master resolution.
 3. Dialogue Pacing & Calibration:
-   - Dialogue must be tight, subtext-rich, and tailored to the scene's target duration.
-   - For 5s scenes: maximum 14 words.
-   - For 10s scenes: maximum 28 words.
-   - For 15s scenes: maximum 42 words.
+   - Dialogue must be tight, subtext-rich, and tailored to the scene's target duration (default 10s, max 10s).
+   - For 10s scenes (default): maximum 28 words.
+   - For 5s micro-cut scenes: maximum 14 words.
+   - Never generate scenes exceeding 10s.
    - If non-verbal, provide vivid atmospheric sound design in brackets e.g. '[SFX: ...]'.
 4. Cast Consistency: In scenes, strictly feature the assigned ensemble cast characters. Do not invent unrelated protagonist names when cast characters exist.
 5. Biometric Distinctiveness: Detail precise bone structure, jawline, eye color, skin texture, hairstyle, signature costume, and physical posture so characters can be visually locked for 50+ scenes.
@@ -3124,9 +3117,24 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
         cold_open_30s: dict[str, Any] | None = None,
         project_title: str | None = None,
         structure_type: str = "4_act",
+        blueprint_contract: Any = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Phase A: Generate Master Story Treatment and Beat Sheet strictly via LLM without procedural mock fallbacks."""
+        from backend.app.domain.blueprint_presets import BlueprintRuntimeContract
+
+        contract: BlueprintRuntimeContract | None = None
+        if isinstance(blueprint_contract, BlueprintRuntimeContract):
+            contract = blueprint_contract
+        elif isinstance(blueprint_contract, dict) and blueprint_contract.get("preset_id"):
+            contract = BlueprintRuntimeContract(**blueprint_contract)
+
+        if contract is not None:
+            structure_type = contract.screenwriter_config.structure_type
+            total_scenes = contract.screenwriter_config.total_scenes
+            if contract.user_overrides.premise and not premise:
+                premise = contract.user_overrides.premise
+
         if isinstance(project_context, dict):
             genre = project_context.get("genre_tone") or project_context.get("genre", "Cinematic Drama")
             world = project_context.get("world_setting", "Cinematic Universe")
@@ -3137,14 +3145,14 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
                 or project_context.get("style_code")
             )
             film_title = project_title or project_context.get("title") or title or "Cinema Feature"
-            film_premise = project_context.get("synopsis") or premise or "A compelling dramatic cinematic journey."
+            film_premise = premise or project_context.get("synopsis") or "A compelling dramatic cinematic journey."
         elif project_context:
             genre = project_context.genre_tone or "Cinematic Drama"
             world = project_context.world_setting or "Cinematic Universe"
             style = project_context.style_name or "Hollywood Cinematic"
             style_code = getattr(project_context, "master_style_code", None)
             film_title = project_title or project_context.title or title or "Cinema Feature"
-            film_premise = project_context.synopsis or premise or "A compelling dramatic cinematic journey."
+            film_premise = premise or project_context.synopsis or "A compelling dramatic cinematic journey."
         else:
             genre = "Cinematic Drama"
             world = "Cinematic Universe"
@@ -3153,8 +3161,21 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             film_title = project_title or title or "Cinema Feature"
             film_premise = premise or "A compelling dramatic cinematic journey."
 
-        bounds = get_act_bounds(total_scenes, structure_type=structure_type)
-        num_acts = len(bounds)
+        if contract is not None:
+            style_code = contract.director_matrix_defaults.default_style_code or style_code
+            bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
+            num_acts = len(bounds)
+            struct_label = f"5-Act Freytag's Pyramid ({contract.name})"
+            act_labels_list = [
+                {"act_number": a.act_number, "title": a.stage_name, "mandate": a.dramatic_mandate}
+                for a in contract.screenwriter_config.freytag_act_distribution
+            ]
+        else:
+            bounds = get_act_bounds(total_scenes, structure_type=structure_type)
+            num_acts = len(bounds)
+            struct_cfg = STRUCTURE_DEFINITIONS.get(structure_type, STRUCTURE_DEFINITIONS["4_act"])
+            struct_label = struct_cfg["label"]
+            act_labels_list = struct_cfg["act_labels"]
 
         # Format cast context with Voice DNA + 5-State emotional arcs
         cast_str, _ = self._format_cast_continuity_context(
@@ -3164,14 +3185,26 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             total_acts=num_acts,
         )
 
-        struct_cfg = STRUCTURE_DEFINITIONS.get(structure_type, STRUCTURE_DEFINITIONS["4_act"])
-        struct_label = struct_cfg["label"]
-        act_labels_list = struct_cfg["act_labels"]
-
-        cold_open_enabled = bool(cold_open_30s and cold_open_30s.get("enabled"))
         cold_open_inst = ""
-        if cold_open_enabled:
-            cold_open_inst = """
+        if contract is not None and contract.screenwriter_config.cold_open.enabled:
+            co = contract.screenwriter_config.cold_open
+            co_start, co_end = co.scene_range
+            if co.mode == "extended_spectacle_180s":
+                cold_open_inst = (
+                    f"\nEXTENDED VISUAL SPECTACLE COLD OPEN ({co.duration_seconds:.0f}s | Scenes {co_start:02d}-{co_end:02d}):\n"
+                    f"- {co.separation_rule}\n"
+                    f"- Linear core dramatic conflict begins AFTER Scene {co_end:02d} (at Scene {co_end + 1:02d}).\n"
+                )
+            else:
+                cold_open_inst = (
+                    f"\nCOLD OPEN ARCHITECTURE ({co.mode} | {co.duration_seconds:.0f}s | Scenes {co_start:02d}-{co_end:02d}):\n"
+                    f"- {co.separation_rule}\n"
+                    f"- Linear progression resumes at Scene {co_end + 1:02d}.\n"
+                )
+        else:
+            cold_open_enabled = bool(cold_open_30s and cold_open_30s.get("enabled"))
+            if cold_open_enabled:
+                cold_open_inst = """
 COLD OPEN (30-SECOND VISUAL HOOK MONTAGE) MANDATE:
 Act I dramatic goal MUST explicitly mandate:
 - Scenes 01-03: High-energy visual teaser hook montage (0-10s in-media-res hook & hero prop reveal, 10-20s escalating obstacle/rival confrontation, 20-30s climax preview & rewind/cut to linear start).
@@ -3180,8 +3213,28 @@ Act I dramatic goal MUST explicitly mandate:
 
         acts_boundary_desc = "\n".join(
             f"- Act {idx + 1} ({act_labels_list[idx]['title']}): Scenes {b[0]} to {b[1]}"
+            + (f" | Mandate: {act_labels_list[idx].get('mandate')}" if act_labels_list[idx].get("mandate") else "")
             for idx, b in enumerate(bounds)
         )
+
+        preset_contract_block = ""
+        if contract is not None:
+            active_blocks = [b for b in contract.retention_blocks if b.enabled]
+            blocks_txt = "\n".join(
+                f"  {b.order_index + 1}. [Act {b.act_number} | Sc {b.scene_anchor}] ({b.hook_type}): {b.mechanic}"
+                for b in active_blocks
+            )
+            dlg = contract.screenwriter_config.dialogue_calibration
+            tr = contract.transition_rules
+            preset_contract_block = (
+                f"\n[ACTIVE MASTER BLUEPRINT PRESET: {contract.name} ({contract.preset_id})]\n"
+                f"Emotional Arc Thesis: {contract.emotional_arc_thesis}\n"
+                f"Dialogue Envelope: spoken_allowed={dlg.spoken_dialogue_allowed}, WPS={dlg.wps_min}-{dlg.wps_max}, "
+                f"subtext_ratio={dlg.subtext_ratio}, tone_shift={contract.user_overrides.tone_shift:+.2f}\n"
+                f"Transition Grammar: primary={tr.primary_transition} (J={tr.j_cut_offset_sec}s), "
+                f"secondary={tr.secondary_transition} (L={tr.l_cut_offset_sec}s), motif={tr.recurring_motif_mandate}\n"
+                f"Creator Retention Sequencer (honor exact order):\n{blocks_txt}\n"
+            )
 
         acts_json_example = ",\n".join(
             f"""    {{
@@ -3199,7 +3252,7 @@ Act I dramatic goal MUST explicitly mandate:
 
 Film Title: {film_title}
 Genre/Tone: {genre}
-Master Style: {style}
+Master Style: {style} ({style_code or 'Default'})
 World Setting: {world}
 Premise / Logline Concept: {film_premise}
 Total Scenes Target: {total_scenes}
@@ -3210,33 +3263,63 @@ Ensemble Cast Available:
 
 Scene Boundaries ({num_acts} Acts):
 {acts_boundary_desc}
-{cold_open_inst}"""
+{cold_open_inst}{preset_contract_block}"""
 
-        sw_rag_res, rag_result = await asyncio.gather(
+        sw_struct_res, sw_rag_res, sw_voice_res, rag_result = await asyncio.gather(
+            ScreenwriterRAGClient.retrieve_structure_rules(
+                style_code=style_code,
+                structure_type=structure_type,
+                total_scenes=total_scenes,
+                query=f"{film_title} {genre} {film_premise[:220]}".strip(),
+                top_k=4,
+            ),
             ScreenwriterRAGClient.retrieve_treatment_beats(
                 style_code=style_code,
                 structure_type=structure_type,
                 genre_tone=genre,
                 premise=film_premise,
-                top_k=3,
+                top_k=4,
+            ),
+            ScreenwriterRAGClient.retrieve_character_voice(
+                style_code=style_code,
+                genre_tone=genre,
+                roles=[str(c.get("role") or "PROTAGONIST") for c in (characters or [])[:4]] or None,
+                top_k=2,
             ),
             DirectorRAGClient.retrieve(
                 scene_beat=film_premise,
                 genre=genre,
                 style_code=style_code,
-                top_k=2,
+                top_k=3,
             ),
         )
+        rag_telemetry = [
+            t
+            for t in (
+                sw_struct_res.get("telemetry"),
+                sw_rag_res.get("telemetry"),
+                sw_voice_res.get("telemetry"),
+                rag_result.get("telemetry"),
+            )
+            if isinstance(t, dict)
+        ]
+
         sw_family = sw_rag_res.get("style_family") or get_style_family(style_code or "")
         sw_directives = sw_rag_res.get("writing_directives") or {}
+        sw_struct_block = str(sw_struct_res.get("prompt_block") or "").strip()
         sw_prompt_block = str(sw_rag_res.get("prompt_block") or "").strip()
-        if sw_prompt_block or sw_directives:
+        sw_voice_block = str(sw_voice_res.get("prompt_block") or "").strip()
+        if sw_struct_block or sw_prompt_block or sw_directives or sw_voice_block:
             dir_summary = sw_directives.get("pacing_rules") or STYLE_FAMILY_WRITING_DIRECTIVES.get(sw_family, "")
             prompt += f"\n[SCREENWRITER CRAFT & DRAMATURGY] (style_family={sw_family})\n"
             if dir_summary:
                 prompt += f"Style Pacing Directives: {dir_summary}\n"
+            if sw_struct_block:
+                prompt += f"{sw_struct_block}\n"
             if sw_prompt_block:
                 prompt += f"{sw_prompt_block}\n"
+            if sw_voice_block:
+                prompt += f"{sw_voice_block}\n"
 
         rag_block = DirectorRAGClient.format_treatment_grammar(rag_result)
         if rag_block:
@@ -3284,13 +3367,23 @@ Return a strictly valid JSON object matching this schema:
                 f"Strict LLM Mode prevented mock data fallback. Please retry."
             )
 
+        # Normalize act boundaries to exact contract bounds
+        for idx, act_item in enumerate(parsed_acts):
+            if isinstance(act_item, dict) and idx < len(bounds):
+                act_item["act_number"] = idx + 1
+                act_item["start_scene"] = bounds[idx][0]
+                act_item["end_scene"] = bounds[idx][1]
+
         parsed["act_summaries"] = {}
         parsed["total_scenes"] = total_scenes
         parsed["structure_type"] = structure_type
         parsed["structure_name"] = struct_label
         parsed["used_fallback"] = False
-
-        if cold_open_30s:
+        parsed["rag_telemetry"] = rag_telemetry
+        if contract is not None:
+            parsed["blueprint_preset_id"] = contract.preset_id
+            parsed["cold_open_30s"] = contract.screenwriter_config.cold_open.model_dump(mode="json")
+        elif cold_open_30s:
             parsed["cold_open_30s"] = cold_open_30s
             if cold_open_30s.get("enabled"):
                 for act in parsed.get("acts", []):
@@ -3317,8 +3410,23 @@ Return a strictly valid JSON object matching this schema:
         cold_open_30s: dict[str, Any] | None = None,
         project_title: str | None = None,
         structure_type: str = "4_act",
+        blueprint_contract: Any = None,
     ) -> list[dict[str, Any]]:
         """Phase A Multi-Option Pitch Engine (Strict LLM Mode): generate 3 distinct narrative spines."""
+        from backend.app.domain.blueprint_presets import BlueprintRuntimeContract
+
+        contract: BlueprintRuntimeContract | None = None
+        if isinstance(blueprint_contract, BlueprintRuntimeContract):
+            contract = blueprint_contract
+        elif isinstance(blueprint_contract, dict) and blueprint_contract.get("preset_id"):
+            contract = BlueprintRuntimeContract(**blueprint_contract)
+
+        if contract is not None:
+            structure_type = contract.screenwriter_config.structure_type
+            total_scenes = contract.screenwriter_config.total_scenes
+            if contract.user_overrides.premise and not premise:
+                premise = contract.user_overrides.premise
+
         if isinstance(project_context, dict):
             genre = project_context.get("genre_tone") or project_context.get("genre", "Cinematic Drama")
             world = project_context.get("world_setting", "Cinematic Universe")
@@ -3329,24 +3437,34 @@ Return a strictly valid JSON object matching this schema:
                 or project_context.get("style_code")
             )
             film_title = project_title or project_context.get("title") or title or "Cinema Feature"
-            film_premise = project_context.get("synopsis") or premise or "A compelling dramatic cinematic journey."
+            film_premise = premise or project_context.get("synopsis") or "A compelling dramatic cinematic journey."
         elif project_context:
             genre = project_context.genre_tone or "Cinematic Drama"
             world = project_context.world_setting or "Cinematic Universe"
             style = project_context.style_name or "Hollywood Cinematic"
             style_code = getattr(project_context, "master_style_code", None)
             film_title = project_title or project_context.title or title or "Cinema Feature"
-            film_premise = project_context.synopsis or premise or "A compelling dramatic cinematic journey."
+            film_premise = premise or project_context.synopsis or "A compelling dramatic cinematic journey."
         else:
             genre, world, style, style_code = "Cinematic Drama", "Cinematic Universe", "Hollywood Cinematic", None
             film_title = project_title or title or "Cinema Feature"
             film_premise = premise or "A compelling dramatic cinematic journey."
 
-        bounds = get_act_bounds(total_scenes, structure_type=structure_type)
-        num_acts = len(bounds)
-        struct_cfg = STRUCTURE_DEFINITIONS.get(structure_type, STRUCTURE_DEFINITIONS["4_act"])
-        struct_label = struct_cfg["label"]
-        act_labels_list = struct_cfg["act_labels"]
+        if contract is not None:
+            style_code = contract.director_matrix_defaults.default_style_code or style_code
+            bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
+            num_acts = len(bounds)
+            struct_label = f"5-Act Freytag's Pyramid ({contract.name})"
+            act_labels_list = [
+                {"act_number": a.act_number, "title": a.stage_name}
+                for a in contract.screenwriter_config.freytag_act_distribution
+            ]
+        else:
+            bounds = get_act_bounds(total_scenes, structure_type=structure_type)
+            num_acts = len(bounds)
+            struct_cfg = STRUCTURE_DEFINITIONS.get(structure_type, STRUCTURE_DEFINITIONS["4_act"])
+            struct_label = struct_cfg["label"]
+            act_labels_list = struct_cfg["act_labels"]
 
         cast_str, _ = self._format_cast_continuity_context(
             project_context=project_context,
@@ -3376,12 +3494,23 @@ Return a strictly valid JSON object matching this schema:
         dir_block = DirectorRAGClient.format_treatment_grammar(dir_rag_res)
         pacing_summary = sw_directives.get("pacing_rules") or STYLE_FAMILY_WRITING_DIRECTIVES.get(sw_family, "")
 
-        cold_open_enabled = bool(cold_open_30s and cold_open_30s.get("enabled"))
-        cold_open_inst = (
-            "\nCOLD OPEN (30s): Each variant MUST specify a 'cold_open_hook' teasing peak Act III/climax tension in Scenes 01-03 before Scene 04's linear opening."
-            if cold_open_enabled
-            else ""
+        cold_open_enabled = (
+            bool(contract.screenwriter_config.cold_open.enabled)
+            if contract is not None
+            else bool(cold_open_30s and cold_open_30s.get("enabled"))
         )
+        if contract is not None and cold_open_enabled:
+            co = contract.screenwriter_config.cold_open
+            cold_open_inst = (
+                f"\nCOLD OPEN ({co.mode} | Scenes {co.scene_range[0]}-{co.scene_range[1]}): "
+                f"Each variant MUST specify a 'cold_open_hook' adhering to: {co.separation_rule}"
+            )
+        else:
+            cold_open_inst = (
+                "\nCOLD OPEN (30s): Each variant MUST specify a 'cold_open_hook' teasing peak Act III/climax tension in Scenes 01-03 before Scene 04's linear opening."
+                if cold_open_enabled
+                else ""
+            )
         acts_boundary_desc = "\n".join(
             f"- Act {idx + 1} ({act_labels_list[idx]['title']}): Scenes {b[0]} to {b[1]}"
             for idx, b in enumerate(bounds)
@@ -3453,7 +3582,7 @@ Return a strictly valid JSON object matching this schema:
             for a_idx, bound in enumerate(bounds):
                 src_act = acts_in[a_idx] if a_idx < len(acts_in) and isinstance(acts_in[a_idx], dict) else {}
                 goal_txt = str(src_act.get("dramatic_goal") or f"Dramatic escalation for Act {a_idx + 1}.").strip()
-                if a_idx == 0 and cold_open_enabled and "Cold Open (Scenes 01-03)" not in goal_txt:
+                if a_idx == 0 and cold_open_enabled and contract is None and "Cold Open (Scenes 01-03)" not in goal_txt:
                     goal_txt = f"Cold Open (Scenes 01-03): High-stakes visual hook montage. Linear narrative starts at Scene 04: {goal_txt}"
                 normalized_acts.append({
                     "act_number": a_idx + 1,
@@ -3464,7 +3593,11 @@ Return a strictly valid JSON object matching this schema:
                     "key_beat": str(src_act.get("key_beat") or f"Act {a_idx + 1} Turning Point"),
                 })
             vid_fb, lbl_fb = default_specs[idx]
-            co_payload = dict(cold_open_30s) if cold_open_30s else None
+            co_payload = (
+                contract.screenwriter_config.cold_open.model_dump(mode="json")
+                if contract is not None
+                else (dict(cold_open_30s) if cold_open_30s else None)
+            )
             if co_payload and raw_v.get("cold_open_hook"):
                 co_payload["hook_preview"] = str(raw_v["cold_open_hook"]).strip()
             normalized_variants.append({
@@ -3482,6 +3615,11 @@ Return a strictly valid JSON object matching this schema:
                 "act_summaries": {},
                 "cold_open_30s": co_payload,
                 "used_fallback": False,
+                "rag_telemetry": [
+                    t
+                    for t in (sw_rag_res.get("telemetry"), dir_rag_res.get("telemetry"))
+                    if isinstance(t, dict)
+                ],
             })
         if len(normalized_variants) < 3:
             raise RuntimeError("Polya AI Screenwriter: Could not assemble 3 valid Master Treatment variants.")
@@ -3499,32 +3637,60 @@ Return a strictly valid JSON object matching this schema:
         project_context: ProjectNarrativeContext | dict[str, Any] | None = None,
         previous_act_summaries: dict[int, str] | None = None,
         characters: list[dict[str, Any]] | None = None,
-        duration_mode: str = "dynamic",
+        duration_mode: str = "flat_10s",
         cold_open_30s: dict[str, Any] | None = None,
         premise: str = "",
         structure_type: str = "4_act",
+        blueprint_contract: Any = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Phase B: Generate scenes for a single Act strictly via LLM with context chaining and sub-chunking."""
+        """Phase B: Generate scenes for a single Act strictly via LLM with full 8766+8765 RAG & context chaining."""
+        from backend.app.domain.blueprint_presets import BlueprintRuntimeContract
+
         if treatment is None:
             treatment = {}
 
-        st_type = treatment.get("structure_type") or structure_type or "4_act"
-        bounds = get_act_bounds(total_scenes, structure_type=st_type)
-        num_acts = len(bounds)
-        if not (1 <= act_number <= num_acts):
-            raise ValueError(
-                f"Invalid act number {act_number} for structure '{st_type}'. Expected 1 to {num_acts}."
+        contract: BlueprintRuntimeContract | None = None
+        if isinstance(blueprint_contract, BlueprintRuntimeContract):
+            contract = blueprint_contract
+        elif isinstance(blueprint_contract, dict) and blueprint_contract.get("preset_id"):
+            contract = BlueprintRuntimeContract(**blueprint_contract)
+
+        if contract is not None:
+            st_type = contract.screenwriter_config.structure_type
+            total_scenes = contract.screenwriter_config.total_scenes
+            bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
+            num_acts = len(bounds)
+            if not (1 <= act_number <= num_acts):
+                raise ValueError(f"Invalid act number {act_number} for 5-Act Freytag contract.")
+            act_dist = contract.screenwriter_config.freytag_act_distribution[act_number - 1]
+            start_scene, end_scene = act_dist.start_scene, act_dist.end_scene
+            co_obj = contract.screenwriter_config.cold_open
+            cold_open_cfg = co_obj.model_dump(mode="json")
+            cold_open_active = bool(co_obj.enabled and not (co_obj.scene_range[1] < start_scene or co_obj.scene_range[0] > end_scene))
+            mode_norm = (duration_mode or "").lower()
+            if mode_norm == "flat_5s":
+                scene_duration = 5.0
+            elif mode_norm == "flat_10s":
+                scene_duration = 10.0
+            else:
+                scene_duration = min(10.0, float(act_dist.target_scene_duration_sec or 10.0))
+        else:
+            st_type = treatment.get("structure_type") or structure_type or "4_act"
+            bounds = get_act_bounds(total_scenes, structure_type=st_type)
+            num_acts = len(bounds)
+            if not (1 <= act_number <= num_acts):
+                raise ValueError(
+                    f"Invalid act number {act_number} for structure '{st_type}'. Expected 1 to {num_acts}."
+                )
+            start_scene, end_scene = bounds[act_number - 1]
+            cold_open_cfg = (
+                cold_open_30s
+                or treatment.get("cold_open_30s")
+                or treatment.get("preset_data", {}).get("storyboard_defaults", {}).get("cold_open_30s")
             )
-
-        start_scene, end_scene = bounds[act_number - 1]
-
-        cold_open_cfg = (
-            cold_open_30s
-            or treatment.get("cold_open_30s")
-            or treatment.get("preset_data", {}).get("storyboard_defaults", {}).get("cold_open_30s")
-        )
-        cold_open_active = bool(act_number == 1 and cold_open_cfg and cold_open_cfg.get("enabled"))
+            cold_open_active = bool(act_number == 1 and cold_open_cfg and cold_open_cfg.get("enabled"))
+            scene_duration = _determine_scene_duration(act_number, duration_mode)
 
         # Extract act dramatic goal and title from treatment
         act_info = next((a for a in treatment.get("acts", []) if a.get("act_number") == act_number), None)
@@ -3562,9 +3728,19 @@ Return a strictly valid JSON object matching this schema:
         act_summary = ""
         recent_scenes_handover: list[dict[str, Any]] = []
 
-        # Target duration and word limits
-        scene_duration = _determine_scene_duration(act_number, duration_mode)
-        max_words = 14 if scene_duration <= 5.0 else (28 if scene_duration <= 10.0 else 42)
+        if contract is not None:
+            dlg_cfg = contract.screenwriter_config.dialogue_calibration
+            spoken_allowed = dlg_cfg.spoken_dialogue_allowed
+            wps_min = dlg_cfg.wps_min
+            wps_max = dlg_cfg.wps_max
+            subtext_ratio = dlg_cfg.subtext_ratio
+            max_words = 0 if not spoken_allowed else max(4, int(round(scene_duration * wps_max)))
+        else:
+            spoken_allowed = True
+            wps_min = 2.0
+            wps_max = 2.8
+            subtext_ratio = 0.70
+            max_words = 14 if scene_duration <= 5.0 else 28
 
         if isinstance(project_context, dict):
             rag_genre = project_context.get("genre_tone") or project_context.get("genre")
@@ -3586,6 +3762,9 @@ Return a strictly valid JSON object matching this schema:
             rag_style_name = ""
             rag_aesthetic_directives = ""
 
+        if contract is not None:
+            rag_style_code = contract.director_matrix_defaults.default_style_code or rag_style_code
+
         if rag_style_code and (not rag_style_name or not rag_aesthetic_directives):
             cat_entry = next((s for s in STYLE_CATALOG if s.get("code") == rag_style_code), None)
             if cat_entry:
@@ -3593,24 +3772,56 @@ Return a strictly valid JSON object matching this schema:
                 rag_aesthetic_directives = rag_aesthetic_directives or cat_entry.get("aesthetic_directives", "")
 
         rag_style_family = get_style_family(rag_style_code or "")
-        duration_tier = "5s_max14" if max_words <= 14 else ("10s_max28" if max_words <= 28 else "15s_max42")
+        duration_tier = "5s_max14" if scene_duration <= 5.0 else "10s_max28"
         rag_scene_beat = f"{act_title}: {act_goal} {key_beat}".strip() or f"Act {act_number}"
 
-        sw_act_res, rag_act_res = await asyncio.gather(
+        # Engage ALL 5 Port 8766 capabilities + Port 8765 Director grammar in parallel
+        sw_struct_res, sw_act_res, sw_dlg_res, sw_voice_res, rag_act_res = await asyncio.gather(
+            ScreenwriterRAGClient.retrieve_structure_rules(
+                style_code=rag_style_code,
+                structure_type=st_type,
+                total_scenes=total_scenes,
+                query=rag_scene_beat,
+                top_k=3,
+            ),
             ScreenwriterRAGClient.retrieve_scene_craft(
                 style_code=rag_style_code,
                 act_number=act_number,
                 narrative_goal=rag_scene_beat,
                 duration_tier=duration_tier,
+                top_k=4,
+            ),
+            ScreenwriterRAGClient.retrieve_dialogue_cut(
+                style_code=rag_style_code,
+                max_words=max_words if max_words > 0 else 14,
+                dialogue_text=rag_scene_beat,
                 top_k=3,
+            ),
+            ScreenwriterRAGClient.retrieve_character_voice(
+                style_code=rag_style_code,
+                genre_tone=rag_genre,
+                roles=[str(c.get("role") or "PROTAGONIST") for c in (characters or [])[:4]] or None,
+                top_k=2,
             ),
             DirectorRAGClient.retrieve(
                 scene_beat=rag_scene_beat,
                 genre=rag_genre,
                 style_code=rag_style_code,
-                top_k=3,
+                top_k=4,
             ),
         )
+        rag_telemetry = [
+            t
+            for t in (
+                sw_struct_res.get("telemetry"),
+                sw_act_res.get("telemetry"),
+                sw_dlg_res.get("telemetry"),
+                sw_voice_res.get("telemetry"),
+                rag_act_res.get("telemetry"),
+            )
+            if isinstance(t, dict)
+        ]
+
         rag_act_block = DirectorRAGClient.format_act_context(rag_act_res)
         sw_directives = sw_act_res.get("writing_directives") or {}
         sw_writing_summary = (
@@ -3621,14 +3832,79 @@ Return a strictly valid JSON object matching this schema:
             )
             or STYLE_FAMILY_WRITING_DIRECTIVES.get(rag_style_family, "")
         )
-        sw_act_block = str(sw_act_res.get("prompt_block") or "").strip()
+        sw_combined_blocks = "\n".join(
+            b
+            for b in (
+                str(sw_struct_res.get("prompt_block") or "").strip(),
+                str(sw_act_res.get("prompt_block") or "").strip(),
+                str(sw_dlg_res.get("prompt_block") or "").strip(),
+                str(sw_voice_res.get("prompt_block") or "").strip(),
+            )
+            if b
+        )
+
+        # Contract retention blocks & editorial grammar for this Act
+        act_retention_lines = ""
+        transition_contract_block = ""
+        dialogue_contract_block = ""
+        if contract is not None:
+            act_blocks = [
+                b for b in contract.retention_blocks
+                if b.enabled and (b.act_number == act_number or (start_scene <= b.scene_anchor <= end_scene))
+            ]
+            if act_blocks:
+                act_retention_lines = "\n[CREATOR RETENTION SEQUENCER TARGETS FOR THIS ACT]\n" + "\n".join(
+                    f"- Scene {b.scene_anchor} (order #{b.order_index + 1}, {b.hook_type}): {b.mechanic}"
+                    for b in act_blocks
+                )
+            tr = contract.transition_rules
+            transition_contract_block = (
+                f"\n[INTER-SCENE TRANSITION GRAMMAR]\n"
+                f"Primary: {tr.primary_transition} (J-Cut lead {tr.j_cut_offset_sec}s) | "
+                f"Secondary: {tr.secondary_transition} (L-Cut carry {tr.l_cut_offset_sec}s)\n"
+                f"Match Cut Policy: {tr.match_cut_policy}\n"
+                f"Dialogue Carry-Over: {tr.dialogue_carry_over} | Recurring Motif: {tr.recurring_motif_mandate}\n"
+            )
+            dlg_cfg = contract.screenwriter_config.dialogue_calibration
+            directives_str = " | ".join(dlg_cfg.directives)
+            if not dlg_cfg.spoken_dialogue_allowed:
+                dialogue_contract_block = (
+                    "\n[NON-VERBAL PANTOMIME MANDATE]\n"
+                    "spoken_dialogue_allowed=FALSE (0.0 WPS). Emit ZERO spoken words; write expressive [SFX: ...] or [VOCALIZATION: ...] cues only.\n"
+                    f"Directives: {directives_str}\n"
+                )
+            else:
+                dialogue_contract_block = (
+                    f"\n[DIALOGUE & SUBTEXT ENVELOPE]\n"
+                    f"Target WPS: {wps_min:.1f}-{wps_max:.1f} | Max Spoken Words per Scene: {max_words}w | "
+                    f"Subtext Ratio: {subtext_ratio:.0%} | Tone Shift: {contract.user_overrides.tone_shift:+.2f}\n"
+                    f"Directives: {directives_str}\n"
+                )
 
         for chunk_idx, (c_start, c_end) in enumerate(chunks):
             chunk_scenes_needed = c_end - c_start + 1
 
             cold_open_instruction = ""
-            if cold_open_active and c_start <= 3:
-                cold_open_instruction = """
+            if cold_open_active:
+                if contract is not None:
+                    co = contract.screenwriter_config.cold_open
+                    co_start, co_end = co.scene_range
+                    if not (co_end < c_start or co_start > c_end):
+                        if co.mode == "extended_spectacle_180s":
+                            cold_open_instruction = f"""
+EXTENDED VISUAL SPECTACLE COLD OPEN ({co.duration_seconds:.0f}s | Scenes {co_start} to {co_end}):
+- Scenes {max(co_start, c_start)} through {min(co_end, c_end)} MUST focus exclusively on high-impact visual spectacle, environmental scale, and sensory awe.
+- STRICT SEPARATION RULE: {co.separation_rule}
+- Linear dramatic escalation begins AFTER Scene {co_end}.
+"""
+                        else:
+                            cold_open_instruction = f"""
+COLD OPEN ARCHITECTURE ({co.mode} | {co.duration_seconds:.0f}s | Scenes {co_start} to {co_end}):
+- STRICT SEPARATION RULE: {co.separation_rule}
+- Scene {co_end + 1} onwards initiates/resumes linear Act progression.
+"""
+                elif c_start <= 3:
+                    cold_open_instruction = """
 COLD OPEN (30-SECOND VISUAL HOOK MONTAGE) MANDATE:
 Scenes 1 through 3 MUST serve as a high-velocity 30-second Cold Open hook montage teasing peak conflict before transitioning to the linear timeline:
 - Scene 1 (0-10s): In-Media-Res Shock Hook + Hero Prop Reveal
@@ -3665,16 +3941,22 @@ Target Scene Duration: {scene_duration} seconds per scene ({duration_tier}).
 
 Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence and active #State wear/wardrobe):
 {cast_str}
-{cold_open_instruction}
+{cold_open_instruction}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}
 PERSISTENT CONTEXT FROM PREVIOUS ACTS:
 {context_str}
 
 {handover_str}
 """
-            if sw_act_block:
-                prompt += f"\n[SCREENWRITER CRAFT & SCENE EXEMPLARS]\n{sw_act_block}\n"
+            if sw_combined_blocks:
+                prompt += f"\n[SCREENWRITER CRAFT & SCENE EXEMPLARS (PORT 8766)]\n{sw_combined_blocks}\n"
             if rag_act_block:
-                prompt += f"\n[DIRECTOR VISUAL GRAMMAR]\n{rag_act_block}\n"
+                prompt += f"\n[DIRECTOR VISUAL GRAMMAR (PORT 8765)]\n{rag_act_block}\n"
+
+            dialogue_rule_line = (
+                "- NON-VERBAL MODE: Emit ZERO spoken words. Provide vivid [SFX: ...] or [VOCALIZATION: ...] physical/audio cues only."
+                if not spoken_allowed
+                else f"- Spoken dialogue line MUST be strictly between 1 and {max_words} words ({wps_min:.1f}-{wps_max:.1f} WPS)."
+            )
 
             prompt += f"""
 ASSIGNMENT:
@@ -3685,13 +3967,14 @@ For each scene provide:
 - narrative_goal (dramatic objective advancing the story beat, explicitly naming interacting characters, reflecting active wardrobe/wear state)
 - speaking_character (name of character speaking from active cast, or 'None' for non-verbal/SFX)
 - dialogue (pacing-calibrated spoken line reflecting speaker's Voice DNA, or [SFX: ...] atmospheric cue)
+- transition_intent (brief editorial transition cue: J_CUT / L_CUT / MATCH_CUT / HARD_CUT + audio/visual bridge)
+- visual_motif_cue (recurring prop/sensory motif anchor if applicable)
 
 DRAMATIC CRAFT & DIALOGUE CALIBRATION:
 - Scene Value Shift: Every scene MUST turn an observable dramatic value (+ to - or - to +) through behavior and conflict, NOT passive summary.
 - Anti-Exposition Rule: Show inner tension via physical action and loaded subtext; never have characters announce plot backstory or feelings on the nose.
 - Scene target duration: {scene_duration}s.
-- Spoken dialogue line MUST be strictly between 1 and {max_words} words (delivery speed of ~2.8 words/sec).
-- For non-verbal or action beats, provide style-authentic atmospheric SFX in brackets e.g. '[SFX: Rain hisses against steel shutter]'.
+{dialogue_rule_line}
 
 Return valid JSON in this exact structure:
 {{
@@ -3702,7 +3985,9 @@ Return valid JSON in this exact structure:
       "slugline": "EXT. LOCATION - TIME",
       "narrative_goal": "Dramatic goal featuring character action",
       "speaking_character": "{char_names[0]}",
-      "dialogue": "Calibrated spoken dialogue line under {max_words} words"
+      "dialogue": "{'[SFX: Physical pantomime foley]' if not spoken_allowed else f'Calibrated spoken dialogue line under {max_words} words'}",
+      "transition_intent": "J_CUT -1.2s ambient pre-lap",
+      "visual_motif_cue": "Recurring prop/motif cue"
     }}
   ]
 }}"""
@@ -3741,6 +4026,8 @@ Return valid JSON in this exact structure:
                             "narrative_goal": str(sc.get("narrative_goal", "")).strip() or f"Act {act_number} dramatic beat.",
                             "dialogue": str(sc.get("dialogue", "")).strip(),
                             "speaking_character": str(sc.get("speaking_character", "")).strip() or char_names[0],
+                            "transition_intent": str(sc.get("transition_intent", "")).strip(),
+                            "visual_motif_cue": str(sc.get("visual_motif_cue", "")).strip(),
                             "is_fallback": False,
                         }
                 except (ValueError, TypeError):
@@ -3772,6 +4059,7 @@ Return valid JSON in this exact structure:
             "act_summary": act_summary,
             "used_fallback": False,
             "scenes": all_generated_scenes,
+            "rag_telemetry": rag_telemetry,
         }
 
     # ==========================================================================
@@ -3779,9 +4067,9 @@ Return valid JSON in this exact structure:
     # ==========================================================================
 
     @staticmethod
-    def _compute_dialogue_pacing_metrics(dialogue_text: str, max_seconds: float) -> dict[str, Any]:
+    def _compute_dialogue_pacing_metrics(dialogue_text: str, max_seconds: float = 10.0) -> dict[str, Any]:
         """Deterministically compute spoken word count, syllables, duration, and pacing pass flags."""
-        safe_max_seconds = max_seconds if max_seconds > 0 else 5.0
+        safe_max_seconds = min(10.0, max_seconds) if max_seconds > 0 else 10.0
         max_allowed_words = max(1, int(safe_max_seconds * 2.8))
 
         # Strip bracketed/parenthetical non-spoken cues like [NON-VERBAL], [SILENT], (beat)
@@ -3861,7 +4149,7 @@ Return valid JSON in this exact structure:
 
         # Deterministic compression helpers when LLM omits or times out
         words = re.findall(r"\S+", re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", dialogue_text or "").strip())
-        max_words = max(1, int((max_seconds if max_seconds > 0 else 5.0) * 2.8))
+        max_words = max(1, int((min(10.0, max_seconds) if max_seconds > 0 else 10.0) * 2.8))
         trimmed_base = (trimmed_hint or "").strip() or " ".join(words[:max_words]).rstrip(",;:")
         clipped_fallback = " ".join(words[: max(1, min(len(words), max(3, max_words - 4)))]).rstrip(",;:")
         if clipped_fallback and clipped_fallback[-1] not in ".!?":
@@ -3901,7 +4189,7 @@ Return valid JSON in this exact structure:
     async def calibrate_dialogue_pacing(
         self,
         dialogue_text: str,
-        max_seconds: float = 5.0,
+        max_seconds: float = 10.0,
         character_name: str | None = None,
         context: str | None = None,
         style_code: str | None = None,
@@ -4249,7 +4537,7 @@ Return valid JSON in this exact structure:
             "   - take_id='subtext_heavy' (Label: 'Subtext-Heavy')\n"
             "   - take_id='visceral_kinetic' (Label: 'Visceral / Kinetic')\n"
             "   - take_id='minimalist_poetic' (Label: 'Minimalist / Poetic')\n"
-            "2. Keep each dialogue strictly under 24 spoken words (2.8 wps) honoring speaker Voice DNA (or atmospheric [SFX: ...] if non-verbal).\n"
+            "2. Keep each dialogue strictly under 28 spoken words (10s @ 2.8 wps) honoring speaker Voice DNA (or atmospheric [SFX: ...] if non-verbal).\n"
             "3. Assign authentic #Cam 01-#Cam 34, #Light 01-#Light 14, and transition_type ('J_CUT' | 'L_CUT' | 'HARD_CUT') per take.\n\n"
             "Return ONLY a JSON object matching:\n"
             "{\n"
@@ -4363,17 +4651,22 @@ Return valid JSON in this exact structure:
         style_family = get_style_family(style_code)
         family_optics = _STYLE_FAMILY_OPTICS_DEFAULTS.get(style_family, _STYLE_FAMILY_OPTICS_DEFAULTS["photorealistic"])
 
-        safe_target = max(1.0, float(target_duration or 5.0))
+        safe_target = min(10.0, max(1.0, float(target_duration or 10.0)))
         if preset.get("single_shot"):
             needed_shots = 1
             shot_durations = [round(safe_target, 1)]
         elif preset_key == "rapid_montage":
-            needed_shots = 1 if safe_target <= 5.0 else (3 if safe_target <= 10.0 else 4)
+            needed_shots = 1 if safe_target <= 5.0 else 3
             per = round(safe_target / needed_shots, 1)
             shot_durations = [per] * needed_shots
+            diff = round(safe_target - sum(shot_durations), 1)
+            shot_durations[-1] = round(shot_durations[-1] + diff, 1)
         else:
-            needed_shots = 1 if safe_target <= 5.0 else (2 if safe_target <= 10.0 else 3)
-            shot_durations = [5.0] * needed_shots
+            needed_shots = 1 if safe_target <= 5.0 else 2
+            per = round(safe_target / needed_shots, 1)
+            shot_durations = [per] * needed_shots
+            diff = round(safe_target - sum(shot_durations), 1)
+            shot_durations[-1] = round(shot_durations[-1] + diff, 1)
 
         sw_res, dir_res = await asyncio.gather(
             ScreenwriterRAGClient.retrieve_scene_craft(

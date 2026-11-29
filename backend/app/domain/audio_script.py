@@ -123,7 +123,7 @@ class AudioScriptCompiler:
 
         for sc in scenes:
             shots = scene_shots.get(getattr(sc, "id", None), [])
-            sc_duration = float(getattr(sc, "duration_target", 5.0) or 5.0)
+            sc_duration = float(getattr(sc, "duration_target", 10.0) or 10.0)
             sc_act = int(getattr(sc, "act_number", 1) or 1)
             sc_num = int(getattr(sc, "scene_number", 1) or 1)
             sc_slug = str(getattr(sc, "slugline", "") or f"SCENE {sc_num:02d}")

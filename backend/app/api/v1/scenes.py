@@ -12,7 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.core.media_cleanup import safe_delete_old_media_file_async
+from backend.app.domain.blueprint_presets import (
+    BlueprintRuntimeContract,
+    list_master_blueprint_presets,
+    resolve_blueprint_contract,
+)
 from backend.app.domain.catalog import validate_matrix_code
+from backend.app.domain.director_blueprint import PolyaDirectorBlueprintEngine
 from backend.app.domain.screenwriter import (
     _STYLE_FAMILY_OPTICS_DEFAULTS,
     PolyaScreenwriterEngine,
@@ -39,24 +46,58 @@ from backend.app.infrastructure.database.models.story import (
 router = APIRouter(tags=["Scenes & Storyboard"])
 
 
+VALID_SCENE_STATUSES = {
+    "PLANNED",
+    "GENERATING",
+    "QC_PASSED",
+    "COMPLETED",
+    "FALLBACK",
+    "IN_PROGRESS",
+    "APPROVED",
+    "LOCKED",
+}
+
+
+def _normalize_and_validate_scene_status(value: str | None) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip().upper()
+    if not normalized or normalized not in VALID_SCENE_STATUSES:
+        allowed = ", ".join(sorted(VALID_SCENE_STATUSES))
+        raise ValueError(f"Invalid scene status '{value}'. Allowed values: {allowed}")
+    return normalized
+
+
+def _parse_scene_uuid(scene_id: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(scene_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid scene UUID")
+
+
 class SceneCreateRequest(BaseModel):
     act_number: int = Field(default=1, ge=1, le=5, description="Act 1 to 5")
     scene_number: int = Field(default=1, ge=1, le=1000, description="Scene number 1 to 1000")
     slugline: str = Field(default="INT. LOCATION - DAY", max_length=255)
     narrative_goal: str = Field(default="", description="Dramatic goal of the scene")
-    duration_target: float = Field(default=10.0, ge=1.0, le=60.0, description="Target seconds (default 10.0, e.g. 5.0, 10.0, 15.0)")
-    status: str = Field(default="PLANNED", description="PLANNED, IN_PROGRESS, APPROVED, LOCKED")
+    duration_target: float = Field(default=10.0, ge=1.0, le=10.0, description="Target seconds (default 10.0, max 10.0; e.g. 5.0, 10.0)")
+    status: str = Field(default="PLANNED", description="PLANNED, GENERATING, QC_PASSED, COMPLETED, FALLBACK, IN_PROGRESS, APPROVED, LOCKED")
     generate_blueprint: bool = Field(default=False, description="If True, auto-generate standard 4-Act blueprint")
     total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes for blueprint (50, 100, 200, 300, 400, 420)")
-    duration_mode: str = Field(default="dynamic", description="Pacing profile: dynamic | flat_10s | flat_15s | flat_5s")
+    duration_mode: str = Field(default="flat_10s", description="Pacing profile: flat_10s | dynamic | flat_5s")
     auto_split_shots: bool = Field(default=True, description="If True, auto-generate calibrated shots matching target duration")
     clear_existing: bool = Field(default=False, description="If True, clears existing scenes before generating new blueprint")
+
+    @field_validator("status")
+    @classmethod
+    def _validate_create_status(cls, value: str) -> str:
+        return _normalize_and_validate_scene_status(value) or "PLANNED"
 
 
 class SceneUpdateRequest(BaseModel):
     slugline: str | None = None
     narrative_goal: str | None = None
-    duration_target: float | None = Field(default=None, ge=1.0, le=60.0)
+    duration_target: float | None = Field(default=None, ge=1.0, le=10.0)
     status: str | None = None
     dialogue: str | None = None
     camera_code: str | None = None
@@ -64,6 +105,11 @@ class SceneUpdateRequest(BaseModel):
     transition_type: str | None = None
     audio_lead_seconds: float | None = None
     auto_split_shots: bool = Field(default=False, description="If True, automatically generate or adjust shots to match target duration")
+
+    @field_validator("status")
+    @classmethod
+    def _validate_update_status(cls, value: str | None) -> str | None:
+        return _normalize_and_validate_scene_status(value)
 
 
 class DirectorPolishRequest(BaseModel):
@@ -91,7 +137,7 @@ class DirectorAdvisorRequest(BaseModel):
 
 
 class SceneAutoSplitRequest(BaseModel):
-    target_duration: float | None = Field(default=None, ge=1.0, le=60.0, description="Target duration in seconds (5.0, 10.0, 15.0)")
+    target_duration: float | None = Field(default=None, ge=1.0, le=10.0, description="Target duration in seconds (5.0 or 10.0; max 10.0)")
     coverage_style: str = Field(
         default="classic_coverage",
         description="Coverage strategy: classic_coverage | visceral_oner | rapid_montage | intimate_subtext",
@@ -99,44 +145,56 @@ class SceneAutoSplitRequest(BaseModel):
 
 
 class BlueprintTreatmentRequest(BaseModel):
-    total_scenes: int = Field(default=100, ge=1, le=500, description="Total scenes (50, 100, 200, 300, 400, 420, 450)")
-    duration_mode: str = Field(default="dynamic", description="dynamic | flat_10s | flat_15s | flat_5s")
+    total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes (50, 100, 200, 300, 400, 420, 450)")
+    duration_mode: str = Field(default="flat_10s", description="flat_10s | dynamic | flat_5s")
     premise: str = Field(default="", description="Story premise / concept from director")
     clear_existing: bool = Field(default=False, description="Clear existing scenes if re-generating")
     structure_type: str = Field(default="4_act", description="3_act | 4_act | youtube_viral | 5_act")
     enable_cold_open: bool | None = Field(
         default=None,
-        description="Explicit 30s Cold Open override; defaults to True for youtube_viral or preset cold_open_30s",
+        description="Explicit Cold Open override; defaults to True for youtube_viral or preset cold_open_30s",
     )
     selected_treatment: dict[str, Any] | None = Field(
         default=None,
         description="Optional user-selected pitch variant from /blueprint/treatment-variants to lock directly",
     )
+    preset_id: str | None = Field(
+        default=None,
+        description="Master Blueprint Preset ID (e.g. kinetic_retention_propulsion, prestige_psychological_crucible)",
+    )
+    user_overrides: dict[str, Any] | None = Field(
+        default=None,
+        description="Creator modular overrides (retention_blocks, cold_open_mode, tone_shift, custom_reference_hooks)",
+    )
 
 
 class BlueprintActGenerateRequest(BaseModel):
     act_number: int = Field(ge=1, le=5, description="Act to generate: 1 to 5")
-    total_scenes: int = Field(default=100, ge=1, le=500, description="Total scenes planned")
-    duration_mode: str = Field(default="dynamic", description="dynamic | flat_10s | flat_15s | flat_5s")
+    total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes planned")
+    duration_mode: str = Field(default="flat_10s", description="flat_10s | dynamic | flat_5s")
     auto_split_shots: bool = Field(default=True, description="Auto-split shots per scene")
     structure_type: str = Field(default="4_act", description="3_act | 4_act | youtube_viral | 5_act")
     enable_cold_open: bool | None = Field(
         default=None,
-        description="Explicit 30s Cold Open override; defaults to True for youtube_viral or preset cold_open_30s",
+        description="Explicit Cold Open override; defaults to True for youtube_viral or preset cold_open_30s",
     )
+    preset_id: str | None = Field(default=None, description="Optional Master Blueprint Preset ID override")
+    user_overrides: dict[str, Any] | None = Field(default=None, description="Optional creator modular overrides")
 
 
 class BlueprintBatchWriteRequest(BaseModel):
-    total_scenes: int = Field(default=100, ge=1, le=500)
-    duration_mode: str = Field(default="dynamic")
+    total_scenes: int = Field(default=50, ge=1, le=500)
+    duration_mode: str = Field(default="flat_10s")
     premise: str = Field(default="")
     auto_split_shots: bool = Field(default=True)
     clear_existing: bool = Field(default=True)
     structure_type: str = Field(default="4_act")
     enable_cold_open: bool | None = Field(
         default=None,
-        description="Explicit 30s Cold Open override; defaults to True for youtube_viral or preset cold_open_30s",
+        description="Explicit Cold Open override; defaults to True for youtube_viral or preset cold_open_30s",
     )
+    preset_id: str | None = Field(default=None, description="Master Blueprint Preset ID")
+    user_overrides: dict[str, Any] | None = Field(default=None, description="Creator modular overrides")
 
 
 class StructureRecommendationRequest(BaseModel):
@@ -147,13 +205,14 @@ class DialogueCalibrationRequest(BaseModel):
     raw_text: str = Field(description="Dialogue or voiceover text line")
     character_name: str = Field(default="Protagonist", description="Speaking character")
     target_language: str = Field(default="id-ID", description="Target locale: id-ID, en-US")
-    max_seconds: float = Field(default=5.0, ge=1.0, le=60.0, description="Maximum duration limit")
+    max_seconds: float = Field(default=10.0, ge=1.0, le=10.0, description="Maximum duration limit (max 10.0s)")
 
 
 class SceneAttachPreviewRequest(BaseModel):
     preview_url: str = Field(..., description="Local or remote URL of the preview image")
     preview_provider: str = Field(default="google_flow", description="Provider used, e.g. google_flow, sd35_large_hf, 9router")
     job_id: str | None = Field(default=None, description="Flow or external job ID if applicable")
+    delete_old_file: bool = Field(default=False, description="Delete old /media/images/ preview file from disk after overwrite")
 
 
 SHOT_CAMERA_TEMPLATES = [
@@ -391,23 +450,6 @@ def _calculate_act_and_beat(scene_num: int, total_scenes: int, structure_type: s
     return len(bounds), "Final Catharsis & Resolution"
 
 
-def _determine_scene_duration(act: int, duration_mode: str) -> float:
-    """Determine duration based on pacing mode: dynamic Hollywood curve, flat_10s, flat_15s, flat_5s."""
-    mode = (duration_mode or "dynamic").lower()
-    if mode == "flat_10s":
-        return 10.0
-    elif mode == "flat_15s":
-        return 15.0
-    elif mode == "flat_5s":
-        return 5.0
-    elif mode == "dynamic":
-        # Hollywood cinematic pacing curve across acts 1 to 5:
-        # Odd acts (1, 3, 5): Exposition, character depth, and emotional descent -> 15.0s
-        # Even acts (2, 4): Rising tension, trials, and climactic action -> 10.0s
-        return 15.0 if act % 2 == 1 else 10.0
-    return 10.0
-
-
 @router.post("/projects/{project_id}/scenes", status_code=status.HTTP_201_CREATED)
 async def create_or_blueprint_scenes(
     project_id: str,
@@ -598,6 +640,101 @@ def _build_cold_open_shot_cue(
     return cue, ("NONE" if shot_idx == 0 else "J_CUT")
 
 
+def _resolve_project_context_resilient(
+    project: ProjectModel,
+    bible: MasterProductionBibleModel | None,
+    chars_data: list[dict[str, Any]],
+    premise: str = "",
+) -> tuple[ProjectNarrativeContext, str | None]:
+    """Build ProjectNarrativeContext without silently dropping Bible/Style anchors."""
+    try:
+        return extract_project_narrative_context(project, bible=bible, characters=chars_data), None
+    except ValueError as exc:
+        settings_dict = project.settings if isinstance(project.settings, dict) else {}
+        bible_styles = bible.style_parameters if (bible and isinstance(bible.style_parameters, dict)) else {}
+        bible_rules = bible.world_rules if (bible and isinstance(bible.world_rules, dict)) else {}
+        style_code = (
+            bible_styles.get("master_style_code")
+            or project.target_style_code
+            or "#Style 01"
+        )
+        ctx = ProjectNarrativeContext(
+            project_id=str(project.id),
+            title=project.title or "Untitled Production",
+            synopsis=(premise or settings_dict.get("synopsis") or f"Feature film production: {project.title}").strip(),
+            genre_tone=str(settings_dict.get("genre") or settings_dict.get("tone") or "Cinematic Drama"),
+            master_style_code=style_code,
+            style_name=str(bible_styles.get("style_name") or style_code),
+            aesthetic_directives=str(bible_styles.get("render_pipeline") or ""),
+            color_grade_emulation=str(bible_styles.get("color_grade_emulation") or ""),
+            world_setting=str(bible_rules.get("world_setting") or settings_dict.get("setting") or "Cinematic Universe"),
+            continuity_rules=[str(r) for r in (bible_rules.get("continuity_rules") or []) if r],
+            environments=[e for e in (bible_rules.get("environments") or []) if isinstance(e, dict)],
+            props=[p for p in (bible_rules.get("props") or []) if isinstance(p, dict)],
+            aspect_ratio=project.aspect_ratio or "16:9",
+            operational_stage=project.operational_stage or 1,
+            cast_characters=chars_data,
+        )
+        return ctx, f"Resilient narrative context synthesized ({exc})"
+
+
+def _resolve_active_blueprint_contract(
+    project: ProjectModel,
+    *,
+    preset_id: str | None = None,
+    total_scenes: int = 50,
+    user_overrides: dict[str, Any] | None = None,
+    premise: str = "",
+    enable_cold_open: bool | None = None,
+    structure_type: str | None = None,
+) -> BlueprintRuntimeContract | None:
+    """Resolve active BlueprintRuntimeContract when a Master Preset is selected or already persisted."""
+    settings_dict = project.settings if isinstance(project.settings, dict) else {}
+    saved_contract = settings_dict.get("blueprint_contract")
+    eff_preset = preset_id or (saved_contract.get("preset_id") if isinstance(saved_contract, dict) else None)
+    if not eff_preset:
+        preset_slug = settings_dict.get("preset_slug") or ""
+        if preset_slug.startswith("blueprint-"):
+            eff_preset = (settings_dict.get("preset_data") or {}).get("storyboard_defaults", {}).get("preset_id")
+    if not eff_preset:
+        return None
+
+    merged_overrides: dict[str, Any] = {}
+    if isinstance(saved_contract, dict) and isinstance(saved_contract.get("user_overrides"), dict):
+        merged_overrides.update(saved_contract["user_overrides"])
+    if isinstance(user_overrides, dict):
+        merged_overrides.update(user_overrides)
+    if premise.strip():
+        merged_overrides["premise"] = premise.strip()
+    if enable_cold_open is not None and "cold_open_enabled" not in (user_overrides or {}):
+        merged_overrides["cold_open_enabled"] = enable_cold_open
+
+    return resolve_blueprint_contract(
+        preset_id=eff_preset,
+        total_scenes=total_scenes,
+        user_overrides=merged_overrides,
+        project_style_code=project.target_style_code,
+    )
+
+
+@router.get("/projects/{project_id}/blueprint/presets", status_code=status.HTTP_200_OK)
+async def get_blueprint_master_presets(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Return the 5 Polya AI Screenwriter x Director Master Blueprint Presets & active project contract."""
+    project = await _resolve_project(project_id, session)
+    settings_dict = project.settings if isinstance(project.settings, dict) else {}
+    return {
+        "data": {
+            "presets": list_master_blueprint_presets(),
+            "active_contract": settings_dict.get("blueprint_contract"),
+            "project_style_code": project.target_style_code,
+        }
+    }
+
+
 @router.post("/projects/{project_id}/blueprint/treatment", status_code=status.HTTP_200_OK)
 async def generate_blueprint_treatment(
     project_id: str,
@@ -605,7 +742,7 @@ async def generate_blueprint_treatment(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """Phase A: Generate Master Story Treatment and Beat Sheet strictly via Polya AI Screenwriter."""
+    """Phase A: Generate Master Story Treatment strictly via Polya AI Screenwriter + Blueprint Preset Contract."""
     project = await _resolve_project(project_id, session)
 
     if payload.clear_existing:
@@ -624,12 +761,26 @@ async def generate_blueprint_treatment(
     )
     bible = (await session.execute(bible_stmt)).scalar_one_or_none()
 
-    try:
-        project_ctx = extract_project_narrative_context(project, bible=bible, characters=chars_data)
-    except Exception:
-        project_ctx = None
+    project_ctx, ctx_warning = _resolve_project_context_resilient(
+        project, bible=bible, chars_data=chars_data, premise=payload.premise
+    )
 
-    cold_open_cfg = _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open)
+    contract = _resolve_active_blueprint_contract(
+        project,
+        preset_id=payload.preset_id,
+        total_scenes=payload.total_scenes,
+        user_overrides=payload.user_overrides,
+        premise=payload.premise,
+        enable_cold_open=payload.enable_cold_open,
+        structure_type=payload.structure_type,
+    )
+
+    cold_open_cfg = (
+        contract.screenwriter_config.cold_open.model_dump(mode="json")
+        if contract is not None
+        else _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open)
+    )
+    eff_structure = contract.screenwriter_config.structure_type if contract is not None else payload.structure_type
 
     if isinstance(payload.selected_treatment, dict) and payload.selected_treatment.get("acts"):
         treatment = dict(payload.selected_treatment)
@@ -646,7 +797,8 @@ async def generate_blueprint_treatment(
                 premise=payload.premise,
                 characters=chars_data,
                 cold_open_30s=cold_open_cfg,
-                structure_type=payload.structure_type,
+                structure_type=eff_structure,
+                blueprint_contract=contract,
             )
         except Exception as exc:
             raise HTTPException(
@@ -659,15 +811,41 @@ async def generate_blueprint_treatment(
     project.settings["treatment"] = treatment
     project.settings["treatment"]["duration_mode"] = payload.duration_mode
     project.settings["treatment"]["total_scenes"] = payload.total_scenes
-    project.settings["treatment"]["structure_type"] = payload.structure_type
+    project.settings["treatment"]["structure_type"] = eff_structure
     if cold_open_cfg is not None:
         project.settings["treatment"]["cold_open_30s"] = cold_open_cfg
     if "act_summaries" not in project.settings["treatment"]:
         project.settings["treatment"]["act_summaries"] = {}
+
+    if contract is not None:
+        project.settings["blueprint_contract"] = contract.model_dump(mode="json")
+        project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
+        if bible and not bible.is_locked:
+            merged_rules = dict(bible.world_rules or {})
+            merged_rules["qc_gate_thresholds"] = project.settings["qc_gate_thresholds"]
+            merged_rules["visual_non_verbal_mode"] = {
+                "enabled": not contract.screenwriter_config.dialogue_calibration.spoken_dialogue_allowed,
+                "spoken_dialogue_allowed": contract.screenwriter_config.dialogue_calibration.spoken_dialogue_allowed,
+            }
+            bible.world_rules = merged_rules
+            flag_modified(bible, "world_rules")
+            if contract.user_overrides.target_style_code:
+                project.target_style_code = contract.user_overrides.target_style_code
+                merged_styles = dict(bible.style_parameters or {})
+                merged_styles["master_style_code"] = contract.user_overrides.target_style_code
+                bible.style_parameters = merged_styles
+                flag_modified(bible, "style_parameters")
+    elif ctx_warning:
+        treatment["context_warning"] = ctx_warning
+
     flag_modified(project, "settings")
     await session.commit()
 
-    return {"data": treatment}
+    return {
+        "data": treatment,
+        "blueprint_contract": project.settings.get("blueprint_contract"),
+        "rag_telemetry": treatment.get("rag_telemetry", []),
+    }
 
 
 @router.post("/projects/{project_id}/blueprint/treatment-variants", status_code=status.HTTP_200_OK)
@@ -688,12 +866,26 @@ async def generate_blueprint_treatment_variants(
         .limit(1)
     )
     bible = (await session.execute(bible_stmt)).scalar_one_or_none()
-    try:
-        project_ctx = extract_project_narrative_context(project, bible=bible, characters=chars_data)
-    except Exception:
-        project_ctx = None
+    project_ctx, _ = _resolve_project_context_resilient(
+        project, bible=bible, chars_data=chars_data, premise=payload.premise
+    )
 
-    cold_open_cfg = _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open)
+    contract = _resolve_active_blueprint_contract(
+        project,
+        preset_id=payload.preset_id,
+        total_scenes=payload.total_scenes,
+        user_overrides=payload.user_overrides,
+        premise=payload.premise,
+        enable_cold_open=payload.enable_cold_open,
+        structure_type=payload.structure_type,
+    )
+    cold_open_cfg = (
+        contract.screenwriter_config.cold_open.model_dump(mode="json")
+        if contract is not None
+        else _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open)
+    )
+    eff_structure = contract.screenwriter_config.structure_type if contract is not None else payload.structure_type
+
     writer = PolyaScreenwriterEngine()
     try:
         variants = await writer.generate_treatment_variants(
@@ -703,7 +895,8 @@ async def generate_blueprint_treatment_variants(
             premise=payload.premise,
             characters=chars_data,
             cold_open_30s=cold_open_cfg,
-            structure_type=payload.structure_type,
+            structure_type=eff_structure,
+            blueprint_contract=contract,
         )
     except Exception as exc:
         raise HTTPException(
@@ -711,7 +904,15 @@ async def generate_blueprint_treatment_variants(
             detail=f"Polya AI Treatment Variants generation failed: {exc}",
         )
 
-    return {"data": {"variants": variants, "structure_type": payload.structure_type, "total_scenes": payload.total_scenes}}
+    rag_telemetry = variants[0].get("rag_telemetry", []) if variants else []
+    return {
+        "data": {
+            "variants": variants,
+            "structure_type": eff_structure,
+            "total_scenes": payload.total_scenes,
+            "rag_telemetry": rag_telemetry,
+        }
+    }
 
 
 @router.post("/projects/{project_id}/blueprint/generate-act", status_code=status.HTTP_200_OK)
@@ -721,7 +922,7 @@ async def generate_blueprint_act(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """Phase B: Generate scenes and auto-split shots for a single Act strictly via Polya AI Screenwriter."""
+    """Phase B: Generate scenes (Polya Screenwriter) & 7-Layer shot plans (Polya Director) for a single Act."""
     project = await _resolve_project(project_id, session)
     now = datetime.now(timezone.utc)
 
@@ -735,19 +936,36 @@ async def generate_blueprint_act(
     )
     bible = (await session.execute(bible_stmt)).scalar_one_or_none()
 
-    try:
-        project_ctx = extract_project_narrative_context(project, bible=bible, characters=chars_data)
-    except Exception:
-        project_ctx = None
+    project_ctx, ctx_warning = _resolve_project_context_resilient(
+        project, bible=bible, chars_data=chars_data
+    )
 
     treatment = (project.settings or {}).get("treatment")
-    structure_type = payload.structure_type or (treatment or {}).get("structure_type", "4_act")
-    cold_open_cfg = _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open)
+    contract = _resolve_active_blueprint_contract(
+        project,
+        preset_id=payload.preset_id,
+        total_scenes=payload.total_scenes,
+        user_overrides=payload.user_overrides,
+        enable_cold_open=payload.enable_cold_open,
+        structure_type=payload.structure_type,
+    )
+
+    structure_type = (
+        contract.screenwriter_config.structure_type
+        if contract is not None
+        else (payload.structure_type or (treatment or {}).get("structure_type", "4_act"))
+    )
+    cold_open_cfg = (
+        contract.screenwriter_config.cold_open.model_dump(mode="json")
+        if contract is not None
+        else _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open)
+    )
     cold_open_active = bool(
         payload.act_number == 1 and cold_open_cfg and cold_open_cfg.get("enabled")
     )
     active_style_code = (
-        getattr(project_ctx, "master_style_code", None)
+        (contract.director_matrix_defaults.default_style_code if contract is not None else None)
+        or getattr(project_ctx, "master_style_code", None)
         or (bible.style_parameters.get("master_style_code") if bible and bible.style_parameters else None)
         or project.target_style_code
         or "#Style 01"
@@ -755,6 +973,7 @@ async def generate_blueprint_act(
     active_style_family = get_style_family(active_style_code)
 
     writer = PolyaScreenwriterEngine()
+    treatment_rag_telemetry: list[dict[str, Any]] = []
     if not treatment:
         try:
             treatment = await writer.generate_master_treatment(
@@ -764,7 +983,9 @@ async def generate_blueprint_act(
                 characters=chars_data,
                 cold_open_30s=cold_open_cfg,
                 structure_type=structure_type,
+                blueprint_contract=contract,
             )
+            treatment_rag_telemetry = list(treatment.get("rag_telemetry") or [])
         except Exception as exc:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
@@ -775,6 +996,9 @@ async def generate_blueprint_act(
         project.settings["treatment"] = treatment
         project.settings["treatment"]["act_summaries"] = {}
         project.settings["treatment"]["structure_type"] = structure_type
+        if contract is not None:
+            project.settings["blueprint_contract"] = contract.model_dump(mode="json")
+            project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
         flag_modified(project, "settings")
         await session.commit()
     elif cold_open_cfg and "cold_open_30s" not in treatment:
@@ -797,6 +1021,7 @@ async def generate_blueprint_act(
             duration_mode=payload.duration_mode,
             cold_open_30s=cold_open_cfg,
             structure_type=structure_type,
+            blueprint_contract=contract,
         )
     except Exception as exc:
         raise HTTPException(
@@ -806,32 +1031,35 @@ async def generate_blueprint_act(
 
     scenes_data = act_result["scenes"]
     act_summary = act_result["act_summary"]
+    sw_rag_telemetry = list(act_result.get("rag_telemetry") or [])
 
-    # Clear existing scenes for this specific act in this project
-    await session.execute(
-        delete(SceneModel).where(
-            SceneModel.project_id == project.id,
-            SceneModel.act_number == payload.act_number,
-        )
-    )
-
-    created_scenes: list[SceneModel] = []
-    created_shots: list[ShotModel] = []
-
+    # Normalize scene targets & legacy cold-open tags before Polya Director batch shot planning
+    legacy_preset_data = (project.settings or {}).get("preset_data") if contract is None else None
+    prepared_scenes: list[dict[str, Any]] = []
     for sc_info in scenes_data:
         s_num = sc_info["scene_number"]
-        if cold_open_active and s_num in (1, 2, 3):
+        if contract is not None:
+            act_dist = contract.screenwriter_config.freytag_act_distribution[payload.act_number - 1]
+            co_obj = contract.screenwriter_config.cold_open
+            mode_norm = (payload.duration_mode or "").lower()
+            if mode_norm == "flat_5s":
+                duration_target = 5.0
+            elif mode_norm == "flat_10s":
+                duration_target = 10.0
+            elif co_obj.enabled and co_obj.scene_range[0] <= s_num <= co_obj.scene_range[1]:
+                duration_target = 10.0
+            else:
+                duration_target = min(10.0, float(act_dist.target_scene_duration_sec or 10.0))
+        elif cold_open_active and s_num in (1, 2, 3):
             duration_target = 10.0
         else:
             duration_target = _determine_scene_duration(payload.act_number, payload.duration_mode)
-        scene_id = uuid.uuid4()
-        pad = 3 if payload.total_scenes >= 100 else 2
-        scene_status = "FALLBACK" if sc_info.get("is_fallback") else "PLANNED"
 
+        pad = 3 if payload.total_scenes >= 100 else 2
         slugline = sc_info.get("slugline") or f"SCENE {str(s_num).zfill(pad)} - INT. LOCATION - NIGHT"
         narrative_goal = sc_info.get("narrative_goal") or f"Act {payload.act_number} dramatic progression."
 
-        if cold_open_active:
+        if cold_open_active and contract is None:
             co_struct = (cold_open_cfg or {}).get("structure") or {}
             s2_title = str((co_struct.get("scene_02") or {}).get("title") or "Escalating Kinetic Obstacle").strip()
             if s_num == 1:
@@ -855,97 +1083,87 @@ async def generate_blueprint_act(
                 if "Ordinary World" not in narrative_goal:
                     narrative_goal = f"Linear Narrative Setup (Act I: Ordinary World): {narrative_goal}"
 
+        dlg_str = str(sc_info.get("dialogue") or "")
+        if cold_open_active and contract is None and s_num in (1, 2, 3) and not dlg_str.strip():
+            dlg_str, _ = _build_cold_open_shot_cue(
+                scene_num=s_num,
+                shot_idx=0,
+                primary_dialogue=dlg_str,
+                narrative_goal=narrative_goal,
+                slugline=slugline,
+                style_family=active_style_family,
+            )
+
+        prepared_scenes.append({
+            **sc_info,
+            "slugline": slugline,
+            "narrative_goal": narrative_goal,
+            "dialogue": dlg_str,
+            "duration_target": duration_target,
+            "scene_status": "FALLBACK" if sc_info.get("is_fallback") else "PLANNED",
+        })
+
+    # Polya AI Director Batch Shot Architect + Forensic Linter (zero SHOT_CAMERA_TEMPLATES bypass)
+    director_engine = PolyaDirectorBlueprintEngine()
+    director_plan = await director_engine.plan_act_shots(
+        scenes=prepared_scenes,
+        act_number=payload.act_number,
+        contract=contract,
+        auto_split_shots=payload.auto_split_shots,
+        style_code=active_style_code,
+        legacy_preset_data=legacy_preset_data,
+    )
+    shots_by_scene_num: dict[int, list[dict[str, Any]]] = director_plan["shots_by_scene"]
+    dir_rag_telemetry = list(director_plan.get("rag_telemetry") or [])
+    combined_rag_telemetry = treatment_rag_telemetry + sw_rag_telemetry + dir_rag_telemetry
+
+    # Clear existing scenes for this specific act in this project
+    await session.execute(
+        delete(SceneModel).where(
+            SceneModel.project_id == project.id,
+            SceneModel.act_number == payload.act_number,
+        )
+    )
+
+    created_scenes: list[SceneModel] = []
+    created_shots: list[ShotModel] = []
+
+    for sc_info in prepared_scenes:
+        s_num = int(sc_info["scene_number"])
+        scene_id = uuid.uuid4()
         scene = SceneModel(
             id=scene_id,
             project_id=project.id,
             act_number=payload.act_number,
             scene_number=s_num,
-            slugline=slugline,
-            narrative_goal=narrative_goal,
-            duration_target=duration_target,
-            status=scene_status,
+            slugline=sc_info["slugline"],
+            narrative_goal=sc_info["narrative_goal"],
+            duration_target=sc_info["duration_target"],
+            status=sc_info["scene_status"],
             created_at=now,
         )
         created_scenes.append(scene)
 
-        if payload.auto_split_shots:
-            if duration_target <= 5.0:
-                needed_shots = 1
-            elif duration_target <= 10.0:
-                needed_shots = 2
-            else:
-                needed_shots = 3
-
-            shot_duration = 5.0
-            primary_dialogue = sc_info.get("dialogue", "")
-
-            for i in range(needed_shots):
-                if cold_open_active and s_num in (1, 2, 3):
-                    if s_num == 1:
-                        c_code = "#Cam 19" if i == 0 else "#Cam 23"
-                        l_code = "#Lens 04" if i == 0 else "#Lens 02"
-                        cp_code = "#Comp 03" if i == 0 else "#Comp 01"
-                        sp_code = "#Speed 04"
-                    elif s_num == 2:
-                        c_code = "#Cam 25" if i == 0 else "#Cam 06"
-                        l_code = "#Lens 02" if i == 0 else "#Lens 04"
-                        cp_code = "#Comp 01" if i == 0 else "#Comp 02"
-                        sp_code = "#Speed 04"
-                    else:  # s_num == 3
-                        c_code = "#Cam 19" if i == 0 else "#Cam 25"
-                        l_code = "#Lens 04" if i == 0 else "#Lens 03"
-                        cp_code = "#Comp 03"
-                        sp_code = "#Speed 04" if i == 0 else "#Speed 03"
-
-                    dlg, trans = _build_cold_open_shot_cue(
-                        scene_num=s_num,
-                        shot_idx=i,
-                        primary_dialogue=primary_dialogue,
-                        narrative_goal=narrative_goal,
-                        slugline=slugline,
-                        style_family=active_style_family,
-                    )
-                    new_shot = ShotModel(
-                        id=uuid.uuid4(),
-                        scene_id=scene_id,
-                        shot_number=i + 1,
-                        duration_seconds=shot_duration,
-                        camera_code=c_code,
-                        lens_code=l_code,
-                        comp_code=cp_code,
-                        light_code="#Light 02",
-                        act_code="#Act 01",
-                        speed_code=sp_code,
-                        dialogue=dlg,
-                        transition_type=trans,
-                        status="PLANNED",
-                        created_at=now,
-                    )
-                else:
-                    template = SHOT_CAMERA_TEMPLATES[min(i, len(SHOT_CAMERA_TEMPLATES) - 1)]
-                    family_optics = _STYLE_FAMILY_OPTICS_DEFAULTS.get(
-                        active_style_family, _STYLE_FAMILY_OPTICS_DEFAULTS["photorealistic"]
-                    )
-                    dlg = primary_dialogue if i == 0 else None
-                    transition = "J_CUT" if i == 0 and dlg else "NONE"
-
-                    new_shot = ShotModel(
-                        id=uuid.uuid4(),
-                        scene_id=scene_id,
-                        shot_number=i + 1,
-                        duration_seconds=shot_duration,
-                        camera_code=template["camera_code"],
-                        lens_code=template["lens_code"],
-                        comp_code=template["comp_code"],
-                        light_code=family_optics["light_code"],
-                        act_code=family_optics["act_code"],
-                        speed_code=family_optics["speed_code"],
-                        dialogue=dlg,
-                        transition_type=transition,
-                        status="PLANNED",
-                        created_at=now,
-                    )
-                created_shots.append(new_shot)
+        for sh in shots_by_scene_num.get(s_num, []):
+            created_shots.append(
+                ShotModel(
+                    id=uuid.uuid4(),
+                    scene_id=scene_id,
+                    shot_number=int(sh["shot_number"]),
+                    duration_seconds=float(sh["duration_seconds"]),
+                    camera_code=str(sh["camera_code"]),
+                    lens_code=str(sh["lens_code"]),
+                    comp_code=str(sh["comp_code"]),
+                    light_code=str(sh["light_code"]),
+                    act_code=str(sh["act_code"]),
+                    speed_code=str(sh["speed_code"]),
+                    fg_bg_layers=dict(sh.get("fg_bg_layers") or {}),
+                    dialogue=sh.get("dialogue"),
+                    transition_type=str(sh.get("transition_type") or "NONE"),
+                    status="PLANNED",
+                    created_at=now,
+                )
+            )
 
     # Bulk insert
     session.add_all(created_scenes)
@@ -960,7 +1178,9 @@ async def generate_blueprint_act(
     if "act_fallbacks" not in project.settings["treatment"]:
         project.settings["treatment"]["act_fallbacks"] = {}
     project.settings["treatment"]["act_summaries"][str(payload.act_number)] = act_summary
-    project.settings["treatment"]["act_fallbacks"][str(payload.act_number)] = act_result["used_fallback"]
+    project.settings["treatment"]["act_fallbacks"][str(payload.act_number)] = bool(
+        act_result.get("used_fallback", False)
+    )
     flag_modified(project, "settings")
     await session.commit()
 
@@ -972,12 +1192,23 @@ async def generate_blueprint_act(
             "act_number": payload.act_number,
             "scenes_generated": len(created_scenes),
             "shots_generated": len(created_shots),
-            "start_scene": act_result["start_scene"],
-            "end_scene": act_result["end_scene"],
+            "start_scene": act_result.get(
+                "start_scene", prepared_scenes[0]["scene_number"] if prepared_scenes else 1
+            ),
+            "end_scene": act_result.get(
+                "end_scene", prepared_scenes[-1]["scene_number"] if prepared_scenes else 1
+            ),
             "act_summary": act_summary,
             "total_saved_for_project": total_saved,
             "used_fallback": False,
-            "generator_type": "polya_llm_screenwriter",
+            "generator_type": "polya_dual_agent_screenwriter_director",
+            "rag_telemetry": combined_rag_telemetry,
+            "linter_summary": {
+                "batches_executed": director_plan.get("batches_executed", 0),
+                "repaired_scenes": director_plan.get("repaired_scenes", []),
+                "soft_warnings": director_plan.get("soft_warnings", []),
+                "context_warning": ctx_warning,
+            },
         }
     }
 
@@ -988,16 +1219,21 @@ async def get_blueprint_status(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """Retrieve treatment, generated acts, and progress counts."""
+    """Retrieve treatment, generated acts, active blueprint contract, and progress counts."""
     project = await _resolve_project(project_id, session)
 
-    treatment = (project.settings or {}).get("treatment")
+    settings_dict = project.settings or {}
+    treatment = settings_dict.get("treatment")
+    blueprint_contract = settings_dict.get("blueprint_contract")
     act_summaries = (treatment or {}).get("act_summaries", {})
     act_fallbacks = (treatment or {}).get("act_fallbacks", {})
     structure_type = (treatment or {}).get("structure_type", "4_act")
-    total_scenes_val = (treatment or {}).get("total_scenes", 100)
-    bounds = get_act_bounds(total_scenes_val, structure_type=structure_type)
-    num_acts = len(bounds)
+    total_scenes_val = (treatment or {}).get("total_scenes", 50)
+    if isinstance(blueprint_contract, dict) and blueprint_contract.get("screenwriter_config", {}).get("freytag_act_distribution"):
+        num_acts = len(blueprint_contract["screenwriter_config"]["freytag_act_distribution"])
+    else:
+        bounds = get_act_bounds(total_scenes_val, structure_type=structure_type)
+        num_acts = len(bounds)
 
     act_counts: dict[int, int] = {}
     for act in range(1, num_acts + 1):
@@ -1020,6 +1256,7 @@ async def get_blueprint_status(
             "project_id": str(project.id),
             "has_treatment": treatment is not None,
             "treatment": treatment,
+            "blueprint_contract": blueprint_contract,
             "total_scenes": total_scenes,
             "total_shots": total_shots,
             "act_counts": act_counts,
@@ -1038,7 +1275,7 @@ async def batch_write_blueprint(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Full end-to-end staged generation: Phase A treatment followed by sequential Phase B Acts."""
-    structure_type = payload.structure_type or "4_act"
+    structure_type = "5_act" if payload.preset_id else (payload.structure_type or "4_act")
     bounds = get_act_bounds(payload.total_scenes, structure_type=structure_type)
     num_acts = len(bounds)
 
@@ -1049,6 +1286,8 @@ async def batch_write_blueprint(
         clear_existing=payload.clear_existing,
         structure_type=structure_type,
         enable_cold_open=payload.enable_cold_open,
+        preset_id=payload.preset_id,
+        user_overrides=payload.user_overrides,
     )
     treatment_resp = await generate_blueprint_treatment(project_id, treatment_req, current_user, session)
     treatment_data = treatment_resp["data"]
@@ -1062,6 +1301,8 @@ async def batch_write_blueprint(
             auto_split_shots=payload.auto_split_shots,
             structure_type=structure_type,
             enable_cold_open=payload.enable_cold_open,
+            preset_id=payload.preset_id,
+            user_overrides=payload.user_overrides,
         )
         act_resp = await generate_blueprint_act(project_id, act_req, current_user, session)
         results.append(act_resp["data"])
@@ -1089,6 +1330,32 @@ async def batch_write_blueprint(
     }
 
 
+async def _ensure_scene_project_access(
+    scene: SceneModel,
+    current_user: UserModel,
+    session: AsyncSession,
+) -> ProjectModel:
+    """Verify current_user is owner, SUPERADMIN, or project member for the scene's project."""
+    project = (
+        await session.execute(select(ProjectModel).where(ProjectModel.id == scene.project_id))
+    ).scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.owner_id == current_user.id or current_user.role == "SUPERADMIN":
+        return project
+    member = (
+        await session.execute(
+            select(ProjectMemberModel).where(
+                (ProjectMemberModel.project_id == project.id)
+                & (ProjectMemberModel.user_id == current_user.id)
+            )
+        )
+    ).scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized for this project")
+    return project
+
+
 @router.get("/scenes/{scene_id}", status_code=status.HTTP_200_OK)
 async def get_scene(
     scene_id: str,
@@ -1096,11 +1363,12 @@ async def get_scene(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Retrieve details for a single scene."""
-    s_uuid = uuid.UUID(scene_id)
+    s_uuid = _parse_scene_uuid(scene_id)
     stmt = select(SceneModel).where(SceneModel.id == s_uuid)
     scene = (await session.execute(stmt)).scalar_one_or_none()
     if not scene:
         raise HTTPException(status_code=404, detail="Scene not found")
+    await _ensure_scene_project_access(scene, current_user, session)
 
     # Fetch preview_url and preview_provider from shots if generated
     shot_stmt = select(ShotModel).where(ShotModel.scene_id == s_uuid).order_by(ShotModel.shot_number.asc())
@@ -1153,15 +1421,18 @@ async def attach_scene_preview(
     scene = (await session.execute(scene_stmt)).scalar_one_or_none()
     if not scene:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scene not found")
+    await _ensure_scene_project_access(scene, current_user, session)
 
     shot_stmt = select(ShotModel).where(ShotModel.scene_id == s_uuid).order_by(ShotModel.shot_number.asc())
     shots = (await session.execute(shot_stmt)).scalars().all()
     primary_shot = shots[0] if shots else None
 
     now_iso = datetime.now(timezone.utc).isoformat()
+    old_preview_url: str | None = None
 
     if primary_shot:
         current_layers = dict(primary_shot.fg_bg_layers or {}) if isinstance(primary_shot.fg_bg_layers, dict) else {}
+        old_preview_url = current_layers.get("preview_url")
         # Non-destructive JSON merge: retain old keys, only add/update preview_url, preview_provider, job_id, updated_at
         current_layers["preview_url"] = payload.preview_url
         current_layers["preview_provider"] = payload.preview_provider
@@ -1193,9 +1464,23 @@ async def attach_scene_preview(
             created_at=datetime.now(timezone.utc),
         )
         session.add(primary_shot)
+        shots = [primary_shot]
+
+    if shots and all(
+        isinstance(sh.fg_bg_layers, dict) and str(sh.fg_bg_layers.get("preview_url") or "").strip()
+        for sh in shots
+    ):
+        scene.status = "COMPLETED"
 
     await session.commit()
     await session.refresh(primary_shot)
+
+    await safe_delete_old_media_file_async(
+        session,
+        old_preview_url,
+        payload.preview_url,
+        delete_old_file=payload.delete_old_file,
+    )
 
     return {
         "status": "success",
@@ -1215,11 +1500,12 @@ async def update_scene(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Update scene metadata and narrative goal."""
-    s_uuid = uuid.UUID(scene_id)
+    s_uuid = _parse_scene_uuid(scene_id)
     stmt = select(SceneModel).where(SceneModel.id == s_uuid)
     scene = (await session.execute(stmt)).scalar_one_or_none()
     if not scene:
         raise HTTPException(status_code=404, detail="Scene not found")
+    await _ensure_scene_project_access(scene, current_user, session)
 
     if payload.slugline is not None:
         scene.slugline = payload.slugline
@@ -1290,7 +1576,7 @@ async def update_scene(
                     id=uuid.uuid4(),
                     scene_id=scene.id,
                     shot_number=1,
-                    duration_seconds=min(5.0, scene.duration_target or 5.0),
+                    duration_seconds=min(10.0, scene.duration_target or 10.0),
                     camera_code=payload.camera_code or tmpl["camera_code"],
                     lens_code=tmpl["lens_code"],
                     comp_code=tmpl["comp_code"],
@@ -1314,20 +1600,27 @@ async def update_scene(
     shot_stmt_out = select(ShotModel).where(ShotModel.scene_id == s_uuid).order_by(ShotModel.shot_number.asc())
     shots_out = list((await session.execute(shot_stmt_out)).scalars().all())
     prim_out = shots_out[0] if shots_out else None
+    prim_layers = prim_out.fg_bg_layers if (prim_out and isinstance(prim_out.fg_bg_layers, dict)) else {}
 
     return {
         "data": {
             "id": str(scene.id),
+            "project_id": str(scene.project_id),
             "act_number": scene.act_number,
             "scene_number": scene.scene_number,
             "slugline": scene.slugline,
             "narrative_goal": scene.narrative_goal,
             "duration_target": scene.duration_target,
             "status": scene.status,
+            "shots_count": len(shots_out),
             "dialogue": _extract_scene_dialogue(shots_out),
             "camera_code": prim_out.camera_code if prim_out else None,
             "lighting_code": prim_out.light_code if prim_out else None,
             "transition_type": prim_out.transition_type if prim_out else None,
+            "audio_lead_seconds": prim_layers.get("audio_lead_seconds"),
+            "preview_url": prim_layers.get("preview_url"),
+            "preview_provider": prim_layers.get("preview_provider"),
+            "created_at": scene.created_at.isoformat(),
         }
     }
 
@@ -1340,16 +1633,20 @@ async def auto_split_scene(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Dual-brain auto-split/configure shots with selectable coverage_style."""
-    s_uuid = uuid.UUID(scene_id)
+    s_uuid = _parse_scene_uuid(scene_id)
     stmt = select(SceneModel).where(SceneModel.id == s_uuid)
     scene = (await session.execute(stmt)).scalar_one_or_none()
     if not scene:
         raise HTTPException(status_code=404, detail="Scene not found")
+    await _ensure_scene_project_access(scene, current_user, session)
 
-    target_duration = (
-        payload.target_duration
-        if (payload and payload.target_duration is not None)
-        else scene.duration_target
+    target_duration = min(
+        10.0,
+        float(
+            payload.target_duration
+            if (payload and payload.target_duration is not None)
+            else (scene.duration_target or 10.0)
+        ),
     )
     coverage_style = payload.coverage_style if payload and payload.coverage_style else "classic_coverage"
     scene.duration_target = target_duration
@@ -1391,11 +1688,12 @@ async def delete_scene(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Delete a scene and associated shots."""
-    s_uuid = uuid.UUID(scene_id)
+    s_uuid = _parse_scene_uuid(scene_id)
     stmt = select(SceneModel).where(SceneModel.id == s_uuid)
     scene = (await session.execute(stmt)).scalar_one_or_none()
     if not scene:
         raise HTTPException(status_code=404, detail="Scene not found")
+    await _ensure_scene_project_access(scene, current_user, session)
 
     await session.delete(scene)
     await session.commit()
@@ -1506,7 +1804,11 @@ async def calibrate_scene_dialogue(
         raise HTTPException(status_code=404, detail="Scene not found")
 
     raw_text = payload.raw_text.strip()
-    max_seconds = payload.max_seconds if payload.max_seconds > 0 else 5.0
+    max_seconds = (
+        min(10.0, float(payload.max_seconds))
+        if payload.max_seconds > 0
+        else min(10.0, float(scene.duration_target or 10.0))
+    )
 
     ctx_info = await _resolve_scene_speaker_and_style(
         scene=scene,
