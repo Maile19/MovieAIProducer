@@ -2,7 +2,7 @@
 
 import React from "react";
 import { Scene } from "@/lib/api";
-import { Film, Clock, ArrowUpRight, AlertTriangle, MessageSquareText } from "lucide-react";
+import { Film, Clock, ArrowUpRight, AlertTriangle, MessageSquareText, Lock } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 interface SceneCardProps {
@@ -77,6 +77,7 @@ export default function SceneCard({
   const actInfo = { label, ...palette };
 
   const dialoguePreview = (scene.dialogue || "").trim();
+  const normalizedStatus = (scene.status || "PLANNED").trim().toUpperCase();
 
   return (
     <div
@@ -112,19 +113,30 @@ export default function SceneCard({
         <div className="flex items-center gap-1">
           <span
             className={cn(
-              "text-[9px] font-mono px-1.5 py-0.2 rounded uppercase font-bold flex items-center gap-1",
-              scene.status === "FALLBACK"
+              "text-[9px] font-mono px-1.5 py-0.5 rounded uppercase font-bold flex items-center gap-1 shrink-0",
+              normalizedStatus === "FALLBACK"
                 ? "bg-amber-500/20 text-amber-300 border border-amber-500/40"
-                : scene.status === "QC_PASSED" || scene.status === "COMPLETED"
-                ? "bg-emerald-500/20 text-emerald-400"
-                : scene.status === "GENERATING"
-                ? "bg-amber-500/20 text-amber-400"
+                : normalizedStatus === "LOCKED"
+                ? "bg-violet-500/20 text-violet-300 border border-violet-500/40"
+                : normalizedStatus === "COMPLETED" || normalizedStatus === "APPROVED"
+                ? "bg-emerald-500/20 text-emerald-300 border border-emerald-500/40"
+                : normalizedStatus === "QC_PASSED"
+                ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/40"
+                : normalizedStatus === "GENERATING" || normalizedStatus === "IN_PROGRESS"
+                ? "bg-amber-500/15 text-amber-400 border border-amber-500/35"
                 : "bg-canvas text-obsidian-muted border border-border/80"
             )}
-            title={scene.status === "FALLBACK" ? "Procedural Fallback (Click Blueprint to Retry Act)" : undefined}
+            title={
+              normalizedStatus === "FALLBACK"
+                ? "Procedural Fallback (Click Blueprint to Retry Act)"
+                : normalizedStatus === "LOCKED"
+                ? "Scene locked against further edits"
+                : undefined
+            }
           >
-            {scene.status === "FALLBACK" && <AlertTriangle className="w-2.5 h-2.5" />}
-            <span>{scene.status || "PLANNED"}</span>
+            {normalizedStatus === "FALLBACK" && <AlertTriangle className="w-2.5 h-2.5" />}
+            {normalizedStatus === "LOCKED" && <Lock className="w-2.5 h-2.5" />}
+            <span>{normalizedStatus}</span>
           </span>
           <ArrowUpRight className="w-3.5 h-3.5 text-obsidian-muted group-hover:text-amber-400 transition-colors" />
         </div>
@@ -168,7 +180,7 @@ export default function SceneCard({
       <div className="pt-2 border-t border-border/60 flex items-center justify-between text-[10px] font-mono text-obsidian-muted">
         <div className="flex items-center gap-1">
           <Clock className="w-3 h-3 text-amber-500" />
-          <span>{scene.duration_target || 5.0}s target</span>
+          <span>{scene.duration_target || 10.0}s target</span>
         </div>
 
         <div className="flex items-center gap-1 px-1.5 py-0.5 rounded bg-canvas border border-border">

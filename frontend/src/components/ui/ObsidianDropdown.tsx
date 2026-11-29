@@ -72,6 +72,12 @@ export default function ObsidianDropdown({
     };
   }, [isOpen]);
 
+  useEffect(() => {
+    if (disabled && isOpen) {
+      setIsOpen(false);
+    }
+  }, [disabled, isOpen]);
+
   const isCompact = size === "sm";
 
   return (

@@ -16,6 +16,7 @@ import {
   ChevronDown,
   ChevronRight,
   Settings,
+  Users,
 } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { api, Project } from "@/lib/api";
@@ -69,6 +70,12 @@ export default function AppShell({
       href: "/dashboard",
       icon: LayoutDashboard,
       active: pathname === "/dashboard",
+    },
+    {
+      name: "Bank Karakter",
+      href: "/character-bank",
+      icon: Users,
+      active: pathname === "/character-bank" || pathname?.startsWith("/character-bank/"),
     },
     {
       name: "Settings & Flow Pool",

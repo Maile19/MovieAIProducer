@@ -52,7 +52,7 @@ export default function DialogueCalibrator({
   sceneId,
   initialDialogue = "",
   speakingCharacter,
-  durationTarget = 5.0,
+  durationTarget = 10.0,
   initialTransitionType = null,
   initialAudioLead = null,
   onDialogueChange,
@@ -98,7 +98,7 @@ export default function DialogueCalibrator({
     }
   }, [sceneId, initialTransitionType, initialAudioLead]);
 
-  const maxSeconds = durationTarget > 0 ? durationTarget : 5.0;
+  const maxSeconds = durationTarget > 0 ? durationTarget : 10.0;
   const maxWords = Math.max(1, Math.floor(maxSeconds * 2.8));
 
   // Client-side real-time estimation (matches backend spoken-word counter & unified 2.8 wps pacing)
@@ -233,7 +233,7 @@ export default function DialogueCalibrator({
           {isNonVerbal ? (
             <>
               <Volume2 className="w-3 h-3" />
-              <span>NON-VERBAL (OVERRIDE 5S RULE)</span>
+              <span>NON-VERBAL (OVERRIDE 10S RULE)</span>
             </>
           ) : isWithinLimit ? (
             <>

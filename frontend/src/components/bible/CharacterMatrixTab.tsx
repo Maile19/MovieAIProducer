@@ -32,6 +32,7 @@ import {
   RotateCcw,
   AlertCircle,
   Download,
+  BookmarkPlus,
 } from "lucide-react";
 import {
   Character,
@@ -46,6 +47,7 @@ import { cn } from "@/lib/utils";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
 import AIRenderProviderCard from "@/components/AIRenderProviderCard";
 import FreeGeneratePortals from "@/components/FreeGeneratePortals";
+import CharacterBankImportModal from "@/components/bible/CharacterBankImportModal";
 import { AI_RENDER_PROVIDERS, UserProviderConfig } from "@/config/aiProviders";
 
 const GLOBAL_PROVIDER_STORAGE_KEY = "movieai_global_render_provider_v2";
@@ -178,6 +180,8 @@ export default function CharacterMatrixTab({
   }, []);
   const [addCharModalOpen, setAddCharModalOpen] = useState(false);
   const [addStateModalOpen, setAddStateModalOpen] = useState(false);
+  const [bankImportModalOpen, setBankImportModalOpen] = useState(false);
+  const [isPublishingVariant, setIsPublishingVariant] = useState(false);
 
   // Add Character form & Context-Aware Auto-Generator state
   const [newCharName, setNewCharName] = useState("");
@@ -3093,6 +3097,17 @@ export default function CharacterMatrixTab({
             >
               <span>+ Manual</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setBankImportModalOpen(true)}
+              disabled={isBatchGenerating}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 disabled:opacity-50 border border-indigo-400/40 text-indigo-300 hover:text-indigo-200 font-mono font-semibold text-xs transition-colors shadow-sm"
+              title="Import karakter siap pakai dari Global Character Bank"
+            >
+              <Users className="w-3.5 h-3.5" />
+              <span>Import dari Bank Karakter</span>
+            </button>
           </div>
         )}
       </div>
@@ -3214,6 +3229,14 @@ export default function CharacterMatrixTab({
               <Plus className="w-4 h-4 text-amber-500" />
               <span>+ Add 1 Character (Polya AI)</span>
             </button>
+            <button
+              type="button"
+              onClick={() => setBankImportModalOpen(true)}
+              className="px-4 py-2.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-400/40 font-semibold font-mono text-xs flex items-center gap-2 transition-all"
+            >
+              <Users className="w-4 h-4" />
+              <span>Import dari Bank Karakter</span>
+            </button>
           </div>
         </div>
       ) : selectedChar ? (
@@ -3307,10 +3330,51 @@ export default function CharacterMatrixTab({
                 <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 font-bold">
                   DNA SEED LOCKED
                 </span>
+                {selectedChar.imported_from_bank_id && (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-400/40 font-semibold">
+                    BANK CLONE
+                  </span>
+                )}
               </div>
 
               {!isLocked && (
-                <div className="flex items-center gap-1.5">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      if (!selectedChar?.id) return;
+                      setIsPublishingVariant(true);
+                      try {
+                        await api.characterBank.sync({
+                          character_id: selectedChar.id,
+                          force_publish_variant: true,
+                        });
+                        showUpscaleToast(
+                          "Disimpan ke Bank Karakter",
+                          `Karakter '${selectedChar.name}' berhasil disimpan sebagai varian di Global Character Bank.`
+                        );
+                      } catch (err: any) {
+                        showUpscaleToast(
+                          "Gagal Simpan ke Bank",
+                          err?.message || "Pastikan karakter sudah memiliki minimal 1 visual ter-generate.",
+                          true
+                        );
+                      } finally {
+                        setIsPublishingVariant(false);
+                      }
+                    }}
+                    disabled={isBatchGenerating || isPublishingVariant}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-400/40 text-[11px] font-mono font-semibold transition-colors disabled:opacity-50"
+                    title="Simpan karakter ini (atau hasil modifikasinya) sebagai varian baru di Bank Karakter"
+                  >
+                    {isPublishingVariant ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <BookmarkPlus className="w-3 h-3" />
+                    )}
+                    <span>Save as Variant to Bank</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => setRegenModalOpen(true)}
@@ -6387,6 +6451,23 @@ export default function CharacterMatrixTab({
           </div>
         </div>
       )}
+      {/* Character Bank Import Modal */}
+      <CharacterBankImportModal
+        isOpen={bankImportModalOpen}
+        onClose={() => setBankImportModalOpen(false)}
+        projectId={projectId}
+        activeStyleCode={project?.target_style_code}
+        onImported={async (importedChar) => {
+          await onRefresh();
+          if (importedChar?.id) {
+            handleSelectCharacter(importedChar.id);
+          }
+          showUpscaleToast(
+            "Karakter Di-import",
+            `Karakter '${importedChar?.name || "Bank Character"}' berhasil di-clone dari Bank Karakter.`
+          );
+        }}
+      />
     </div>
   );
 }

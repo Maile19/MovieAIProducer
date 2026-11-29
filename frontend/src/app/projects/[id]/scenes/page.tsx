@@ -1,16 +1,16 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import AppShell from "@/components/layout/AppShell";
 import ActFilterBar, { ActFilterType } from "@/components/scenes/ActFilterBar";
 import SceneCard from "@/components/scenes/SceneCard";
 import SceneDetailDrawer from "@/components/scenes/SceneDetailDrawer";
-import BlueprintModal, { BlueprintConfig } from "@/components/scenes/BlueprintModal";
+import BlueprintModal from "@/components/scenes/BlueprintModal";
 import ContinuityAuditPanel from "@/components/scenes/ContinuityAuditPanel";
 import AIRenderProviderCard from "@/components/AIRenderProviderCard";
-import { api, Project, Scene, ProjectQCSummary } from "@/lib/api";
+import { api, Project, Scene, ProjectQCSummary, SceneRenderBatchStatus } from "@/lib/api";
 import {
   Grid,
   Film,
@@ -23,6 +23,12 @@ import {
   AlertTriangle,
   Sparkles,
   ShieldCheck,
+  Play,
+  Square,
+  RotateCcw,
+  CheckCircle2,
+  Wifi,
+  WifiOff,
 } from "lucide-react";
 
 export default function ScenesStoryboardPage() {
@@ -35,19 +41,37 @@ export default function ScenesStoryboardPage() {
   const [currentFilter, setCurrentFilter] = useState<ActFilterType>("ALL");
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [isGeneratingBlueprint, setIsGeneratingBlueprint] = useState(false);
   const [isBlueprintModalOpen, setIsBlueprintModalOpen] = useState(false);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [qcSummary, setQcSummary] = useState<ProjectQCSummary | null>(null);
   const [showContinuityAudit, setShowContinuityAudit] = useState(false);
+  const [batchStatus, setBatchStatus] = useState<SceneRenderBatchStatus | null>(null);
+  const [isBatchActionLoading, setIsBatchActionLoading] = useState(false);
+  const [batchActionError, setBatchActionError] = useState<string | null>(null);
+  const [confirmStartModalOpen, setConfirmStartModalOpen] = useState(false);
+  const prevBatchProgressRef = useRef<{
+    shots: number;
+    scenes: number;
+    status: string;
+  }>({ shots: 0, scenes: 0, status: "idle" });
+
+  // Optimistically patch a scene in the grid & active drawer selection
+  const handleScenePatched = useCallback((patched: Partial<Scene> & { id: string }) => {
+    setScenes((prev) =>
+      prev.map((item) => (item.id === patched.id ? { ...item, ...patched } : item))
+    );
+    setSelectedScene((prev) =>
+      prev && prev.id === patched.id ? { ...prev, ...patched } : prev
+    );
+  }, []);
 
   // Load project & scenes
   const loadScenesData = useCallback(async (options?: { silent?: boolean }) => {
     try {
       if (!options?.silent) {
         setIsLoading(true);
+        setError(null);
       }
-      setError(null);
       const [projRes, scenesRes, qcRes] = await Promise.allSettled([
         api.projects.get(projectId),
         api.scenes.list(projectId),
@@ -70,12 +94,14 @@ export default function ScenesStoryboardPage() {
           const found = newScenes.find((s) => s.id === prev.id);
           return found || prev;
         });
-      } else if (scenesRes.status === "rejected") {
+      } else if (scenesRes.status === "rejected" && !options?.silent) {
         throw new Error(scenesRes.reason?.message || "Failed to load scenes from server");
       }
     } catch (err: any) {
       console.error(err);
-      setError(err?.message || "Failed to load scenes. Please check your connection and retry.");
+      if (!options?.silent) {
+        setError(err?.message || "Failed to load scenes. Please check your connection and retry.");
+      }
     } finally {
       if (!options?.silent) {
         setIsLoading(false);
@@ -83,36 +109,117 @@ export default function ScenesStoryboardPage() {
     }
   }, [projectId]);
 
-  useEffect(() => {
-    if (projectId) {
-      loadScenesData();
+  const fetchBatchStatus = useCallback(async () => {
+    if (!projectId) return;
+    try {
+      const res = await api.scenes.getRenderAllStatus(projectId);
+      const next = res?.data;
+      if (!next) return;
+
+      const prev = prevBatchProgressRef.current;
+      const progressed =
+        next.completed_shots > prev.shots ||
+        next.completed_scenes > prev.scenes ||
+        (prev.status === "running" && next.status !== "running");
+
+      prevBatchProgressRef.current = {
+        shots: next.completed_shots || 0,
+        scenes: next.completed_scenes || 0,
+        status: next.status,
+      };
+      setBatchStatus(next);
+
+      if (progressed) {
+        loadScenesData({ silent: true });
+      }
+    } catch (err) {
+      console.error("Failed to fetch render batch status:", err);
     }
   }, [projectId, loadScenesData]);
 
-  // Handle blueprint modal trigger & generation
-  const handleOpenBlueprintModal = () => {
-    setIsBlueprintModalOpen(true);
+  useEffect(() => {
+    if (projectId) {
+      loadScenesData();
+      fetchBatchStatus();
+    }
+  }, [projectId, loadScenesData, fetchBatchStatus]);
+
+  useEffect(() => {
+    if (!projectId || batchStatus?.status !== "running") return;
+    const timer = setInterval(() => {
+      fetchBatchStatus();
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [projectId, batchStatus?.status, fetchBatchStatus]);
+
+  const handleStartRenderAll = async () => {
+    if (!projectId) return;
+    setIsBatchActionLoading(true);
+    setBatchActionError(null);
+    try {
+      const res = await api.scenes.startRenderAll(projectId);
+      if (res?.data) {
+        prevBatchProgressRef.current = {
+          shots: res.data.completed_shots || 0,
+          scenes: res.data.completed_scenes || 0,
+          status: res.data.status,
+        };
+        setBatchStatus(res.data);
+      }
+      setConfirmStartModalOpen(false);
+      loadScenesData({ silent: true });
+    } catch (err: any) {
+      setBatchActionError(err?.message || "Gagal memulai Render All Scenes (Google Flow).");
+      setConfirmStartModalOpen(false);
+      fetchBatchStatus();
+    } finally {
+      setIsBatchActionLoading(false);
+    }
   };
 
-  const handleConfirmBlueprint = async (config: BlueprintConfig) => {
+  const handleResumeRenderAll = async () => {
+    if (!projectId) return;
+    setIsBatchActionLoading(true);
+    setBatchActionError(null);
     try {
-      setIsGeneratingBlueprint(true);
-      setError(null);
-      await api.scenes.generateBlueprint(projectId, {
-        total_scenes: config.total_scenes,
-        duration_mode: config.duration_mode,
-        auto_split_shots: config.auto_split_shots,
-        clear_existing: config.clear_existing,
-      });
-      await loadScenesData();
-      setIsBlueprintModalOpen(false);
-      setCurrentPage(1);
+      const res = await api.scenes.resumeRenderAll(projectId);
+      if (res?.data) {
+        prevBatchProgressRef.current = {
+          shots: res.data.completed_shots || 0,
+          scenes: res.data.completed_scenes || 0,
+          status: res.data.status,
+        };
+        setBatchStatus(res.data);
+      }
+      loadScenesData({ silent: true });
     } catch (err: any) {
-      console.error("Blueprint generation error:", err);
-      setError(`Blueprint generation failed: ${err?.message || "Unknown error"}. Try resuming or re-generating the Act.`);
+      setBatchActionError(err?.message || "Gagal melanjutkan batch render.");
+      fetchBatchStatus();
     } finally {
-      setIsGeneratingBlueprint(false);
+      setIsBatchActionLoading(false);
     }
+  };
+
+  const handleCancelRenderAll = async () => {
+    if (!projectId) return;
+    setIsBatchActionLoading(true);
+    setBatchActionError(null);
+    try {
+      const res = await api.scenes.cancelRenderAll(projectId);
+      if (res?.data) {
+        setBatchStatus(res.data);
+      }
+      loadScenesData({ silent: true });
+    } catch (err: any) {
+      setBatchActionError(err?.message || "Gagal membatalkan batch render.");
+    } finally {
+      setIsBatchActionLoading(false);
+    }
+  };
+
+  // Handle blueprint modal trigger
+  const handleOpenBlueprintModal = () => {
+    setIsBlueprintModalOpen(true);
   };
 
   // Export full package, TTS/SSML script, or SRT/VTT subtitles
@@ -214,11 +321,33 @@ export default function ScenesStoryboardPage() {
   );
 
   const totalRuntimeSeconds = scenes.reduce(
-    (acc, s) => acc + (s.duration_target || 5.0),
+    (acc, s) => acc + (s.duration_target || 10.0),
     0
   );
   const runtimeMinutes = Math.floor(totalRuntimeSeconds / 60);
   const runtimeSecs = Math.round(totalRuntimeSeconds % 60);
+
+  // Live scene production status counts for summary badges & progress indicator
+  const statusCounts = scenes.reduce(
+    (acc, s) => {
+      const st = (s.status || "PLANNED").toUpperCase();
+      if (st === "COMPLETED" || st === "APPROVED" || st === "LOCKED") {
+        acc.completed += 1;
+      } else if (st === "QC_PASSED") {
+        acc.qcPassed += 1;
+      } else if (st === "GENERATING" || st === "IN_PROGRESS") {
+        acc.generating += 1;
+      } else if (st === "FALLBACK") {
+        acc.fallback += 1;
+      } else {
+        acc.planned += 1;
+      }
+      return acc;
+    },
+    { completed: 0, qcPassed: 0, generating: 0, planned: 0, fallback: 0 }
+  );
+  const doneOrQcCount = statusCounts.completed + statusCounts.qcPassed;
+  const completionPct = scenes.length > 0 ? Math.round((doneOrQcCount / scenes.length) * 100) : 0;
 
   if (isLoading) {
     return (
@@ -298,6 +427,45 @@ export default function ScenesStoryboardPage() {
                   ? `QC Continuum: ${Math.round(qcSummary.continuum_score)}%`
                   : "QC Continuum: Pending"}
               </span>
+
+              {scenes.length > 0 && (
+                <div className="inline-flex flex-wrap items-center gap-1.5 pl-1">
+                  <span
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-panel border border-border text-[10px] font-semibold text-obsidian-secondary"
+                    title={`${doneOrQcCount} of ${scenes.length} scenes QC Passed, Completed, Approved, or Locked (${completionPct}%)`}
+                  >
+                    <span className="w-12 h-1.5 rounded-full bg-canvas overflow-hidden border border-border/80">
+                      <span
+                        className="block h-full bg-emerald-500 transition-all duration-300"
+                        style={{ width: `${completionPct}%` }}
+                      />
+                    </span>
+                    <span className="text-emerald-400 tabular-nums">{statusCounts.completed}</span>
+                    <span className="text-obsidian-muted">Done</span>
+                    <span className="text-obsidian-muted/80 tabular-nums">({completionPct}%)</span>
+                  </span>
+                  {statusCounts.qcPassed > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-cyan-500/10 border border-cyan-500/30 text-cyan-300 text-[10px] font-semibold tabular-nums">
+                      {statusCounts.qcPassed} QC Passed
+                    </span>
+                  )}
+                  {statusCounts.generating > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 text-[10px] font-semibold tabular-nums">
+                      {statusCounts.generating} Active
+                    </span>
+                  )}
+                  {statusCounts.planned > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-panel border border-border text-obsidian-muted text-[10px] font-semibold tabular-nums">
+                      {statusCounts.planned} Planned
+                    </span>
+                  )}
+                  {statusCounts.fallback > 0 && (
+                    <span className="px-2 py-0.5 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[10px] font-semibold tabular-nums">
+                      {statusCounts.fallback} Fallback
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -359,9 +527,224 @@ export default function ScenesStoryboardPage() {
           actsData={treatmentActs}
           structureType={structureType}
           onGenerateBlueprint={handleOpenBlueprintModal}
-          isGeneratingBlueprint={isGeneratingBlueprint}
+          isGeneratingBlueprint={false}
           onExportPackage={handleExportPackage}
         />
+
+        {/* =========================================================================
+         * Render All Scenes (Google Flow) Sequential Batch Bar
+         * ========================================================================= */}
+        {scenes.length > 0 && (
+          <div className="p-3.5 rounded-xl bg-panel border border-border/90 space-y-3 shadow-sm">
+            <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
+                  <h2 className="font-cinzel text-xs sm:text-sm font-bold text-obsidian-primary uppercase tracking-wider">
+                    Render All Scenes (Google Flow)
+                  </h2>
+                  {batchStatus && (
+                    <span
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border ${
+                        batchStatus.proxy_online
+                          ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-300"
+                          : "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                      }`}
+                      title={batchStatus.proxy_detail || undefined}
+                    >
+                      {batchStatus.proxy_online ? (
+                        <Wifi className="w-3 h-3" />
+                      ) : (
+                        <WifiOff className="w-3 h-3" />
+                      )}
+                      <span>{batchStatus.proxy_online ? "SOCKS5 Online" : "SOCKS5 Offline"}</span>
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] font-mono text-obsidian-muted">
+                  Render seluruh shot di setiap scene secara berurutan dari Scene #1 &bull; Overwrite &amp; hapus gambar lama otomatis.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                {batchStatus?.status === "running" ? (
+                  <button
+                    type="button"
+                    onClick={handleCancelRenderAll}
+                    disabled={isBatchActionLoading}
+                    className="px-3.5 py-2 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-rose-300 font-bold text-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    {isBatchActionLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Square className="w-3.5 h-3.5" />
+                    )}
+                    <span>Cancel</span>
+                  </button>
+                ) : (batchStatus?.status === "failed" || batchStatus?.status === "cancelled") &&
+                  batchStatus.has_batch ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleResumeRenderAll}
+                      disabled={isBatchActionLoading}
+                      className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-bold text-xs flex items-center gap-1.5 transition-colors shadow-glow disabled:opacity-50"
+                    >
+                      {isBatchActionLoading ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RotateCcw className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        Resume dari Scene #{batchStatus.current_scene_number ?? 1} Shot #
+                        {batchStatus.current_shot_number ?? 1}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmStartModalOpen(true)}
+                      disabled={isBatchActionLoading}
+                      className="px-3 py-2 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary hover:text-amber-400 font-bold text-xs flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>Render Ulang Semua dari Awal</span>
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmStartModalOpen(true)}
+                    disabled={isBatchActionLoading || scenes.length === 0}
+                    className="px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-bold text-xs flex items-center gap-1.5 transition-colors shadow-glow disabled:opacity-50"
+                  >
+                    {isBatchActionLoading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {batchStatus?.status === "completed"
+                        ? "Render Ulang Semua dari Awal"
+                        : "Render All Scenes (Google Flow)"}
+                    </span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* Inline Confirmation Prompt */}
+            {confirmStartModalOpen && (
+              <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-amber-200 space-y-0.5">
+                  <p className="font-bold">Konfirmasi Render All Scenes (Google Flow)</p>
+                  <p className="text-[11px] text-amber-200/85">
+                    Seluruh {scenes.length} scene &amp; seluruh shot di dalamnya akan di-render ulang berurutan dari Scene #1. Gambar lama akan ditimpa dan file lamanya dihapus dari disk setelah gambar baru tersimpan.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmStartModalOpen(false)}
+                    disabled={isBatchActionLoading}
+                    className="px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-border text-xs text-obsidian-secondary font-medium"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleStartRenderAll}
+                    disabled={isBatchActionLoading}
+                    className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas text-xs font-bold flex items-center gap-1.5"
+                  >
+                    {isBatchActionLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Ya, Mulai Render Semua</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Running Progress Bar */}
+            {batchStatus?.status === "running" && (
+              <div className="space-y-1.5 pt-1">
+                {(() => {
+                  const totalShots = Math.max(1, batchStatus.total_shots || 1);
+                  const doneShots = Math.min(totalShots, batchStatus.completed_shots || 0);
+                  const pct = Math.round((doneShots / totalShots) * 100);
+                  return (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono">
+                        <div className="flex items-center gap-2 text-amber-300 font-semibold">
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>
+                            Rendering Scene {batchStatus.current_scene_number ?? batchStatus.completed_scenes + 1} /{" "}
+                            {batchStatus.total_scenes} &bull; Shot {doneShots + (doneShots < totalShots ? 1 : 0)} /{" "}
+                            {batchStatus.total_shots}
+                            {batchStatus.current_shot_number ? ` (Shot #${batchStatus.current_shot_number})` : ""}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 text-obsidian-secondary">
+                          {batchStatus.active_account_id && (
+                            <span className="px-2 py-0.5 rounded bg-canvas border border-border text-[10px] text-amber-300">
+                              {batchStatus.active_account_label || `Akun #${batchStatus.active_account_id}`}
+                            </span>
+                          )}
+                          <span className="font-bold text-amber-400 tabular-nums">{pct}%</span>
+                        </div>
+                      </div>
+                      <div className="w-full h-2 rounded-full bg-canvas border border-border overflow-hidden">
+                        <div
+                          className="h-full bg-amber-500 transition-all duration-500"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </>
+                  );
+                })()}
+              </div>
+            )}
+
+            {/* Completed Banner */}
+            {batchStatus?.status === "completed" && batchStatus.has_batch && (
+              <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 flex items-center gap-2 text-xs text-emerald-300 font-mono">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  Render All Scenes selesai: {batchStatus.completed_scenes}/{batchStatus.total_scenes} scenes &bull;{" "}
+                  {batchStatus.completed_shots}/{batchStatus.total_shots} shots ter-render.
+                </span>
+              </div>
+            )}
+
+            {/* Failed / Cancelled / Action Error Banner */}
+            {(batchActionError ||
+              ((batchStatus?.status === "failed" || batchStatus?.status === "cancelled") &&
+                batchStatus.last_error)) && (
+              <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 flex items-start justify-between gap-2 text-xs text-rose-300 font-mono">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    {batchActionError && <p>{batchActionError}</p>}
+                    {batchStatus?.last_error && (
+                      <p>
+                        Batch berhenti di Scene #{batchStatus.current_scene_number ?? 1} Shot #
+                        {batchStatus.current_shot_number ?? 1} ({batchStatus.completed_shots}/{batchStatus.total_shots}{" "}
+                        shots): {batchStatus.last_error}
+                      </p>
+                    )}
+                  </div>
+                </div>
+                {batchActionError && (
+                  <button
+                    type="button"
+                    onClick={() => setBatchActionError(null)}
+                    className="text-rose-400 hover:text-rose-200 font-bold px-1"
+                  >
+                    &times;
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Error Notification Banner */}
         {error && (
@@ -467,8 +850,10 @@ export default function ScenesStoryboardPage() {
             scene={selectedScene}
             onClose={() => setSelectedScene(null)}
             onSceneUpdated={loadScenesData}
+            onScenePatched={handleScenePatched}
             styleCode={project?.target_style_code || "#Style 01"}
             isNonVerbal={
+              (project?.settings as any)?.blueprint_contract?.screenwriter_config?.dialogue_calibration?.spoken_dialogue_allowed === false ||
               !!(project?.settings as any)?.preset_data?.bible_blueprint?.world_rules?.visual_non_verbal_mode?.enabled ||
               (project?.settings as any)?.preset_slug === "youtube-global-kids-comedy-non-verbal"
             }
@@ -476,16 +861,16 @@ export default function ScenesStoryboardPage() {
         )}
 
         {/* =========================================================================
-         * Blueprint Configuration Modal
+         * Blueprint Configuration Modal (Polya Dual-Agent Master Control Plane)
          * ========================================================================= */}
         <BlueprintModal
           isOpen={isBlueprintModalOpen}
           onClose={() => setIsBlueprintModalOpen(false)}
           projectId={projectId}
           onRefreshScenes={loadScenesData}
-          onGenerate={handleConfirmBlueprint}
           existingScenesCount={scenes.length}
           presetDefaults={(project?.settings as any)?.preset_data?.storyboard_defaults}
+          projectStyleCode={project?.target_style_code}
         />
       </div>
     </AppShell>

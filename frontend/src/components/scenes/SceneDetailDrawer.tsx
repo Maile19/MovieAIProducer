@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import {
   X,
   Save,
@@ -19,11 +19,13 @@ import {
   RefreshCw,
   Wand2,
   Compass,
+  Lock,
 } from "lucide-react";
 import {
   Scene,
   Shot,
   api,
+  getErrorMessage,
   FlowProxyStatus,
   DirectorPolishResult,
   DirectorPolishTake,
@@ -31,15 +33,64 @@ import {
   DirectorAdvisorRecommendation,
 } from "@/lib/api";
 import DialogueCalibrator from "./DialogueCalibrator";
-import ShotListManager from "./ShotListManager";
+import ShotListManager, { BatchShotRenderStatus } from "./ShotListManager";
 import QcScorecard from "./QcScorecard";
 import { cn } from "@/lib/utils";
-import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
+import {
+  copyTextToClipboard,
+  downloadMultipleImages,
+  resolveSceneAllDownloadTargets,
+} from "@/lib/media-download";
+import ObsidianDropdown, { ObsidianDropdownOption } from "@/components/ui/ObsidianDropdown";
+
+const normalizeSceneStatus = (status?: string | null): string => {
+  const normalized = (status || "PLANNED").trim().toUpperCase();
+  return normalized || "PLANNED";
+};
+
+const BASE_SCENE_STATUS_OPTIONS: ObsidianDropdownOption[] = [
+  { value: "PLANNED", title: "Planned", description: "Scene structured and queued", badge: "Stage 01" },
+  { value: "IN_PROGRESS", title: "In Progress", description: "Scene actively in production", badge: "Active" },
+  { value: "GENERATING", title: "Generating", description: "Inference actively rendering", badge: "Stage 02" },
+  { value: "QC_PASSED", title: "QC Passed", description: "Biometric and continuity passed", badge: "Stage 03" },
+  { value: "COMPLETED", title: "Completed", description: "Completed and ready for timeline", badge: "Stage 04" },
+  { value: "APPROVED", title: "Approved", description: "Showrunner approved for timeline", badge: "Approved" },
+  { value: "LOCKED", title: "Locked", description: "Locked against further edits", badge: "Locked" },
+];
+
+const EXTRA_SCENE_STATUS_OPTIONS: Record<string, ObsidianDropdownOption> = {
+  FALLBACK: {
+    value: "FALLBACK",
+    title: "Fallback",
+    description: "Procedural fallback — review or retry blueprint",
+    badge: "Fallback",
+  },
+};
+
+function getHeaderStatusPillClass(status: string): string {
+  switch (status) {
+    case "FALLBACK":
+      return "bg-amber-500/20 text-amber-300 border-amber-500/40";
+    case "LOCKED":
+      return "bg-violet-500/20 text-violet-300 border-violet-500/40";
+    case "COMPLETED":
+    case "APPROVED":
+      return "bg-emerald-500/20 text-emerald-300 border-emerald-500/40";
+    case "QC_PASSED":
+      return "bg-cyan-500/15 text-cyan-300 border-cyan-500/40";
+    case "GENERATING":
+    case "IN_PROGRESS":
+      return "bg-amber-500/15 text-amber-400 border-amber-500/35";
+    default:
+      return "bg-canvas text-obsidian-secondary border-border";
+  }
+}
 
 interface SceneDetailDrawerProps {
   scene: Scene | null;
   onClose: () => void;
   onSceneUpdated: (options?: { silent?: boolean }) => void;
+  onScenePatched?: (patched: Partial<Scene> & { id: string }) => void;
   styleCode?: string;
   isNonVerbal?: boolean;
 }
@@ -48,14 +99,15 @@ export default function SceneDetailDrawer({
   scene,
   onClose,
   onSceneUpdated,
+  onScenePatched,
   styleCode = "#Style 01",
   isNonVerbal = false,
 }: SceneDetailDrawerProps) {
   const [slugline, setSlugline] = useState(scene?.slugline || "");
   const [narrativeGoal, setNarrativeGoal] = useState(scene?.narrative_goal || "");
   const [sceneDialogue, setSceneDialogue] = useState(scene?.dialogue || "");
-  const [durationTarget, setDurationTarget] = useState(scene?.duration_target || 5.0);
-  const [sceneStatus, setSceneStatus] = useState(scene?.status || "PLANNED");
+  const [durationTarget, setDurationTarget] = useState(scene?.duration_target || 10.0);
+  const [sceneStatus, setSceneStatus] = useState(() => normalizeSceneStatus(scene?.status));
   const [cameraCode, setCameraCode] = useState(scene?.camera_code || "#Cam 01");
   const [lightingCode, setLightingCode] = useState(scene?.lighting_code || "#Light 01");
   const [transitionType, setTransitionType] = useState(scene?.transition_type || "J_CUT");
@@ -63,6 +115,9 @@ export default function SceneDetailDrawer({
   const [coverageStyle, setCoverageStyle] = useState<string>("classic_coverage");
   const [shotsRefreshKey, setShotsRefreshKey] = useState<number>(0);
   const [isSaving, setIsSaving] = useState(false);
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
+  const [statusSyncState, setStatusSyncState] = useState<"synced" | "saving" | "error">("synced");
+  const [statusErrorMsg, setStatusErrorMsg] = useState<string | null>(null);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [isSplitting, setIsSplitting] = useState(false);
   const [isPolishing, setIsPolishing] = useState(false);
@@ -91,6 +146,13 @@ export default function SceneDetailDrawer({
   const pollingIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const elapsedIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const copyTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const batchCancelledRef = useRef<boolean>(false);
+  const activeBatchJobIdsRef = useRef<string[]>([]);
+  const isMountedRef = useRef<boolean>(true);
+  const loadedSceneIdRef = useRef<string | null>(null);
+  const isGeneratingPreviewRef = useRef<boolean>(false);
+  const isUpdatingStatusRef = useRef<boolean>(false);
 
   const [elapsedSec, setElapsedSec] = useState<number>(0);
   const [activeJob, setActiveJob] = useState<{
@@ -98,6 +160,16 @@ export default function SceneDetailDrawer({
     status: string;
     account_id?: number | null;
   } | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{
+    total: number;
+    completed: number;
+    failed: number;
+    phaseLabel: string;
+  } | null>(null);
+  const [batchShotStatuses, setBatchShotStatuses] = useState<
+    Record<string, BatchShotRenderStatus>
+  >({});
+  const [batchShotErrors, setBatchShotErrors] = useState<Record<string, string>>({});
   const [toast, setToast] = useState<{
     type: "queued" | "completed" | "error";
     message: string;
@@ -123,9 +195,14 @@ export default function SceneDetailDrawer({
   };
 
   useEffect(() => {
+    isMountedRef.current = true;
+    batchCancelledRef.current = false;
     return () => {
+      isMountedRef.current = false;
+      batchCancelledRef.current = true;
       stopPolling();
       if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
     };
   }, [scene?.id]);
 
@@ -171,6 +248,8 @@ export default function SceneDetailDrawer({
   >("veo");
   const [compilerAccordionOpen, setCompilerAccordionOpen] = useState(true);
   const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  const [isDownloadingCopy, setIsDownloadingCopy] = useState(false);
   const [compiledPromptText, setCompiledPromptText] = useState<string>("");
   const [isCompilingPrompt, setIsCompilingPrompt] = useState<boolean>(false);
   const [compiledMeta, setCompiledMeta] = useState<{
@@ -183,64 +262,108 @@ export default function SceneDetailDrawer({
   const [compileTrigger, setCompileTrigger] = useState<number>(0);
 
   useEffect(() => {
-    if (scene) {
-      setSlugline(scene.slugline || "");
-      setNarrativeGoal(scene.narrative_goal || "");
-      setSceneDialogue(scene.dialogue || "");
-      setDurationTarget(scene.duration_target || 5.0);
-      setSceneStatus(scene.status || "PLANNED");
-      setCameraCode(scene.camera_code || "#Cam 01");
-      setLightingCode(scene.lighting_code || "#Light 01");
-      setTransitionType(scene.transition_type || "J_CUT");
-      setAudioLeadSeconds(scene.audio_lead_seconds ?? 1.0);
-      setPreviewUrl(scene.preview_url || null);
-      if (scene.preview_provider) {
-        setPreviewProvider(scene.preview_provider);
-      }
-      setPreviewError(null);
-      setPolishResult(null);
-      setSelectedTakeIndex(0);
-      setAdvisorResult(null);
-      setAdvisorShotId("");
-
-      api.scenes
-        .listShots(scene.id)
-        .then((res) => {
-          const shotsList = res?.data || [];
-          setSceneShots(shotsList);
-          const prim = shotsList[0];
-          if (prim) {
-            setAdvisorShotId(prim.id);
-            if (prim.camera_code) setCameraCode(prim.camera_code);
-            if (prim.light_code || prim.lighting_code) {
-              setLightingCode(prim.light_code || prim.lighting_code || "#Light 01");
-            }
-            if (prim.transition_type && prim.transition_type !== "NONE") {
-              setTransitionType(prim.transition_type);
-            }
-            const savedLead = prim.fg_bg_layers?.audio_lead_seconds;
-            if (typeof savedLead === "number") {
-              setAudioLeadSeconds(savedLead);
-            }
-          }
-        })
-        .catch(() => setSceneShots([]));
-    }
-  }, [scene]);
+    isGeneratingPreviewRef.current = isGeneratingPreview;
+  }, [isGeneratingPreview]);
 
   useEffect(() => {
-    if (!scene?.id || shotsRefreshKey === 0) return;
+    if (!scene) {
+      loadedSceneIdRef.current = null;
+      return;
+    }
+
+    const isSameScene = loadedSceneIdRef.current === scene.id;
+    if (isSameScene) {
+      // Silent parent refreshes during batch generation must NOT wipe batch state or unsaved edits
+      if (!isGeneratingPreviewRef.current) {
+        if (scene.preview_url) setPreviewUrl(scene.preview_url);
+        if (scene.preview_provider) setPreviewProvider(scene.preview_provider);
+      }
+      if (!isUpdatingStatusRef.current && scene.status) {
+        setSceneStatus(normalizeSceneStatus(scene.status));
+      }
+      return;
+    }
+
+    loadedSceneIdRef.current = scene.id;
+    setSlugline(scene.slugline || "");
+    setNarrativeGoal(scene.narrative_goal || "");
+    setSceneDialogue(scene.dialogue || "");
+    setDurationTarget(scene.duration_target || 10.0);
+    setSceneStatus(normalizeSceneStatus(scene.status));
+    setStatusSyncState("synced");
+    setStatusErrorMsg(null);
+    setCameraCode(scene.camera_code || "#Cam 01");
+    setLightingCode(scene.lighting_code || "#Light 01");
+    setTransitionType(scene.transition_type || "J_CUT");
+    setAudioLeadSeconds(scene.audio_lead_seconds ?? 1.0);
+    setPreviewUrl(scene.preview_url || null);
+    if (scene.preview_provider) {
+      setPreviewProvider(scene.preview_provider);
+    }
+    setPreviewError(null);
+    setIsGeneratingPreview(false);
+    isGeneratingPreviewRef.current = false;
+    setActiveJob(null);
+    setBatchProgress(null);
+    setBatchShotStatuses({});
+    setBatchShotErrors({});
+    activeBatchJobIdsRef.current = [];
+    setPolishResult(null);
+    setSelectedTakeIndex(0);
+    setAdvisorResult(null);
+    setAdvisorShotId("");
+    setCopiedPrompt(false);
+    setCopyFeedback(null);
+
     api.scenes
       .listShots(scene.id)
       .then((res) => {
         const shotsList = res?.data || [];
         setSceneShots(shotsList);
-        if (shotsList.length > 0 && !shotsList.some((s) => s.id === advisorShotId)) {
-          setAdvisorShotId(shotsList[0].id);
+        const prim = shotsList[0];
+        if (prim) {
+          setAdvisorShotId(prim.id);
+          const primPreview =
+            prim.preview_url ||
+            (typeof prim.fg_bg_layers?.preview_url === "string" ? prim.fg_bg_layers.preview_url : null);
+          if (!scene.preview_url && primPreview) {
+            setPreviewUrl(primPreview);
+          }
+          if (prim.camera_code) setCameraCode(prim.camera_code);
+          if (prim.light_code || prim.lighting_code) {
+            setLightingCode(prim.light_code || prim.lighting_code || "#Light 01");
+          }
+          if (prim.transition_type && prim.transition_type !== "NONE") {
+            setTransitionType(prim.transition_type);
+          }
+          const savedLead = prim.fg_bg_layers?.audio_lead_seconds;
+          if (typeof savedLead === "number") {
+            setAudioLeadSeconds(savedLead);
+          }
         }
       })
-      .catch(() => {});
-  }, [scene?.id, shotsRefreshKey, advisorShotId]);
+      .catch(() => setSceneShots([]));
+  }, [scene]);
+
+  const syncSceneShots = useCallback(async (): Promise<Shot[]> => {
+    if (!scene?.id) return [];
+    try {
+      const res = await api.scenes.listShots(scene.id);
+      const shotsList = res?.data || [];
+      setSceneShots(shotsList);
+      if (shotsList.length > 0 && !shotsList.some((s) => s.id === advisorShotId)) {
+        setAdvisorShotId(shotsList[0].id);
+      }
+      return shotsList;
+    } catch {
+      return [];
+    }
+  }, [scene?.id, advisorShotId]);
+
+  useEffect(() => {
+    if (!scene?.id || shotsRefreshKey === 0) return;
+    syncSceneShots();
+  }, [scene?.id, shotsRefreshKey, syncSceneShots]);
 
   useEffect(() => {
     if (!scene?.id || !compilerAccordionOpen) return;
@@ -306,28 +429,125 @@ export default function SceneDetailDrawer({
     compileTrigger,
   ]);
 
+  const statusDropdownOptions = React.useMemo<ObsidianDropdownOption[]>(() => {
+    const normalized = normalizeSceneStatus(sceneStatus);
+    const knownExtra = EXTRA_SCENE_STATUS_OPTIONS[normalized];
+    if (knownExtra) {
+      return [...BASE_SCENE_STATUS_OPTIONS, knownExtra];
+    }
+    const isInBase = BASE_SCENE_STATUS_OPTIONS.some((opt) => opt.value === normalized);
+    if (!isInBase && normalized) {
+      return [
+        ...BASE_SCENE_STATUS_OPTIONS,
+        {
+          value: normalized,
+          title: normalized,
+          description: "Current custom scene status",
+          badge: "Custom",
+        },
+      ];
+    }
+    return BASE_SCENE_STATUS_OPTIONS;
+  }, [sceneStatus]);
+
   if (!scene) return null;
 
+  const isSceneLocked = normalizeSceneStatus(sceneStatus) === "LOCKED";
+
+  const handleStatusChange = async (nextStatus: string) => {
+    const normalizedNext = normalizeSceneStatus(nextStatus);
+    const currentNormalized = normalizeSceneStatus(sceneStatus);
+    if (!normalizedNext || normalizedNext === currentNormalized || isUpdatingStatusRef.current || isSaving) {
+      return;
+    }
+
+    const previousStatus = currentNormalized;
+    isUpdatingStatusRef.current = true;
+    setIsUpdatingStatus(true);
+    setStatusSyncState("saving");
+    setStatusErrorMsg(null);
+    setSceneStatus(normalizedNext);
+    onScenePatched?.({ id: scene.id, status: normalizedNext });
+
+    try {
+      const res = await api.scenes.update(scene.id, { status: normalizedNext });
+      const persistedStatus = normalizeSceneStatus(res?.data?.status || normalizedNext);
+      if (isMountedRef.current) {
+        setSceneStatus(persistedStatus);
+        setStatusSyncState("synced");
+        setStatusErrorMsg(null);
+        onScenePatched?.({
+          ...(res?.data || {}),
+          id: scene.id,
+          status: persistedStatus,
+        });
+        onSceneUpdated({ silent: true });
+        const statusLabel =
+          [...BASE_SCENE_STATUS_OPTIONS, ...Object.values(EXTRA_SCENE_STATUS_OPTIONS)].find(
+            (o) => o.value === persistedStatus
+          )?.title || persistedStatus;
+        showToast("completed", `Scene status updated to ${statusLabel}.`);
+      }
+    } catch (err) {
+      if (isMountedRef.current) {
+        const errMsg = getErrorMessage(err, "Failed to update scene status. Changes reverted.");
+        setSceneStatus(previousStatus);
+        setStatusSyncState("error");
+        setStatusErrorMsg(errMsg);
+        onScenePatched?.({ id: scene.id, status: previousStatus });
+        showToast("error", errMsg);
+      }
+    } finally {
+      isUpdatingStatusRef.current = false;
+      if (isMountedRef.current) {
+        setIsUpdatingStatus(false);
+      }
+    }
+  };
+
   const handleSaveScene = async () => {
+    if (isUpdatingStatusRef.current || isSaving) return;
     try {
       setIsSaving(true);
-      await api.scenes.update(scene.id, {
+      const normalizedStatus = normalizeSceneStatus(sceneStatus);
+      const res = await api.scenes.update(scene.id, {
         slugline,
         narrative_goal: narrativeGoal,
         duration_target: durationTarget,
-        status: sceneStatus,
+        status: normalizedStatus,
         dialogue: sceneDialogue,
         camera_code: cameraCode,
         lighting_code: lightingCode,
         transition_type: transitionType,
         audio_lead_seconds: audioLeadSeconds,
       });
+      const persistedStatus = normalizeSceneStatus(res?.data?.status || normalizedStatus);
+      setSceneStatus(persistedStatus);
+      setStatusSyncState("synced");
+      setStatusErrorMsg(null);
       setSaveSuccess(true);
-      setTimeout(() => setSaveSuccess(false), 2000);
+      setTimeout(() => {
+        if (isMountedRef.current) setSaveSuccess(false);
+      }, 2000);
+      onScenePatched?.({
+        ...(res?.data || {}),
+        id: scene.id,
+        slugline,
+        narrative_goal: narrativeGoal,
+        duration_target: durationTarget,
+        status: persistedStatus,
+        dialogue: sceneDialogue,
+        camera_code: cameraCode,
+        lighting_code: lightingCode,
+        transition_type: transitionType,
+        audio_lead_seconds: audioLeadSeconds,
+      });
       setShotsRefreshKey((k) => k + 1);
-      onSceneUpdated();
+      onSceneUpdated({ silent: true });
+      showToast("completed", "Scene changes saved.");
     } catch (err) {
       console.error(err);
+      showToast("error", getErrorMessage(err, "Failed to save scene changes."));
     } finally {
       setIsSaving(false);
     }
@@ -484,176 +704,490 @@ export default function SceneDetailDrawer({
     }
   };
 
-  const handleGeneratePreview = async () => {
-    try {
-      stopPolling();
-      setIsGeneratingPreview(true);
-      setPreviewError(null);
+  const extractPreviewErrorMessage = (err: any, fallback: string): string => {
+    const rawErr =
+      err?.response?.data?.detail ||
+      err?.response?.data?.error?.message ||
+      (typeof err?.message === "string" && err.message !== "[object Object]" ? err.message : null) ||
+      (typeof err?.detail === "string" ? err.detail : null) ||
+      fallback;
+    if (typeof rawErr === "object") {
+      return rawErr.message || rawErr.detail || JSON.stringify(rawErr);
+    }
+    return String(rawErr || fallback);
+  };
 
-      if (selectedProvider === "google_flow") {
-        let prompt = previewPromptOverride.trim();
-        if (!prompt) {
-          try {
-            const trRes = await api.transpile.transpilePrompt({
-              provider_target: "google_flow",
-              project_id: scene.project_id,
-              scene_id: scene.id,
-              style_code: styleCode,
-              camera_code: cameraCode,
-              light_code: lightingCode,
-              slugline,
-              narrative_goal: narrativeGoal,
-              action_description: narrativeGoal,
-              dialogue: sceneDialogue || undefined,
-              transition_type: transitionType,
-              audio_lead_seconds: audioLeadSeconds,
-              is_non_verbal: isNonVerbal,
-            });
-            const trData = trRes?.data as any;
-            prompt = (trData?.positive || trData?.positive_prompt || "").trim();
-          } catch {
-            prompt = "";
-          }
-          if (!prompt) {
-            prompt = `${slugline}. ${narrativeGoal}. ${styleCode}, ${cameraCode}, ${lightingCode}.`;
-          }
+  const isSocks5OfflineError = (errMsg: string): boolean =>
+    errMsg.includes("SOCKS5_PROXY_OFFLINE") ||
+    errMsg.includes("ERR_PROXY_") ||
+    errMsg.includes("Proxy SOCKS5 Android");
+
+  const handleCancelBatchGeneration = async () => {
+    batchCancelledRef.current = true;
+    stopPolling();
+    const jobsToCancel = [...activeBatchJobIdsRef.current];
+    activeBatchJobIdsRef.current = [];
+
+    if (jobsToCancel.length > 0) {
+      await Promise.allSettled(jobsToCancel.map((jobId) => api.flow.cancelJob(jobId)));
+    }
+
+    if (!isMountedRef.current) return;
+    isGeneratingPreviewRef.current = false;
+    setIsGeneratingPreview(false);
+    setActiveJob(null);
+    setBatchProgress(null);
+    setBatchShotStatuses((prev) => {
+      const next = { ...prev };
+      for (const [k, st] of Object.entries(next)) {
+        if (st === "queued" || st === "processing") {
+          delete next[k];
+        }
+      }
+      return next;
+    });
+    await syncSceneShots();
+    setShotsRefreshKey((k) => k + 1);
+    onSceneUpdated({ silent: true });
+    showToast("error", "Generasi visual batch dibatalkan oleh pengguna.");
+  };
+
+  const waitForFlowJobs = async (
+    jobs: Array<{ shotId: string; shotNumber: number; jobId: string }>,
+    options: { isPhase1: boolean }
+  ): Promise<{ completed: number; failed: number; proxyOffline: boolean; primaryUrl: string | null }> => {
+    const pending = new Map(jobs.map((j) => [j.jobId, j]));
+    const prevStatuses = new Map<string, string>();
+    let lastProgressAt = Date.now();
+    const batchStartAt = Date.now();
+    let consecutivePollErrors = 0;
+    let completed = 0;
+    let failed = 0;
+    let proxyOffline = false;
+    let primaryUrl: string | null = null;
+
+    while (pending.size > 0 && !batchCancelledRef.current && isMountedRef.current) {
+      const now = Date.now();
+      if (now - lastProgressAt >= 300_000 || now - batchStartAt >= 900_000) {
+        for (const item of Array.from(pending.values())) {
+          failed++;
+          activeBatchJobIdsRef.current = activeBatchJobIdsRef.current.filter((id) => id !== item.jobId);
+          setBatchShotStatuses((prev) => ({ ...prev, [item.shotId]: "failed" }));
+          setBatchShotErrors((prev) => ({
+            ...prev,
+            [item.shotId]: "Timeout menunggu antrean Google Flow.",
+          }));
+        }
+        setBatchProgress((prev) =>
+          prev ? { ...prev, failed: prev.failed + pending.size } : prev
+        );
+        pending.clear();
+        break;
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 3000));
+      if (batchCancelledRef.current || !isMountedRef.current) break;
+
+      const currentBatch = Array.from(pending.values());
+      const settled = await Promise.allSettled(
+        currentBatch.map((item) => api.flow.getJob(item.jobId))
+      );
+
+      let anyPollSucceeded = false;
+      for (let i = 0; i < currentBatch.length; i++) {
+        const item = currentBatch[i];
+        const res = settled[i];
+        if (res.status === "rejected") {
+          continue;
+        }
+        anyPollSucceeded = true;
+        consecutivePollErrors = 0;
+        const job = res.value;
+
+        if (prevStatuses.get(item.jobId) !== job.status) {
+          prevStatuses.set(item.jobId, job.status);
+          lastProgressAt = Date.now();
         }
 
-        const startTime = Date.now();
-        setElapsedSec(0);
-        elapsedIntervalRef.current = setInterval(() => {
-          setElapsedSec(Math.floor((Date.now() - startTime) / 1000));
-        }, 1000);
-
-        try {
-          const res = await api.flow.generateImage({
-            prompt,
-            aspect_ratio: "16:9",
-            scene_id: scene.id,
-            project_id: scene.project_id,
+        if (job.status === "processing" || job.status === "queued") {
+          setActiveJob({
+            id: item.jobId,
+            status: job.status,
+            account_id: job.assigned_account_id,
           });
+          setBatchShotStatuses((prev) => ({
+            ...prev,
+            [item.shotId]: job.status === "processing" ? "processing" : "queued",
+          }));
+        } else if (job.status === "completed" && job.image_url) {
+          pending.delete(item.jobId);
+          activeBatchJobIdsRef.current = activeBatchJobIdsRef.current.filter((id) => id !== item.jobId);
+          completed++;
+          lastProgressAt = Date.now();
 
-          const jobId = res.job_id;
-          setActiveJob({ id: jobId, status: "queued" });
-          showToast("queued", `Job preview #${jobId.slice(0, 8)} berhasil masuk ke antrean Google Flow pool.`);
-
-          let consecutiveErrors = 0;
-          pollingIntervalRef.current = setInterval(async () => {
-            const currentSec = Math.floor((Date.now() - startTime) / 1000);
-            if (currentSec >= 450) {
-              stopPolling();
-              setIsGeneratingPreview(false);
-              setActiveJob(null);
-              const timeoutMsg = "Timeout menunggu antrean Google Flow (450 detik).";
-              setPreviewError(timeoutMsg);
-              showToast("error", timeoutMsg);
-              return;
-            }
-
+          if (options.isPhase1) {
+            primaryUrl = job.image_url;
             try {
-              const job = await api.flow.getJob(jobId);
-              consecutiveErrors = 0;
-              setActiveJob({
-                id: jobId,
-                status: job.status,
-                account_id: job.assigned_account_id,
+              await api.scenes.attachPreview(scene.id, {
+                preview_url: job.image_url,
+                preview_provider: "google_flow",
+                job_id: item.jobId,
               });
-
-              if (job.status === "completed" && job.image_url) {
-                stopPolling();
-                try {
-                  await api.scenes.attachPreview(scene.id, {
-                    preview_url: job.image_url,
-                    preview_provider: "google_flow",
-                    job_id: jobId,
-                  });
-                } catch (attachErr) {
-                  console.warn("attachPreview warning:", attachErr);
-                }
-                setPreviewUrl(job.image_url);
-                setPreviewProvider("google_flow");
-                setIsGeneratingPreview(false);
-                setActiveJob(null);
-                showToast("completed", "Preview visual scene berhasil di-render dan di-attach!");
-                onSceneUpdated({ silent: true });
-              } else if (job.status === "failed") {
-                stopPolling();
-                setIsGeneratingPreview(false);
-                setActiveJob(null);
-                const errMsg = job.error_message || "Generasi Google Flow gagal.";
-                if (errMsg.includes("SOCKS5_PROXY_OFFLINE") || errMsg.includes("ERR_PROXY_")) {
-                  setProxyOfflineAlert(true);
-                  setPreviewError("Proxy SOCKS5 Android Offline. Pastikan reverse tunnel di HP Android sudah aktif.");
-                  showToast("error", "Proxy SOCKS5 Android Offline. Periksa koneksi HP.");
-                } else {
-                  setPreviewError(errMsg);
-                  showToast("error", `Flow render failed: ${errMsg}`);
-                }
-              }
-            } catch (pollErr: any) {
-              consecutiveErrors++;
-              console.warn(`Polling error (${consecutiveErrors}/5):`, pollErr);
-              if (consecutiveErrors >= 5) {
-                stopPolling();
-                setIsGeneratingPreview(false);
-                setActiveJob(null);
-                const netMsg = pollErr?.message || "Koneksi terputus saat memeriksa status render Google Flow.";
-                setPreviewError(netMsg);
-                showToast("error", netMsg);
-              }
+            } catch (attachErr) {
+              console.warn("attachPreview warning:", attachErr);
             }
-          }, 3000);
-          return;
-        } catch (postErr: any) {
-          stopPolling();
-          setIsGeneratingPreview(false);
-          setActiveJob(null);
-          const rawErr =
-            postErr?.response?.data?.detail ||
-            postErr?.response?.data?.error?.message ||
-            postErr?.message ||
-            postErr;
-          const errDetailStr = typeof rawErr === "object" ? (rawErr.message || rawErr.detail || JSON.stringify(rawErr)) : String(rawErr);
-          if (
-            errDetailStr.includes("SOCKS5_PROXY_OFFLINE") ||
-            errDetailStr.includes("ERR_PROXY_") ||
-            errDetailStr.includes("Proxy SOCKS5 Android")
-          ) {
-            setProxyOfflineAlert(true);
-            setPreviewError("Proxy SOCKS5 Android Offline. Pastikan reverse tunnel di HP Android sudah aktif.");
-            showToast("error", "Proxy SOCKS5 Android Offline.");
-          } else {
-            setPreviewError(errDetailStr || "Gagal membuat job Google Flow.");
-            showToast("error", errDetailStr || "Gagal membuat job Google Flow.");
+            if (isMountedRef.current) {
+              setPreviewUrl(job.image_url);
+              setPreviewProvider("google_flow");
+            }
           }
+
+          if (isMountedRef.current) {
+            setBatchShotStatuses((prev) => ({ ...prev, [item.shotId]: "completed" }));
+            setBatchProgress((prev) =>
+              prev ? { ...prev, completed: prev.completed + 1 } : prev
+            );
+            await syncSceneShots();
+            setShotsRefreshKey((k) => k + 1);
+            onSceneUpdated({ silent: true });
+          }
+        } else if (job.status === "failed" || job.status === "cancelled") {
+          pending.delete(item.jobId);
+          activeBatchJobIdsRef.current = activeBatchJobIdsRef.current.filter((id) => id !== item.jobId);
+          failed++;
+          lastProgressAt = Date.now();
+          const errMsg = job.error_message || "Generasi Google Flow gagal.";
+          if (isSocks5OfflineError(errMsg)) {
+            proxyOffline = true;
+            setProxyOfflineAlert(true);
+          }
+          if (isMountedRef.current) {
+            setBatchShotStatuses((prev) => ({ ...prev, [item.shotId]: "failed" }));
+            setBatchShotErrors((prev) => ({ ...prev, [item.shotId]: errMsg }));
+            setBatchProgress((prev) =>
+              prev ? { ...prev, failed: prev.failed + 1 } : prev
+            );
+          }
+        }
+      }
+
+      if (!anyPollSucceeded) {
+        consecutivePollErrors++;
+        if (consecutivePollErrors >= 5) {
+          for (const item of Array.from(pending.values())) {
+            failed++;
+            activeBatchJobIdsRef.current = activeBatchJobIdsRef.current.filter((id) => id !== item.jobId);
+            setBatchShotStatuses((prev) => ({ ...prev, [item.shotId]: "failed" }));
+            setBatchShotErrors((prev) => ({
+              ...prev,
+              [item.shotId]: "Koneksi terputus saat memeriksa status render Google Flow.",
+            }));
+          }
+          setBatchProgress((prev) =>
+            prev ? { ...prev, failed: prev.failed + pending.size } : prev
+          );
+          pending.clear();
+          break;
+        }
+      }
+    }
+
+    return { completed, failed, proxyOffline, primaryUrl };
+  };
+
+  const handleGeneratePreview = async () => {
+    if (isGeneratingPreview || isGeneratingPreviewRef.current) return;
+
+    stopPolling();
+    batchCancelledRef.current = false;
+    activeBatchJobIdsRef.current = [];
+    isGeneratingPreviewRef.current = true;
+    setIsGeneratingPreview(true);
+    setPreviewError(null);
+    setBatchShotErrors({});
+    setBatchShotStatuses({});
+    setBatchProgress(null);
+
+    try {
+      if (selectedProvider === "google_flow") {
+        const proxy = await handleCheckProxy();
+        if (!proxy.healthy) {
+          setProxyOfflineAlert(true);
+          const offlineMsg =
+            "Proxy SOCKS5 Android Offline. Pastikan reverse tunnel di HP Android sudah aktif.";
+          setPreviewError(offlineMsg);
+          showToast("error", offlineMsg);
+          setIsGeneratingPreview(false);
           return;
         }
       }
 
-      const res = await api.scenes.generatePreview(scene.id, {
-        prompt: previewPromptOverride.trim() || undefined,
-        aspect_ratio: "16:9",
-        provider: selectedProvider,
-        model: selectedProvider === "9router" ? selectedModel : undefined,
-        enable_fallback: true,
-      });
-      if (res?.data?.preview_url) {
-        setPreviewUrl(res.data.preview_url);
-        if (res.data.provider) setPreviewProvider(res.data.provider);
-        showToast("completed", `Preview visual berhasil di-generate via ${res.data.provider || selectedProvider}.`);
-        onSceneUpdated({ silent: true });
+      const fetchedShots = await syncSceneShots();
+      const latestShots = fetchedShots.length > 0 ? fetchedShots : sceneShots;
+      const totalTargets = Math.max(1, latestShots.length);
+
+      if (latestShots.length > 0) {
+        const initStatuses: Record<string, BatchShotRenderStatus> = {};
+        latestShots.forEach((sh, idx) => {
+          initStatuses[sh.id] = idx === 0 ? "processing" : "queued";
+        });
+        setBatchShotStatuses(initStatuses);
       }
-      setIsGeneratingPreview(false);
+
+      setBatchProgress({
+        total: totalTargets,
+        completed: 0,
+        failed: 0,
+        phaseLabel:
+          latestShots.length > 1
+            ? `Fase 1: Keyframe & Shot #1 (1/${totalTargets})`
+            : "Generating Visual Concept Keyframe",
+      });
+
+      const startTime = Date.now();
+      setElapsedSec(0);
+      elapsedIntervalRef.current = setInterval(() => {
+        if (isMountedRef.current) {
+          setElapsedSec(Math.floor((Date.now() - startTime) / 1000));
+        }
+      }, 1000);
+
+      const trimmedOverride = previewPromptOverride.trim() || undefined;
+      let totalCompleted = 0;
+      let totalFailed = 0;
+      let phase1ProxyOffline = false;
+
+      // FASE 1: Generate Shot #1 via /shots/{shot1.id}/generate-preview (atau /scenes/{sceneId}/generate-preview jika shots kosong)
+      if (latestShots.length === 0) {
+        try {
+          const res = await api.scenes.generatePreview(scene.id, {
+            prompt: trimmedOverride,
+            aspect_ratio: "16:9",
+            provider: selectedProvider,
+            model: selectedProvider === "9router" ? selectedModel : undefined,
+            respect_provider_override: true,
+            enable_fallback: true,
+          });
+          const jobId = res?.job_id || res?.data?.job_id;
+          if (selectedProvider === "google_flow" && jobId) {
+            activeBatchJobIdsRef.current.push(jobId);
+            setActiveJob({ id: jobId, status: "queued" });
+            showToast("queued", `Job preview #${jobId.slice(0, 8)} masuk ke antrean Google Flow pool.`);
+            const p1 = await waitForFlowJobs(
+              [{ shotId: "__scene_primary__", shotNumber: 1, jobId }],
+              { isPhase1: true }
+            );
+            totalCompleted += p1.completed;
+            totalFailed += p1.failed;
+            phase1ProxyOffline = p1.proxyOffline;
+          } else if (res?.data?.preview_url) {
+            setPreviewUrl(res.data.preview_url);
+            setPreviewProvider(res.data.provider || selectedProvider);
+            totalCompleted += 1;
+            setBatchProgress((prev) => (prev ? { ...prev, completed: 1 } : prev));
+            await syncSceneShots();
+            setShotsRefreshKey((k) => k + 1);
+            onSceneUpdated({ silent: true });
+          }
+        } catch (err: any) {
+          totalFailed += 1;
+          const msg = extractPreviewErrorMessage(err, "Gagal generate visual preview scene.");
+          if (isSocks5OfflineError(msg)) {
+            phase1ProxyOffline = true;
+            setProxyOfflineAlert(true);
+          }
+          setPreviewError(msg);
+          setBatchProgress((prev) => (prev ? { ...prev, failed: 1 } : prev));
+        }
+      } else {
+        const firstShot = latestShots[0];
+        try {
+          const res = await api.scenes.generateShotPreview(firstShot.id, {
+            prompt: trimmedOverride,
+            aspect_ratio: "16:9",
+            provider: selectedProvider,
+            model: selectedProvider === "9router" ? selectedModel : undefined,
+            respect_provider_override: true,
+            enable_fallback: true,
+          });
+          const jobId = res?.job_id || res?.data?.job_id;
+          if (selectedProvider === "google_flow" && jobId) {
+            activeBatchJobIdsRef.current.push(jobId);
+            setActiveJob({ id: jobId, status: "queued" });
+            showToast(
+              "queued",
+              latestShots.length > 1
+                ? `Fase 1 (Shot #1/${totalTargets}) masuk ke antrean Google Flow pool...`
+                : `Job preview #${jobId.slice(0, 8)} masuk ke antrean Google Flow pool.`
+            );
+            const p1 = await waitForFlowJobs(
+              [{ shotId: firstShot.id, shotNumber: firstShot.shot_number || 1, jobId }],
+              { isPhase1: true }
+            );
+            totalCompleted += p1.completed;
+            totalFailed += p1.failed;
+            phase1ProxyOffline = p1.proxyOffline;
+          } else if (res?.data?.preview_url) {
+            setPreviewUrl(res.data.preview_url);
+            setPreviewProvider(res.data.provider || selectedProvider);
+            setBatchShotStatuses((prev) => ({ ...prev, [firstShot.id]: "completed" }));
+            totalCompleted += 1;
+            setBatchProgress((prev) => (prev ? { ...prev, completed: 1 } : prev));
+            await syncSceneShots();
+            setShotsRefreshKey((k) => k + 1);
+            onSceneUpdated({ silent: true });
+          }
+        } catch (err: any) {
+          totalFailed += 1;
+          const msg = extractPreviewErrorMessage(err, "Gagal generate Shot #1.");
+          if (isSocks5OfflineError(msg)) {
+            phase1ProxyOffline = true;
+            setProxyOfflineAlert(true);
+          }
+          setBatchShotStatuses((prev) => ({ ...prev, [firstShot.id]: "failed" }));
+          setBatchShotErrors((prev) => ({ ...prev, [firstShot.id]: msg }));
+          setPreviewError(msg);
+          setBatchProgress((prev) => (prev ? { ...prev, failed: 1 } : prev));
+        }
+      }
+
+      // FASE 2: Generate Shot #2..N (menggunakan keyframe Shot #1 yang baru sebagai continuity anchor)
+      const remainingShots = latestShots.slice(1);
+      if (
+        remainingShots.length > 0 &&
+        !batchCancelledRef.current &&
+        isMountedRef.current &&
+        !phase1ProxyOffline
+      ) {
+        setBatchProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                phaseLabel: `Fase 2: Render ${remainingShots.length} Shot Lanjutan (Continuity Anchor Aktif)`,
+              }
+            : prev
+        );
+
+        if (selectedProvider === "google_flow") {
+          const enqueuedRemaining: Array<{ shotId: string; shotNumber: number; jobId: string }> = [];
+          for (const shot of remainingShots) {
+            if (batchCancelledRef.current || !isMountedRef.current) break;
+            try {
+              const res = await api.scenes.generateShotPreview(shot.id, {
+                aspect_ratio: "16:9",
+                provider: "google_flow",
+                respect_provider_override: true,
+                enable_fallback: true,
+              });
+              const jobId = res?.job_id || res?.data?.job_id;
+              if (jobId) {
+                activeBatchJobIdsRef.current.push(jobId);
+                enqueuedRemaining.push({
+                  shotId: shot.id,
+                  shotNumber: shot.shot_number,
+                  jobId,
+                });
+                setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "queued" }));
+              } else {
+                totalFailed++;
+                setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "failed" }));
+                setBatchShotErrors((prev) => ({
+                  ...prev,
+                  [shot.id]: "Server tidak mengembalikan job_id Google Flow.",
+                }));
+              }
+            } catch (err: any) {
+              totalFailed++;
+              const msg = extractPreviewErrorMessage(err, `Gagal enqueue Shot #${shot.shot_number}.`);
+              setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "failed" }));
+              setBatchShotErrors((prev) => ({ ...prev, [shot.id]: msg }));
+              setBatchProgress((prev) => (prev ? { ...prev, failed: prev.failed + 1 } : prev));
+            }
+          }
+
+          if (enqueuedRemaining.length > 0 && !batchCancelledRef.current && isMountedRef.current) {
+            setActiveJob({ id: enqueuedRemaining[0].jobId, status: "queued" });
+            showToast(
+              "queued",
+              `Fase 2: ${enqueuedRemaining.length} shot lanjutan masuk ke antrean Google Flow pool.`
+            );
+            const p2 = await waitForFlowJobs(enqueuedRemaining, { isPhase1: false });
+            totalCompleted += p2.completed;
+            totalFailed += p2.failed;
+          }
+        } else {
+          for (const shot of remainingShots) {
+            if (batchCancelledRef.current || !isMountedRef.current) break;
+            setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "processing" }));
+            try {
+              const res = await api.scenes.generateShotPreview(shot.id, {
+                aspect_ratio: "16:9",
+                provider: selectedProvider,
+                model: selectedProvider === "9router" ? selectedModel : undefined,
+                respect_provider_override: true,
+                enable_fallback: true,
+              });
+              if (res?.data?.preview_url) {
+                totalCompleted++;
+                setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "completed" }));
+                setBatchProgress((prev) =>
+                  prev ? { ...prev, completed: prev.completed + 1 } : prev
+                );
+                await syncSceneShots();
+                setShotsRefreshKey((k) => k + 1);
+                onSceneUpdated({ silent: true });
+              }
+            } catch (err: any) {
+              totalFailed++;
+              const msg = extractPreviewErrorMessage(err, `Gagal generate Shot #${shot.shot_number}.`);
+              setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "failed" }));
+              setBatchShotErrors((prev) => ({ ...prev, [shot.id]: msg }));
+              setBatchProgress((prev) => (prev ? { ...prev, failed: prev.failed + 1 } : prev));
+            }
+          }
+        }
+      }
+
+      if (batchCancelledRef.current || !isMountedRef.current) return;
+
+      await syncSceneShots();
+      setShotsRefreshKey((k) => k + 1);
+      onSceneUpdated({ silent: true });
+
+      if (totalFailed === 0 && totalCompleted > 0) {
+        showToast(
+          "completed",
+          totalTargets > 1
+            ? `Visual Keyframe & seluruh ${totalCompleted} shot berhasil di-generate!`
+            : `Preview visual scene berhasil di-generate!`
+        );
+      } else if (totalCompleted > 0 && totalFailed > 0) {
+        showToast(
+          "error",
+          `${totalCompleted}/${totalTargets} shot selesai, ${totalFailed} shot gagal.`
+        );
+      } else if (totalFailed > 0) {
+        const fallbackErr = phase1ProxyOffline
+          ? "Proxy SOCKS5 Android Offline. Pastikan reverse tunnel di HP Android sudah aktif."
+          : "Gagal meng-generate visual preview shot.";
+        setPreviewError((prev) => prev || fallbackErr);
+        showToast("error", fallbackErr);
+      }
     } catch (err: any) {
+      if (!batchCancelledRef.current && isMountedRef.current) {
+        console.error("Preview generation error:", err);
+        const msg = extractPreviewErrorMessage(err, "Failed to generate visual preview");
+        setPreviewError(msg);
+        showToast("error", msg);
+      }
+    } finally {
       stopPolling();
-      console.error("Preview generation error:", err);
-      const msg =
-        (typeof err?.message === "string" && err.message !== "[object Object]" ? err.message : null) ||
-        (typeof err?.detail === "string" ? err.detail : null) ||
-        "Failed to generate visual preview";
-      setPreviewError(msg);
-      showToast("error", msg);
-      setIsGeneratingPreview(false);
+      activeBatchJobIdsRef.current = [];
+      if (isMountedRef.current) {
+        isGeneratingPreviewRef.current = false;
+        setIsGeneratingPreview(false);
+        setActiveJob(null);
+      }
     }
   };
 
@@ -664,14 +1198,76 @@ export default function SceneDetailDrawer({
     );
   };
 
-  const handleCopyPrompt = () => {
-    navigator.clipboard.writeText(getEngineCompiledPrompt());
+  const handleCopyPrompt = async () => {
+    const promptText = getEngineCompiledPrompt();
+    try {
+      await copyTextToClipboard(promptText);
+    } catch (err) {
+      console.error("Clipboard copy failed:", err);
+    }
+
     setCopiedPrompt(true);
-    setTimeout(() => setCopiedPrompt(false), 2000);
+    if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+
+    const resolution = resolveSceneAllDownloadTargets({
+      sceneNumber: scene.scene_number,
+      scenePreviewUrl: previewUrl,
+      shots: sceneShots,
+    });
+
+    if (resolution.targets.length === 0) {
+      const message = "Prompt copied (no shot images generated yet)";
+      setCopyFeedback(message);
+      showToast("completed", message);
+      copyTimeoutRef.current = setTimeout(() => {
+        setCopiedPrompt(false);
+        setCopyFeedback(null);
+      }, 2500);
+      return;
+    }
+
+    setIsDownloadingCopy(true);
+    try {
+      const result = await downloadMultipleImages(resolution.targets, {
+        staggerMs: 450,
+      });
+
+      let message = "Prompt copied";
+      if (result.downloadedCount > 0) {
+        const unitLabel = result.downloadedCount === 1 ? "shot image" : "shot images";
+        const countDisplay =
+          resolution.totalShots > 0 && resolution.missingShotsCount > 0
+            ? `${result.downloadedCount}/${resolution.totalShots}`
+            : `${result.downloadedCount}`;
+        message = `Prompt copied & ${countDisplay} ${unitLabel} downloaded`;
+        if (resolution.missingShotsCount > 0) {
+          message += ` (${resolution.missingShotsCount} pending)`;
+        }
+        if (result.failedCount > 0) {
+          message += ` (${result.failedCount} failed)`;
+        }
+      } else if (result.failedCount > 0) {
+        message = "Prompt copied (image download failed — check browser permissions)";
+      }
+
+      setCopyFeedback(message);
+      showToast(result.downloadedCount > 0 ? "completed" : "error", message);
+    } catch (err) {
+      console.warn("Shot images auto-download failed:", err);
+      const message = "Prompt copied (image download failed)";
+      setCopyFeedback(message);
+      showToast("error", message);
+    } finally {
+      setIsDownloadingCopy(false);
+      copyTimeoutRef.current = setTimeout(() => {
+        setCopiedPrompt(false);
+        setCopyFeedback(null);
+      }, 3500);
+    }
   };
 
   return (
-    <div className="fixed inset-y-0 right-0 z-50 w-full max-w-2xl bg-panel border-l border-border shadow-2xl flex flex-col font-sans animate-in slide-in-from-right duration-300">
+    <div className="fixed inset-y-0 right-0 z-50 w-full max-w-2xl lg:max-w-3xl bg-panel border-l border-border shadow-2xl flex flex-col font-sans animate-in slide-in-from-right duration-300">
       {/* Drawer Header */}
       <div className="p-4 border-b border-border bg-elevated/40 flex items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
@@ -682,17 +1278,28 @@ export default function SceneDetailDrawer({
             <h3 className="font-cinzel text-sm font-bold text-obsidian-primary truncate uppercase tracking-wider">
               {slugline || `Scene ${scene.scene_number}`}
             </h3>
-            <p className="text-[10px] font-mono text-obsidian-muted">
-              Act {scene.act_number || 1} &bull; Scene Detail Sheet
-            </p>
+            <div className="flex flex-wrap items-center gap-2 mt-0.5">
+              <p className="text-[10px] font-mono text-obsidian-muted">
+                Act {scene.act_number || 1} &bull; Scene Detail Sheet
+              </p>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9px] font-mono font-bold uppercase",
+                  getHeaderStatusPillClass(normalizeSceneStatus(sceneStatus))
+                )}
+              >
+                {isSceneLocked && <Lock className="w-2.5 h-2.5" />}
+                <span>{normalizeSceneStatus(sceneStatus)}</span>
+              </span>
+            </div>
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
             onClick={handleSaveScene}
-            disabled={isSaving}
+            disabled={isSaving || isUpdatingStatus}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-bold text-xs shadow-glow transition-all disabled:opacity-50"
           >
             {saveSuccess ? (
@@ -718,11 +1325,54 @@ export default function SceneDetailDrawer({
         </div>
       </div>
 
+      {/* Drawer-wide Sticky Toast Banner (always visible regardless of scroll position) */}
+      {toast && (
+        <div className="px-4 pt-3 shrink-0">
+          <div
+            role={toast.type === "error" ? "alert" : "status"}
+            className={cn(
+              "p-3 rounded-lg border text-xs font-mono flex items-center justify-between gap-2 transition-all animate-in fade-in duration-150",
+              toast.type === "completed"
+                ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                : toast.type === "error"
+                ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
+                : "bg-amber-500/15 border-amber-500/40 text-amber-300"
+            )}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {toast.type === "completed" ? (
+                <Check className="w-4 h-4 text-emerald-400 shrink-0" />
+              ) : toast.type === "error" ? (
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              ) : (
+                <Sparkles className="w-4 h-4 text-amber-400 shrink-0 animate-pulse" />
+              )}
+              <span className="break-words">{toast.message}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setToast(null)}
+              aria-label="Dismiss notification"
+              className="text-[10px] opacity-70 hover:opacity-100 p-0.5 text-obsidian-muted hover:text-obsidian-primary shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Drawer Body Scroll Area */}
       <div className="flex-1 overflow-y-auto p-4 space-y-5">
         {/* Scene Metadata & Beat Goal Editor */}
         <div className="p-4 rounded-xl bg-canvas border border-border space-y-3 font-mono text-xs">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          {isSceneLocked && (
+            <div className="px-3 py-2 rounded-lg bg-violet-500/10 border border-violet-500/30 text-violet-300 text-[11px] flex items-center gap-2">
+              <Lock className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+              <span>Scene is currently marked <strong>LOCKED</strong>. Change Scene Status to unlock or update production stage.</span>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-start">
             <div className="space-y-1">
               <label className="text-[10px] text-obsidian-muted uppercase">Slugline / Header</label>
               <input
@@ -734,17 +1384,32 @@ export default function SceneDetailDrawer({
             </div>
 
             <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2 min-h-[16px]">
+                <span className="text-[10px] text-obsidian-muted uppercase">Status Persistence</span>
+                {statusSyncState === "saving" || isUpdatingStatus ? (
+                  <span className="inline-flex items-center gap-1 text-[10px] text-amber-400">
+                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                    <span>Saving...</span>
+                  </span>
+                ) : statusSyncState === "error" ? (
+                  <span
+                    className="inline-flex items-center gap-1 text-[10px] text-rose-400"
+                    title={statusErrorMsg || "Failed to save scene status"}
+                  >
+                    <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                    <span>Save failed — reverted</span>
+                  </span>
+                ) : (
+                  <span className="text-[10px] text-emerald-400/90">Auto-synced</span>
+                )}
+              </div>
               <ObsidianDropdown
                 label="Scene Status"
                 size="sm"
-                options={[
-                  { value: "PLANNED", title: "Planned", description: "Scene structured and queued", badge: "Stage 01" },
-                  { value: "GENERATING", title: "Generating", description: "Inference actively rendering", badge: "Stage 02" },
-                  { value: "QC_PASSED", title: "QC Passed", description: "Biometric and continuity passed", badge: "Stage 03" },
-                  { value: "COMPLETED", title: "Completed", description: "Approved and ready for timeline", badge: "Stage 04" },
-                ]}
-                value={sceneStatus}
-                onChange={(val) => setSceneStatus(val)}
+                disabled={isUpdatingStatus || isSaving}
+                options={statusDropdownOptions}
+                value={normalizeSceneStatus(sceneStatus)}
+                onChange={handleStatusChange}
               />
             </div>
           </div>
@@ -868,30 +1533,53 @@ export default function SceneDetailDrawer({
             </div>
           )}
 
-          {/* Duration Selector (5s | 10s | 15s) & Dual-Brain Coverage Auto-Split */}
+          {/* Duration Selector (5s | 10s | 15s disabled) & Dual-Brain Coverage Auto-Split */}
           <div className="pt-2 border-t border-border flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <Clock className="w-3.5 h-3.5 text-amber-500" />
               <label className="text-[10px] text-obsidian-muted uppercase font-bold">
                 Scene Duration:
               </label>
               <div className="flex items-center p-0.5 bg-panel rounded-lg border border-border">
-                {[5.0, 10.0, 15.0].map((sec) => (
-                  <button
-                    key={sec}
-                    type="button"
-                    onClick={() => setDurationTarget(sec)}
-                    className={cn(
-                      "px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all",
-                      durationTarget === sec
-                        ? "bg-amber-500 text-canvas font-bold shadow-sm"
-                        : "text-obsidian-muted hover:text-obsidian-primary"
-                    )}
-                  >
-                    {sec}s
-                  </button>
-                ))}
+                {[5.0, 10.0, 15.0].map((sec) => {
+                  const isUnsupported = sec === 15.0;
+                  return (
+                    <button
+                      key={sec}
+                      type="button"
+                      disabled={isUnsupported}
+                      onClick={() => {
+                        if (!isUnsupported) setDurationTarget(sec);
+                      }}
+                      title={
+                        isUnsupported
+                          ? "15s tidak didukung provider video"
+                          : `Set scene duration to ${sec}s`
+                      }
+                      className={cn(
+                        "px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all flex items-center gap-1",
+                        isUnsupported
+                          ? "text-obsidian-muted/45 cursor-not-allowed line-through"
+                          : durationTarget === sec
+                          ? "bg-amber-500 text-canvas font-bold shadow-sm"
+                          : "text-obsidian-muted hover:text-obsidian-primary"
+                      )}
+                    >
+                      <span>{sec}s</span>
+                      {isUnsupported && (
+                        <span className="text-[8px] font-mono uppercase no-underline px-1 py-0.2 rounded bg-rose-500/15 text-rose-400 border border-rose-500/30">
+                          N/A
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
+              {durationTarget > 10.0 && (
+                <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                  15s tidak didukung provider video — pilih 10s
+                </span>
+              )}
             </div>
 
             <div className="flex items-center gap-1.5 flex-wrap">
@@ -972,8 +1660,9 @@ export default function SceneDetailDrawer({
                   <button
                     key={prov}
                     type="button"
+                    disabled={isGeneratingPreview}
                     onClick={() => setSelectedProvider(prov)}
-                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all ${
+                    className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-all disabled:opacity-50 ${
                       selectedProvider === prov
                         ? "bg-amber-500 text-canvas shadow-sm"
                         : "bg-panel text-obsidian-muted hover:text-obsidian-primary"
@@ -994,8 +1683,9 @@ export default function SceneDetailDrawer({
                 <span className="text-[10px] text-obsidian-muted">Model:</span>
                 <select
                   value={selectedModel}
+                  disabled={isGeneratingPreview}
                   onChange={(e) => setSelectedModel(e.target.value)}
-                  className="px-2 py-0.5 rounded bg-panel border border-border text-obsidian-primary text-[10px] font-mono focus:outline-none focus:border-amber-500"
+                  className="px-2 py-0.5 rounded bg-panel border border-border text-obsidian-primary text-[10px] font-mono focus:outline-none focus:border-amber-500 disabled:opacity-50"
                 >
                   <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (Tier 1)</option>
                   <option value="geminis">geminis (Multi-Model Combo)</option>
@@ -1076,67 +1766,34 @@ export default function SceneDetailDrawer({
             </div>
           )}
 
-          {/* Toast Notification for Google Flow / Preview status */}
-          {toast && (
-            <div
-              className={cn(
-                "p-3 rounded-lg border text-xs font-mono flex items-center justify-between gap-2 transition-all",
-                toast.type === "completed"
-                  ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
-                  : toast.type === "error"
-                  ? "bg-rose-500/15 border-rose-500/40 text-rose-300"
-                  : "bg-amber-500/15 border-amber-500/40 text-amber-300"
-              )}
-            >
-              <div className="flex items-center gap-2">
-                {toast.type === "completed" ? (
-                  <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-                ) : toast.type === "error" ? (
-                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
-                ) : (
-                  <Sparkles className="w-4 h-4 text-amber-400 shrink-0 animate-pulse" />
-                )}
-                <span>{toast.message}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setToast(null)}
-                className="text-[10px] opacity-70 hover:opacity-100 p-0.5 text-obsidian-muted hover:text-obsidian-primary"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          )}
-
-          {/* Active Flow Progress Box */}
+          {/* Active Batch / Flow Progress Box */}
           {isGeneratingPreview && (
-            <div className="p-3.5 rounded-xl bg-panel/90 border-2 border-amber-500/60 shadow-[0_0_15px_rgba(245,158,11,0.2)] animate-pulse space-y-3 font-mono">
-              <div className="flex items-center justify-between">
+            <div className="p-3.5 rounded-xl bg-panel/90 border-2 border-amber-500/60 shadow-[0_0_15px_rgba(245,158,11,0.2)] space-y-3 font-mono">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">
                   <Loader2 className="w-4 h-4 text-amber-400 animate-spin" />
                   <span className="text-xs font-bold text-amber-300 uppercase tracking-wide">
-                    Active Flow Generation
+                    {selectedProvider === "google_flow"
+                      ? "Active Flow Batch Generation"
+                      : `Active ${selectedProvider.toUpperCase()} Batch Generation`}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span
-                    className={cn(
-                      "px-2 py-0.5 rounded text-[10px] font-bold border",
-                      proxyStatus?.healthy
-                        ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30"
-                        : "bg-rose-500/20 text-rose-400 border-rose-500/30"
-                    )}
-                  >
-                    SOCKS5: {proxyStatus?.healthy ? "ONLINE" : "OFFLINE"}
-                  </span>
+                  {selectedProvider === "google_flow" && (
+                    <span
+                      className={cn(
+                        "px-2 py-0.5 rounded text-[10px] font-bold border",
+                        proxyStatus?.healthy
+                          ? "bg-emerald-500/20 text-emerald-400 border-emerald-500/30"
+                          : "bg-rose-500/20 text-rose-400 border-rose-500/30"
+                      )}
+                    >
+                      SOCKS5: {proxyStatus?.healthy ? "ONLINE" : "OFFLINE"}
+                    </span>
+                  )}
                   <button
                     type="button"
-                    onClick={() => {
-                      stopPolling();
-                      setIsGeneratingPreview(false);
-                      setActiveJob(null);
-                      showToast("error", "Generasi Flow dibatalkan oleh pengguna.");
-                    }}
+                    onClick={handleCancelBatchGeneration}
                     className="text-[10px] text-obsidian-muted hover:text-rose-400 px-1.5 py-0.5 rounded bg-canvas border border-border transition-colors"
                   >
                     Cancel
@@ -1144,26 +1801,59 @@ export default function SceneDetailDrawer({
                 </div>
               </div>
 
+              {batchProgress && (
+                <div className="text-[11px] text-obsidian-secondary flex items-center justify-between gap-2">
+                  <span className="truncate">{batchProgress.phaseLabel}</span>
+                  <span className="text-[10px] text-emerald-400 font-bold shrink-0">
+                    {batchProgress.completed}/{batchProgress.total} Shots
+                    {batchProgress.failed > 0 ? ` (${batchProgress.failed} failed)` : ""}
+                  </span>
+                </div>
+              )}
+
               {/* Status Pool */}
               <div className="text-[11px] text-obsidian-secondary flex items-center justify-between">
                 <span>
-                  Status Pool:{" "}
-                  <strong className="text-obsidian-primary">
-                    {activeJob?.status === "processing"
-                      ? `Sedang Render di Playwright (Akun #${activeJob.account_id || 1})`
-                      : "Menunggu Antrean Worker Pool (Round-Robin 6 Akun)..."}
-                  </strong>
+                  {selectedProvider === "google_flow" ? (
+                    <>
+                      Status Pool:{" "}
+                      <strong className="text-obsidian-primary">
+                        {activeJob?.status === "processing"
+                          ? `Sedang Render di Playwright (Akun #${activeJob.account_id || 1})`
+                          : "Menunggu Antrean Worker Pool (Round-Robin 6 Akun)..."}
+                      </strong>
+                    </>
+                  ) : (
+                    <>
+                      Engine:{" "}
+                      <strong className="text-obsidian-primary">
+                        {selectedProvider === "9router" ? `9Router (${selectedModel})` : "Local Mock"}
+                      </strong>
+                    </>
+                  )}
                 </span>
                 <span className="text-[10px] text-amber-400 font-bold">
-                  ⏱️ {elapsedSec}s / 180s
+                  ⏱️ {elapsedSec}s
                 </span>
               </div>
 
-              {/* Live Elapsed Progress Bar */}
+              {/* Live Batch Progress Bar */}
               <div className="w-full h-1.5 bg-canvas rounded-full overflow-hidden border border-border">
                 <div
-                  className="h-full bg-gradient-to-r from-amber-500 to-amber-300 transition-all duration-1000 ease-linear rounded-full"
-                  style={{ width: `${Math.min(100, Math.max(5, (elapsedSec / 180) * 100))}%` }}
+                  className="h-full bg-gradient-to-r from-amber-500 to-amber-300 transition-all duration-500 ease-linear rounded-full"
+                  style={{
+                    width: `${
+                      batchProgress && batchProgress.total > 0
+                        ? Math.min(
+                            100,
+                            Math.max(
+                              8,
+                              ((batchProgress.completed + batchProgress.failed) / batchProgress.total) * 100
+                            )
+                          )
+                        : Math.min(100, Math.max(5, (elapsedSec / 180) * 100))
+                    }%`,
+                  }}
                 />
               </div>
 
@@ -1321,7 +2011,23 @@ export default function SceneDetailDrawer({
         />
 
         {/* Shot List Manager */}
-        <ShotListManager sceneId={scene.id} refreshKey={shotsRefreshKey} onShotsUpdated={onSceneUpdated} />
+        <ShotListManager
+          sceneId={scene.id}
+          refreshKey={shotsRefreshKey}
+          selectedProvider={selectedProvider}
+          selectedModel={selectedModel}
+          isBatchGenerating={isGeneratingPreview}
+          batchShotStatuses={batchShotStatuses}
+          batchShotErrors={batchShotErrors}
+          onShotsUpdated={() => {
+            syncSceneShots();
+            onSceneUpdated({ silent: true });
+          }}
+          onPrimaryShotUpdated={(nextUrl, nextProv) => {
+            setPreviewUrl(nextUrl);
+            setPreviewProvider(nextProv);
+          }}
+        />
 
         {/* Polya AI Director Advisor (Non-Destructive 7-Layer Optical & Continuity Guidance) */}
         <div className="p-4 rounded-xl bg-panel border border-border space-y-3 font-sans text-xs">
@@ -1554,9 +2260,25 @@ export default function SceneDetailDrawer({
                   <button
                     type="button"
                     onClick={handleCopyPrompt}
-                    className="flex items-center gap-1 text-amber-400 hover:text-amber-300"
+                    disabled={isDownloadingCopy}
+                    title={(() => {
+                      const dlRes = resolveSceneAllDownloadTargets({
+                        sceneNumber: scene.scene_number,
+                        scenePreviewUrl: previewUrl,
+                        shots: sceneShots,
+                      });
+                      return dlRes.targets.length > 0
+                        ? `Copy Dual-RAG compiled prompt & auto-download ${dlRes.targets.length} shot image(s)`
+                        : "Copy Dual-RAG compiled prompt";
+                    })()}
+                    className="flex items-center gap-1 text-amber-400 hover:text-amber-300 disabled:opacity-70"
                   >
-                    {copiedPrompt ? (
+                    {isDownloadingCopy ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Downloading...</span>
+                      </>
+                    ) : copiedPrompt ? (
                       <>
                         <Check className="w-3 h-3 text-emerald-400" />
                         <span className="text-emerald-400 font-bold">Copied!</span>
@@ -1569,6 +2291,15 @@ export default function SceneDetailDrawer({
                     )}
                   </button>
                 </div>
+                {copyFeedback && (
+                  <div
+                    role="status"
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] flex items-center gap-1.5 animate-in fade-in duration-150"
+                  >
+                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{copyFeedback}</span>
+                  </div>
+                )}
                 <div className="p-3 rounded-lg bg-canvas border border-border text-[11px] text-obsidian-primary leading-relaxed selection:bg-amber-500/30 max-h-36 overflow-y-auto">
                   {getEngineCompiledPrompt()}
                 </div>

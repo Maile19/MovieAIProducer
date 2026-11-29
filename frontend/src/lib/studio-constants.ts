@@ -154,7 +154,7 @@ export const HOLLYWOOD_12_STEPS: StepDefinition[] = [
   { step: 4, name: "Character DNA", code: "STEP_04", desc: "Biometric seed & voice profile" },
   { step: 5, name: "Extras Sheet", code: "STEP_05", desc: "Crowd ensembles & secondary cast" },
   { step: 6, name: "Environment & Props", code: "STEP_06", desc: "#Env 01-05 & #Prop 01-05 tracking" },
-  { step: 7, name: "Dialogue & Audio", code: "STEP_07", desc: "5s limiter & J/L-cut transitions" },
+  { step: 7, name: "Dialogue & Audio", code: "STEP_07", desc: "10s limiter & J/L-cut transitions" },
   { step: 8, name: "Cinematography", code: "STEP_08", desc: "#Cam 01-34, #Lens 01-06, #Comp 01-08" },
   { step: 9, name: "Lighting Matrix", code: "STEP_09", desc: "#Light 01-14 volumetric illumination" },
   { step: 10, name: "Acting Matrix", code: "STEP_10", desc: "#Act 01-24 micro-expression cues" },
@@ -561,4 +561,29 @@ export const DEFAULT_SPEEDS: SpeedItem[] = [
   { code: "#Speed 03", name: "Cinematic Paced", fps: 24, timing: "1.0 m/s purposeful dolly", description: "Deliberate smooth dolly movement (1.0 m/s). Purposeful narrative pacing." },
   { code: "#Speed 04", name: "High-Octane Action", fps: 24, timing: "3.5 m/s fast dynamic sweep", description: "Rapid camera pan and tracking (3.5 m/s). Fast combat choreography and chase dynamics." },
   { code: "#Speed 05", name: "Hyper-Speed / Time-Lapse", fps: 120, timing: "5.0x fluid bullet-time capture", description: "Time acceleration or high-speed slow-motion (120 fps burst capture)." },
+];
+
+export const DEFAULT_GENRES: string[] = [
+  "Epic Fantasy",
+  "Sci-Fi / Cyberpunk",
+  "Action Thriller",
+  "Drama",
+  "Mystery / Noir",
+  "Horror / Supernatural",
+  "Historical / Nusantara",
+  "Adventure",
+  "Romance",
+  "Comedy / Animation",
+];
+
+export const DEFAULT_CHARACTER_ROLES: string[] = [
+  "PROTAGONIST",
+  "ANTAGONIST",
+  "DEUTERAGONIST",
+  "MENTOR",
+  "ALLY",
+  "CATALYST",
+  "FOIL",
+  "SUPPORTING",
+  "EXTRAS",
 ];

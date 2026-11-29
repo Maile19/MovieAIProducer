@@ -25,12 +25,14 @@ import {
   Bot,
   Trash2,
   Loader2,
+  Users,
+  Tag,
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import { useAuth } from "@/hooks/useAuth";
 import { api, Project, ProjectCreateInput } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { DEFAULT_STYLES } from "@/lib/studio-constants";
+import { DEFAULT_STYLES, DEFAULT_GENRES } from "@/lib/studio-constants";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
 import HermesNovaDrawer from "@/components/hermes/HermesNovaDrawer";
 
@@ -72,6 +74,7 @@ export default function DashboardPage() {
   const [newSlug, setNewSlug] = useState("");
   const [newAspectRatio, setNewAspectRatio] = useState("16:9");
   const [newStyleCode, setNewStyleCode] = useState("#Style 01");
+  const [newGenre, setNewGenre] = useState("");
   const [newLogline, setNewLogline] = useState("");
   const [selectedPresetId, setSelectedPresetId] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
@@ -156,6 +159,7 @@ export default function DashboardPage() {
     setNewSlug("");
     setNewAspectRatio("16:9");
     setNewStyleCode("#Style 01");
+    setNewGenre("");
     setNewLogline("");
     setSelectedPresetId("");
     setFormError(null);
@@ -208,6 +212,7 @@ export default function DashboardPage() {
       target_style_code: newStyleCode,
       settings: {
         logline: newLogline.trim(),
+        ...(newGenre.trim() ? { genre: newGenre.trim() } : {}),
       },
       preset_id: selectedPresetId || undefined,
     });
@@ -259,17 +264,26 @@ export default function DashboardPage() {
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              resetForm();
-              setIsCreateModalOpen(true);
-            }}
-            className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-semibold text-xs sm:text-sm shadow-glow transition-all active:scale-95 shrink-0 cursor-pointer"
-          >
-            <Plus className="w-4 h-4 stroke-[2.5]" />
-            <span>Create New Production</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <Link
+              href="/character-bank"
+              className="flex items-center gap-2 px-3.5 py-2.5 rounded-lg bg-panel hover:bg-elevated border border-border hover:border-amber-500/40 text-obsidian-primary font-semibold text-xs sm:text-sm transition-all shrink-0"
+            >
+              <Users className="w-4 h-4 text-amber-500" />
+              <span>Bank Karakter</span>
+            </Link>
+            <button
+              type="button"
+              onClick={() => {
+                resetForm();
+                setIsCreateModalOpen(true);
+              }}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-semibold text-xs sm:text-sm shadow-glow transition-all active:scale-95 shrink-0 cursor-pointer"
+            >
+              <Plus className="w-4 h-4 stroke-[2.5]" />
+              <span>Create New Production</span>
+            </button>
+          </div>
         </div>
 
         {/* =========================================================================
@@ -757,6 +771,35 @@ export default function DashboardPage() {
                       value={newStyleCode}
                       onChange={(val) => setNewStyleCode(val)}
                     />
+                  </div>
+
+                  {/* Genre */}
+                  <div>
+                    <label className="block text-xs font-mono uppercase text-obsidian-secondary mb-1 flex items-center gap-1.5">
+                      <Tag className="w-3.5 h-3.5 text-amber-500" />
+                      <span>Film Genre</span>
+                    </label>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      <select
+                        value={DEFAULT_GENRES.includes(newGenre) ? newGenre : ""}
+                        onChange={(e) => setNewGenre(e.target.value)}
+                        className="w-full bg-canvas border border-border rounded-lg px-3 py-2 text-xs font-mono text-obsidian-primary focus:outline-none focus:border-amber-500"
+                      >
+                        <option value="">Pilih Genre Preset...</option>
+                        {DEFAULT_GENRES.map((g) => (
+                          <option key={g} value={g}>
+                            {g}
+                          </option>
+                        ))}
+                      </select>
+                      <input
+                        type="text"
+                        value={newGenre}
+                        onChange={(e) => setNewGenre(e.target.value)}
+                        placeholder="Atau ketik genre kustom (opsional)"
+                        className="w-full bg-canvas border border-border rounded-lg px-3 py-2 text-xs text-obsidian-primary placeholder:text-obsidian-muted focus:outline-none focus:border-amber-500"
+                      />
+                    </div>
                   </div>
 
                   {/* Logline */}

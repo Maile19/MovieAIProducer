@@ -466,6 +466,78 @@ export interface CharacterState {
   created_at?: string;
 }
 
+export interface CharacterBankStateSnapshot {
+  state_code: string;
+  state_label?: string | null;
+  wardrobe: string;
+  injuries_and_wear?: string;
+  expression_anchor?: string;
+  image_url?: string | null;
+  resolution_width?: number | null;
+  resolution_height?: number | null;
+  is_2k?: boolean;
+  previous_1k_url?: string | null;
+}
+
+export interface CharacterBankItem {
+  id: string;
+  source_project_id?: string | null;
+  source_character_id?: string | null;
+  source_project_title?: string | null;
+  created_by_user_id?: string | null;
+  style_code: string;
+  style_name?: string;
+  genre: string;
+  role: string;
+  tags: string[];
+  name: string;
+  base_prompt: string;
+  narrative_summary?: string | null;
+  voice_dna_profile?: string | null;
+  dna_seed?: number | null;
+  primary_preview_url?: string | null;
+  closeup_image_url?: string | null;
+  front_image_url?: string | null;
+  side_image_url?: string | null;
+  three_quarter_image_url?: string | null;
+  back_image_url?: string | null;
+  tpose_image_url?: string | null;
+  action_image_url?: string | null;
+  expression_image_url?: string | null;
+  visual_card_count: number;
+  state_count: number;
+  state_visual_count: number;
+  has_2k: boolean;
+  sheet_metadata?: Record<string, CharacterSheetMeta>;
+  sheet_overrides?: Record<string, any>;
+  states_snapshot?: CharacterBankStateSnapshot[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CharacterBankListResponse {
+  data: CharacterBankItem[];
+  pagination: {
+    limit: number;
+    offset: number;
+    count: number;
+    total: number;
+  };
+  facets: {
+    styles: Array<{ code: string; name: string; count: number }>;
+    genres: Array<{ value: string; count: number }>;
+    roles: Array<{ value: string; count: number }>;
+  };
+}
+
+export interface CharacterBankImportInput {
+  bank_character_id: string;
+  include_states: boolean;
+  copy_state_images: boolean;
+  override_name?: string;
+  override_role?: string;
+}
+
 export type CharacterMatrixSlotKey =
   | "closeup"
   | "expression"
@@ -596,6 +668,7 @@ export interface Character {
   action_image_url?: string | null;
   expression_image_url?: string | null;
   dna_seed?: number | null;
+  imported_from_bank_id?: string | null;
   sheet_metadata?: Record<string, CharacterSheetMeta>;
   created_at?: string;
   states?: CharacterState[];
@@ -669,6 +742,36 @@ export interface QCReport {
   warnings?: string[];
   findings?: Array<{ category: string; severity: string; message: string; timestamp_code?: string }>;
   findings_json?: string[];
+}
+
+export interface SceneRenderBatchStatus {
+  has_batch: boolean;
+  id?: string;
+  project_id?: string;
+  status: "idle" | "running" | "completed" | "failed" | "cancelled";
+  provider: string;
+  overwrite: boolean;
+  delete_old_files: boolean;
+  total_scenes: number;
+  completed_scenes: number;
+  total_shots: number;
+  completed_shots: number;
+  current_scene_index: number;
+  current_scene_id?: string | null;
+  current_scene_number?: number | null;
+  current_shot_index: number;
+  current_shot_id?: string | null;
+  current_shot_number?: number | null;
+  active_flow_job_id?: string | null;
+  active_account_id?: number | null;
+  active_account_label?: string | null;
+  active_job_status?: string | null;
+  last_error?: string | null;
+  proxy_online: boolean;
+  proxy_detail?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  completed_at?: string | null;
 }
 
 export interface ProjectQCSummary {
@@ -902,6 +1005,7 @@ export interface FlowJobCreateInput {
   reference_image_paths?: string[];
   project_id?: string;
   scene_id?: string;
+  shot_id?: string;
   preferred_account_id?: number;
 }
 
@@ -1840,53 +1944,6 @@ export const api = {
         body: JSON.stringify(payload),
       });
     },
-    generateBlueprint: async (
-      projectId: string,
-      options?:
-        | {
-            total_scenes?: number;
-            duration_mode?: "dynamic" | "flat_10s" | "flat_15s" | "flat_5s";
-            auto_split_shots?: boolean;
-            clear_existing?: boolean;
-            title?: string;
-            styleCode?: string;
-          }
-        | string,
-      legacyStyleCode?: string
-    ): Promise<{
-      data: {
-        message: string;
-        scenes_generated: number;
-        shots_generated?: number;
-        total_scenes?: number;
-        duration_mode?: string;
-      };
-    }> => {
-      const payload: Record<string, unknown> = { generate_blueprint: true };
-      if (typeof options === "string") {
-        payload.title = options;
-        if (legacyStyleCode) payload.style_code = legacyStyleCode;
-      } else if (options) {
-        if (options.total_scenes !== undefined) payload.total_scenes = options.total_scenes;
-        if (options.duration_mode !== undefined) payload.duration_mode = options.duration_mode;
-        if (options.auto_split_shots !== undefined) payload.auto_split_shots = options.auto_split_shots;
-        if (options.clear_existing !== undefined) payload.clear_existing = options.clear_existing;
-        if (options.title) payload.title = options.title;
-        if (options.styleCode) payload.style_code = options.styleCode;
-      }
-      return apiRequest<{
-        data: {
-          message: string;
-          scenes_generated: number;
-          shots_generated?: number;
-          total_scenes?: number;
-          duration_mode?: string;
-        };
-      }>(`/projects/${projectId}/scenes`, {
-        method: "POST",
-        body: JSON.stringify(payload),
-      });
-    },
     update: async (sceneId: string, payload: Partial<Scene>): Promise<{ data: Scene }> => {
       return apiRequest<{ data: Scene }>(`/scenes/${sceneId}`, {
         method: "PUT",
@@ -2013,24 +2070,31 @@ export const api = {
         negative_prompt?: string;
         steps?: number;
         aspect_ratio?: string;
-        provider?: "9router" | "mock" | string;
+        provider?: "google_flow" | "9router" | "mock" | string;
         model?: string;
         enable_fallback?: boolean;
+        respect_provider_override?: boolean;
       }
     ): Promise<{
+      status?: string;
+      job_id?: string;
+      provider?: string;
+      message?: string;
       data: {
         scene_id: string;
         shot_id?: string | null;
-        preview_url: string;
-        seed: number;
+        job_id?: string;
+        status?: string;
+        preview_url?: string;
+        seed?: number;
         prompt: string;
-        width: number;
-        height: number;
-        steps: number;
+        width?: number;
+        height?: number;
+        steps?: number;
         provider: string;
         model?: string | null;
         rate_limit_info?: Record<string, any> | null;
-        created_at: string;
+        created_at?: string;
       };
     }> => {
       return apiRequest(`/scenes/${sceneId}/generate-preview`, {
@@ -2065,24 +2129,31 @@ export const api = {
         negative_prompt?: string;
         steps?: number;
         aspect_ratio?: string;
-        provider?: "9router" | "mock" | string;
+        provider?: "google_flow" | "9router" | "mock" | string;
         model?: string;
         enable_fallback?: boolean;
+        respect_provider_override?: boolean;
       }
     ): Promise<{
+      status?: string;
+      job_id?: string;
+      provider?: string;
+      message?: string;
       data: {
         shot_id: string;
         scene_id: string;
-        preview_url: string;
-        seed: number;
+        job_id?: string;
+        status?: string;
+        preview_url?: string;
+        seed?: number;
         prompt: string;
-        width: number;
-        height: number;
-        steps: number;
+        width?: number;
+        height?: number;
+        steps?: number;
         provider: string;
         model?: string | null;
         rate_limit_info?: Record<string, any> | null;
-        created_at: string;
+        created_at?: string;
       };
     }> => {
       return apiRequest(`/shots/${shotId}/generate-preview`, {
@@ -2139,10 +2210,62 @@ export const api = {
     }> => {
       return apiRequest("/previews/providers", { method: "GET" });
     },
+    startRenderAll: async (
+      projectId: string
+    ): Promise<{ data: SceneRenderBatchStatus }> => {
+      return apiRequest(`/projects/${projectId}/render-all-scenes`, {
+        method: "POST",
+      });
+    },
+    resumeRenderAll: async (
+      projectId: string
+    ): Promise<{ data: SceneRenderBatchStatus }> => {
+      return apiRequest(`/projects/${projectId}/render-all-scenes/resume`, {
+        method: "POST",
+      });
+    },
+    cancelRenderAll: async (
+      projectId: string
+    ): Promise<{ data: SceneRenderBatchStatus }> => {
+      return apiRequest(`/projects/${projectId}/render-all-scenes/cancel`, {
+        method: "POST",
+      });
+    },
+    getRenderAllStatus: async (
+      projectId: string
+    ): Promise<{ data: SceneRenderBatchStatus }> => {
+      return apiRequest(`/projects/${projectId}/render-all-scenes/status`, {
+        method: "GET",
+      });
+    },
   },
 
-  // Staged / Batching Hollywood Blueprint Writer API (Polya AI)
+  // Staged / Batching Hollywood Blueprint Writer API (Polya AI Dual-Agent)
   blueprint: {
+    getPresets: async (
+      projectId: string
+    ): Promise<{
+      data: {
+        presets: Array<{
+          preset_id: string;
+          slug: string;
+          name: string;
+          category: string;
+          tagline: string;
+          description: string;
+          target_archetype: string;
+          avoid_when: string;
+          emotional_arc_thesis: string;
+          kb_grounding: string[];
+          aspect_ratio: string;
+          contract: Record<string, any>;
+        }>;
+        active_contract?: Record<string, any> | null;
+        project_style_code?: string;
+      };
+    }> => {
+      return apiRequest(`/projects/${projectId}/blueprint/presets`);
+    },
     recommendStructure: async (
       projectId: string,
       payload?: { total_scenes?: number }
@@ -2174,9 +2297,15 @@ export const api = {
         structure_type?: string;
         enable_cold_open?: boolean;
         selected_treatment?: any;
+        preset_id?: string;
+        user_overrides?: Record<string, any>;
       }
-    ): Promise<{ data: any }> => {
-      return apiRequest<{ data: any }>(`/projects/${projectId}/blueprint/treatment`, {
+    ): Promise<{
+      data: any;
+      blueprint_contract?: Record<string, any> | null;
+      rag_telemetry?: Array<Record<string, any>>;
+    }> => {
+      return apiRequest(`/projects/${projectId}/blueprint/treatment`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
@@ -2190,15 +2319,21 @@ export const api = {
         clear_existing?: boolean;
         structure_type?: string;
         enable_cold_open?: boolean;
+        preset_id?: string;
+        user_overrides?: Record<string, any>;
       }
-    ): Promise<{ data: { variants: any[]; structure_type: string; total_scenes: number } }> => {
-      return apiRequest<{ data: { variants: any[]; structure_type: string; total_scenes: number } }>(
-        `/projects/${projectId}/blueprint/treatment-variants`,
-        {
-          method: "POST",
-          body: JSON.stringify(payload),
-        }
-      );
+    ): Promise<{
+      data: {
+        variants: any[];
+        structure_type: string;
+        total_scenes: number;
+        rag_telemetry?: Array<Record<string, any>>;
+      };
+    }> => {
+      return apiRequest(`/projects/${projectId}/blueprint/treatment-variants`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
     },
     generateAct: async (
       projectId: string,
@@ -2209,6 +2344,8 @@ export const api = {
         auto_split_shots?: boolean;
         structure_type?: string;
         enable_cold_open?: boolean;
+        preset_id?: string;
+        user_overrides?: Record<string, any>;
       }
     ): Promise<{
       data: {
@@ -2221,21 +2358,16 @@ export const api = {
         total_saved_for_project: number;
         used_fallback?: boolean;
         generator_type?: string;
+        rag_telemetry?: Array<Record<string, any>>;
+        linter_summary?: {
+          batches_executed?: number;
+          repaired_scenes?: number[];
+          soft_warnings?: string[];
+          context_warning?: string | null;
+        };
       };
     }> => {
-      return apiRequest<{
-        data: {
-          act_number: number;
-          scenes_generated: number;
-          shots_generated: number;
-          start_scene: number;
-          end_scene: number;
-          act_summary: string;
-          total_saved_for_project: number;
-          used_fallback?: boolean;
-          generator_type?: string;
-        };
-      }>(`/projects/${projectId}/blueprint/generate-act`, {
+      return apiRequest(`/projects/${projectId}/blueprint/generate-act`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
@@ -2247,6 +2379,7 @@ export const api = {
         project_id: string;
         has_treatment: boolean;
         treatment?: any;
+        blueprint_contract?: Record<string, any> | null;
         total_scenes: number;
         total_shots: number;
         act_counts: Record<number, number>;
@@ -2255,18 +2388,7 @@ export const api = {
         completed_acts: number[];
       };
     }> => {
-      return apiRequest<{
-        data: {
-          project_id: string;
-          has_treatment: boolean;
-          treatment?: any;
-          total_scenes: number;
-          total_shots: number;
-          act_counts: Record<number, number>;
-          act_summaries: Record<string, string>;
-          completed_acts: number[];
-        };
-      }>(`/projects/${projectId}/blueprint/status`);
+      return apiRequest(`/projects/${projectId}/blueprint/status`);
     },
     batchWrite: async (
       projectId: string,
@@ -2278,6 +2400,8 @@ export const api = {
         clear_existing?: boolean;
         structure_type?: string;
         enable_cold_open?: boolean;
+        preset_id?: string;
+        user_overrides?: Record<string, any>;
       }
     ): Promise<{ data: any }> => {
       return apiRequest<{ data: any }>(`/projects/${projectId}/blueprint/batch-write`, {
@@ -2602,6 +2726,77 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload || {}),
       });
+    },
+  },
+
+  // Global Character Bank
+  characterBank: {
+    list: async (params?: {
+      style_code?: string;
+      genre?: string;
+      role?: string;
+      search?: string;
+      preferred_style_code?: string;
+      limit?: number;
+      offset?: number;
+    }): Promise<CharacterBankListResponse> => {
+      const qs = new URLSearchParams();
+      if (params?.style_code) qs.set("style_code", params.style_code);
+      if (params?.genre) qs.set("genre", params.genre);
+      if (params?.role) qs.set("role", params.role);
+      if (params?.search) qs.set("search", params.search);
+      if (params?.preferred_style_code) qs.set("preferred_style_code", params.preferred_style_code);
+      if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return apiRequest<CharacterBankListResponse>(`/character-bank${suffix}`);
+    },
+    get: async (bankId: string): Promise<{ data: CharacterBankItem }> => {
+      return apiRequest<{ data: CharacterBankItem }>(`/character-bank/${bankId}`);
+    },
+    update: async (
+      bankId: string,
+      payload: {
+        name?: string;
+        genre?: string;
+        style_code?: string;
+        role?: string;
+        tags?: string[];
+      }
+    ): Promise<{ status: string; data: CharacterBankItem }> => {
+      return apiRequest<{ status: string; data: CharacterBankItem }>(`/character-bank/${bankId}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      });
+    },
+    delete: async (bankId: string): Promise<{ status: string; message: string; removed_files?: number }> => {
+      return apiRequest(`/character-bank/${bankId}`, {
+        method: "DELETE",
+      });
+    },
+    sync: async (payload?: {
+      character_id?: string;
+      project_id?: string;
+      force_publish_variant?: boolean;
+      variant_name?: string;
+      genre?: string;
+    }): Promise<{ status: string; data?: CharacterBankItem; summary?: Record<string, number> }> => {
+      return apiRequest(`/character-bank/sync`, {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      });
+    },
+    importToProject: async (
+      projectId: string,
+      payload: CharacterBankImportInput
+    ): Promise<{ status: string; data: Character }> => {
+      return apiRequest<{ status: string; data: Character }>(
+        `/projects/${projectId}/characters/import-from-bank`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      );
     },
   },
 };
