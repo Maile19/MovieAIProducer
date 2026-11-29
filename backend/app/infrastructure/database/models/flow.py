@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import uuid
 
-from sqlalchemy import Integer, JSON, String, Text
+from sqlalchemy import Boolean, ForeignKey, Integer, JSON, String, Text, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.infrastructure.database.base import Base
@@ -164,6 +164,34 @@ class FlowImageJobModel(Base):
         default=3,
         nullable=False,
     )
+    failed_account_ids: Mapped[list] = mapped_column(
+        JSON,
+        default=list,
+        server_default=text("'[]'"),
+        nullable=False,
+    )
+    batch_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID,
+        nullable=True,
+        index=True,
+    )
+    depends_on_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID,
+        nullable=True,
+        index=True,
+    )
+    ignore_existing_preview: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("0"),
+        nullable=False,
+    )
+    delete_old_file: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("0"),
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime,
         default=lambda: datetime.now(timezone.utc),
@@ -172,6 +200,119 @@ class FlowImageJobModel(Base):
     started_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime,
         nullable=True,
+    )
+    completed_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime,
+        nullable=True,
+    )
+
+
+class SceneRenderBatchModel(Base):
+    """Persistent sequential batch render state for Render All Scenes (Google Flow)."""
+
+    __tablename__ = "scene_render_batches"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        GUID,
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        GUID,
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    status: Mapped[str] = mapped_column(
+        String(20),
+        default="running",
+        nullable=False,
+    )  # running, completed, failed, cancelled
+    provider: Mapped[str] = mapped_column(
+        String(32),
+        default="google_flow",
+        nullable=False,
+    )
+    overwrite: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        nullable=False,
+    )
+    delete_old_files: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        nullable=False,
+    )
+    total_scenes: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    completed_scenes: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    total_shots: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    completed_shots: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    failed_shots: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    current_scene_index: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    current_scene_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID,
+        nullable=True,
+    )
+    current_scene_number: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    current_shot_index: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        nullable=False,
+    )
+    current_shot_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID,
+        nullable=True,
+    )
+    current_shot_number: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
+    active_flow_job_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID,
+        nullable=True,
+    )
+    last_error: Mapped[str | None] = mapped_column(
+        Text,
+        nullable=True,
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime,
+        default=lambda: datetime.now(timezone.utc),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime,
+        default=lambda: datetime.now(timezone.utc),
+        onupdate=lambda: datetime.now(timezone.utc),
+        nullable=False,
     )
     completed_at: Mapped[datetime | None] = mapped_column(
         UTCDateTime,

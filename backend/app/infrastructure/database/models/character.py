@@ -99,6 +99,11 @@ class CharacterModel(Base):
         default=dict,
         nullable=False,
     )
+    imported_from_bank_id: Mapped[uuid.UUID | None] = mapped_column(
+        GUID,
+        ForeignKey("character_bank.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     created_at: Mapped[datetime] = mapped_column(
         UTCDateTime,
         default=lambda: datetime.now(timezone.utc),

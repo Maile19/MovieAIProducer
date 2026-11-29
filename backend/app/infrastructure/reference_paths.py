@@ -47,7 +47,16 @@ def resolve_url_to_local_path(url: Optional[str]) -> Optional[str]:
             if rel_p.exists() and rel_p.is_file():
                 return str(rel_p.resolve())
 
-    # 3. Direct filesystem path
+    # 3. Google Flow worker media images storage (/media/images/<filename>)
+    if clean.startswith("/media/images/"):
+        fn = Path(clean[len("/media/images/"):]).name
+        if fn:
+            media_dir = Path(os.environ.get("FLOW_MEDIA_DIR", "/var/www/producer-media/images"))
+            p = media_dir / fn
+            if p.exists() and p.is_file():
+                return str(p.resolve())
+
+    # 4. Direct filesystem path
     try:
         direct_p = Path(clean)
         if direct_p.exists() and direct_p.is_file():

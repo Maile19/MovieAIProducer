@@ -6,10 +6,14 @@ from backend.app.infrastructure.database.models.character import (
     CharacterModel,
     CharacterStateModel,
 )
+from backend.app.infrastructure.database.models.character_bank import (
+    CharacterBankModel,
+)
 from backend.app.infrastructure.database.models.flow import (
     FlowAccountModel,
     FlowImageJobModel,
     FlowSettingModel,
+    SceneRenderBatchModel,
 )
 from backend.app.infrastructure.database.models.foundation import (
     FoundationMetadataModel,
@@ -44,6 +48,7 @@ __all__ = [
     "ShotModel",
     "CharacterModel",
     "CharacterStateModel",
+    "CharacterBankModel",
     "AssetModel",
     "PromptSpecificationModel",
     "ProductionJobModel",
@@ -51,5 +56,6 @@ __all__ = [
     "FlowAccountModel",
     "FlowImageJobModel",
     "FlowSettingModel",
+    "SceneRenderBatchModel",
     "DialogueCalibrationCacheModel",
 ]

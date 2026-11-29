@@ -41,7 +41,7 @@ class SceneModel(Base):
     )
     duration_target: Mapped[float] = mapped_column(
         Float,
-        default=5.0,
+        default=10.0,
         nullable=False,
     )
     status: Mapped[str] = mapped_column(
