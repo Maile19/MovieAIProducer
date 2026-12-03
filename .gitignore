@@ -84,3 +84,9 @@ tmp/
 *.backup
 backups/
 *.tar.gz
+*.db
+*.db-*
+*.sqlite*
+concat.txt
+print_prompts*.py
+backend/app/templates/seamless_upstream/
