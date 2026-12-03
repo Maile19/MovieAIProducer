@@ -20,6 +20,7 @@ from backend.app.domain.blueprint_presets import (
 )
 from backend.app.domain.catalog import validate_matrix_code
 from backend.app.domain.director_blueprint import PolyaDirectorBlueprintEngine
+from backend.app.domain.isolated_training_catalog import effective_project_rag_techniques
 from backend.app.domain.screenwriter import (
     _STYLE_FAMILY_OPTICS_DEFAULTS,
     PolyaScreenwriterEngine,
@@ -273,6 +274,7 @@ async def _perform_auto_split(
         voice_dna_profile=ctx_info["voice_dna_profile"],
         active_state=ctx_info["active_state"],
         speaking_character=ctx_info["speaker_name"],
+        cinematic_techniques=ctx_info.get("cinematic_techniques"),
     )
 
     now = datetime.now(timezone.utc)
@@ -1112,6 +1114,7 @@ async def generate_blueprint_act(
         auto_split_shots=payload.auto_split_shots,
         style_code=active_style_code,
         legacy_preset_data=legacy_preset_data,
+        technique_slugs=effective_project_rag_techniques(project, bible=bible),
     )
     shots_by_scene_num: dict[int, list[dict[str, Any]]] = director_plan["shots_by_scene"]
     dir_rag_telemetry = list(director_plan.get("rag_telemetry") or [])
@@ -1741,6 +1744,8 @@ async def _resolve_scene_speaker_and_style(
         elif tr.get("structure_type") == "5_act":
             total_acts = 5
 
+    cinematic_techniques = effective_project_rag_techniques(project, bible=bible) if project else []
+
     project_ctx = None
     if project:
         try:
@@ -1752,6 +1757,7 @@ async def _resolve_scene_speaker_and_style(
                 "synopsis": (project.settings or {}).get("synopsis") if isinstance(project.settings, dict) else "",
                 "master_style_code": style_code,
                 "cast_characters": chars_data,
+                "cinematic_techniques": cinematic_techniques,
             }
 
     target_speaker = (character_name or "").strip()
@@ -1786,6 +1792,7 @@ async def _resolve_scene_speaker_and_style(
         "speaker_name": target_speaker or None,
         "voice_dna_profile": voice_dna,
         "active_state": active_state,
+        "cinematic_techniques": cinematic_techniques,
     }
 
 
@@ -2002,6 +2009,7 @@ async def advise_scene_director(
             environments=bible_rules.get("environments") if isinstance(bible_rules.get("environments"), list) else [],
             props=bible_rules.get("props") if isinstance(bible_rules.get("props"), list) else [],
             continuity_rules=bible_rules.get("continuity_rules") if isinstance(bible_rules.get("continuity_rules"), list) else [],
+            cinematic_techniques=effective_project_rag_techniques(project, bible=bible),
         )
 
     shots_dicts = [
@@ -2123,6 +2131,7 @@ async def polish_scene_director(
         adjacent_scenes=adjacent_scenes or None,
         act_number=scene.act_number,
         speaking_character=ctx_info["speaker_name"],
+        cinematic_techniques=ctx_info.get("cinematic_techniques"),
     )
 
     # Non-destructive: DB is NOT updated; suggestions returned as preview for user Apply / Discard

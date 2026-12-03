@@ -699,3 +699,109 @@ def test_download_upscaled_4k_disabled_cascades_to_2k_and_cleans_overlays(
     assert raw_fail is None
     assert tier_fail == "1k_fallback"
     assert page_fail.overlay_open is False
+
+
+def test_worker_skips_accounts_6_to_12_need_relogin_without_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify accounts 6-12 in need_relogin are skipped cleanly without errors while 1-5 remain active."""
+    db_path = tmp_path / "pool_12.db"
+    prof_root = tmp_path / "profiles_12"
+    _init_temp_flow_db(db_path, prof_root)
+
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    now_iso = datetime.now(timezone.utc).isoformat()
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    for acc_id in range(7, 13):
+        prof_dir = prof_root / f"akun_{acc_id}"
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        conn.execute(
+            """
+            INSERT INTO flow_accounts (
+                id, label, profile_dir, status, daily_count, last_reset_date,
+                total_count, consecutive_failures, last_error, updated_at
+            ) VALUES (?, ?, ?, 'need_relogin', 0, ?, 0, 0, ?, ?)
+            """,
+            (
+                acc_id,
+                f"Akun Pro {acc_id}",
+                str(prof_dir),
+                today_str,
+                f"Profil belum login Google Flow. Jalankan ./scripts/login_flow_profile.sh {acc_id} untuk login.",
+                now_iso,
+            ),
+        )
+    conn.commit()
+
+    monkeypatch.setattr(fiw, "DB_PATH", db_path)
+    job_id = _insert_job(db_path, prompt="Test 12-account pool skip 6-12")
+
+    claimed_accounts: list[int] = []
+    for _ in range(5):
+        job, acc, lock = fiw.claim_next_job_and_lock_account(conn)
+        assert job is not None and acc is not None and lock is not None
+        claimed_accounts.append(acc["id"])
+        lock.release()
+        res = fiw.handle_job_failure_and_failover(conn, job_id, acc["id"], "Simulated transient error")
+        if len(claimed_accounts) < 5:
+            assert res == "requeued"
+        else:
+            assert res == "failed"
+
+    # Only accounts 1-5 should ever be attempted; 6-12 must be skipped cleanly
+    assert sorted(claimed_accounts) == [1, 2, 3, 4, 5]
+    for acc_id in range(6, 13):
+        row = conn.execute("SELECT status FROM flow_accounts WHERE id = ?", (acc_id,)).fetchone()
+        assert row["status"] == "need_relogin"
+
+    conn.close()
+
+
+def test_seed_flow_pool_preserves_existing_1_to_5_and_adds_6_to_12(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Verify _seed_flow_pool_if_empty preserves existing rows 1-5 and idempotently adds 6-12."""
+    from backend.app import main as app_main
+
+    db_path = tmp_path / "seed_preserve.db"
+    engine = create_engine(f"sqlite:///{db_path}")
+    Base.metadata.create_all(
+        bind=engine,
+        tables=[FlowAccountModel.__table__, FlowSettingModel.__table__],
+    )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with engine.begin() as conn:
+        for acc_id in range(1, 6):
+            conn.exec_driver_sql(
+                """
+                INSERT INTO flow_accounts (
+                    id, label, profile_dir, status, daily_count, last_reset_date,
+                    total_count, consecutive_failures, updated_at
+                ) VALUES (?, ?, ?, 'active', ?, ?, ?, 0, ?)
+                """,
+                (acc_id, f"Akun Pro {acc_id}", f"/opt/flow-profiles/akun_{acc_id}", acc_id * 10, today_str, acc_id * 100, now_iso),
+            )
+
+    with engine.begin() as conn:
+        app_main._seed_flow_pool_if_empty(conn)
+
+    with engine.connect() as conn:
+        rows = conn.exec_driver_sql(
+            "SELECT id, status, daily_count, total_count FROM flow_accounts ORDER BY id"
+        ).fetchall()
+    engine.dispose()
+
+    assert len(rows) == 12
+    for acc_id in range(1, 6):
+        row = rows[acc_id - 1]
+        assert row[0] == acc_id
+        assert row[1] == "active"
+        assert row[2] == acc_id * 10
+        assert row[3] == acc_id * 100
+    for acc_id in range(6, 13):
+        row = rows[acc_id - 1]
+        assert row[0] == acc_id
+        assert row[1] == "need_relogin"

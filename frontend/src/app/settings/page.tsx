@@ -1,5 +1,8 @@
 "use client";
 
+import SpecialGenreSettings from "@/components/settings/SpecialGenreSettings";
+import VideoAudioProviders from "@/components/settings/VideoAudioProviders";
+
 import React, { useEffect, useState, useCallback } from "react";
 import AppShell from "@/components/layout/AppShell";
 import { api, FlowAccount, FlowSettings, FlowJob, FlowProxyStatus } from "@/lib/api";
@@ -20,6 +23,7 @@ import {
   ExternalLink,
   Power,
   RefreshCw,
+  Film,
 } from "lucide-react";
 
 export default function SettingsPage() {
@@ -218,7 +222,7 @@ export default function SettingsPage() {
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono font-bold bg-rose-500/15 text-rose-400 border border-rose-500/30">
             <ShieldAlert className="w-3 h-3" />
-            NEED RE-LOGIN
+            NEEDS LOGIN
           </span>
         );
       case "disabled":
@@ -269,7 +273,7 @@ export default function SettingsPage() {
               </h1>
             </div>
             <p className="mt-1 text-xs text-obsidian-muted">
-              Sistem Otomasi 6 Profil Google Chrome (Batch Round-Robin) untuk Generasi Gambar 0 Poin
+              Sistem Otomasi {accounts.length || 12} Profil Google Chrome (Batch Round-Robin) untuk Generasi Gambar 0 Poin
               (Gratis) di <span className="font-mono text-amber-400">labs.google/fx/tools/flow</span>
             </p>
           </div>
@@ -326,6 +330,17 @@ export default function SettingsPage() {
             </button>
           </div>
         </div>
+
+        {/* Video & Audio API Providers */}
+        <section className="p-6 rounded-xl bg-panel border border-border shadow-studio space-y-4">
+          <div className="flex items-center gap-2 border-b border-border/70 pb-3">
+            <Film className="w-4 h-4 text-emerald-400" />
+            <h2 className="font-cinzel text-sm font-bold uppercase tracking-wider text-obsidian-primary">
+              Video & Audio API Providers
+            </h2>
+          </div>
+          <VideoAudioProviders onNotify={showNotification} />
+        </section>
 
         {/* =========================================================================
          * Configuration Form
@@ -497,7 +512,7 @@ export default function SettingsPage() {
         <section className="space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="font-cinzel text-sm font-bold uppercase tracking-wider text-obsidian-primary">
-              Profil Google Flow (Pool 6 Akun)
+              Profil Google Flow (Pool {accounts.length || 12} Akun)
             </h2>
             <span className="text-xs font-mono text-obsidian-muted">
               Total Render Terakumulasi:{" "}
@@ -577,7 +592,11 @@ export default function SettingsPage() {
                       <button
                         type="button"
                         onClick={() => handleTestGenerate(account.id)}
-                        disabled={isTesting || account.status === "disabled"}
+                        disabled={
+                          isTesting ||
+                          account.status === "disabled" ||
+                          account.status === "need_relogin"
+                        }
                         className="flex-1 flex items-center justify-center gap-1.5 py-1.5 px-3 rounded-lg bg-canvas hover:bg-elevated border border-border text-amber-400 font-mono text-xs font-semibold transition-colors disabled:opacity-40"
                       >
                         {isTesting ? (
@@ -648,14 +667,14 @@ export default function SettingsPage() {
 
           <div className="space-y-2 text-xs text-obsidian-secondary leading-relaxed">
             <p>
-              Jika akun berstatus <span className="text-rose-400 font-bold">NEED RE-LOGIN</span> atau
+              Jika akun berstatus <span className="text-rose-400 font-bold">NEEDS LOGIN</span> atau
               ingin login sesi baru untuk pertama kali:
             </p>
             <ol className="list-decimal list-inside space-y-1 pl-2 text-obsidian-muted font-mono text-[11px]">
               <li>
                 Buka terminal VPS dan jalankan helper login:{" "}
                 <code className="text-amber-400 bg-canvas px-1.5 py-0.5 rounded border border-border">
-                  ./scripts/login_flow_profile.sh &lt;nomor_akun_1_sampai_6&gt;
+                  ./scripts/login_flow_profile.sh &lt;nomor_akun_1_sampai_12&gt;
                 </code>
               </li>
               <li>
@@ -817,6 +836,7 @@ export default function SettingsPage() {
             </div>
           </div>
         )}
+        <SpecialGenreSettings />
       </div>
     </AppShell>
   );

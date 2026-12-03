@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import sqlite3
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request
@@ -25,46 +26,70 @@ from backend.app.infrastructure.database.base import Base
 import backend.app.infrastructure.database.models  # noqa: F401  (register ORM metadata)
 
 
+def _has_google_flow_auth_cookies(profile_dir: Path) -> bool:
+    """Return True if Chrome profile has Google authentication cookies (read-only check)."""
+    cookies_path = profile_dir / "Default" / "Cookies"
+    if not cookies_path.exists() or cookies_path.stat().st_size == 0:
+        return False
+    try:
+        conn = sqlite3.connect(f"file:{cookies_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM cookies "
+                "WHERE host_key LIKE '%google%' "
+                "AND name IN ('SID', 'SSID', 'HSID', 'SAPISID', '__Secure-1PSID')"
+            ).fetchone()
+            return bool(row and row[0] > 0)
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
 def _seed_flow_pool_if_empty(connection) -> None:
-    """Idempotently seed Google Flow 6-account registry & default worker settings if empty."""
+    """Idempotently seed Google Flow 12-account registry & default worker settings without touching existing rows."""
     inspector = sa_inspect(connection)
     tables = set(inspector.get_table_names())
     if "flow_accounts" in tables:
-        acc_count = connection.execute(text("SELECT COUNT(*) FROM flow_accounts")).scalar() or 0
-        if acc_count == 0:
-            now_dt = datetime.now(timezone.utc)
-            today_str = now_dt.strftime("%Y-%m-%d")
-            profiles_root = Path("/opt/flow-profiles")
-            has_profiles_root = profiles_root.exists() and profiles_root.is_dir()
-            for acc_id in range(1, 7):
-                profile_dir = f"/opt/flow-profiles/akun_{acc_id}"
-                cookies_path = Path(profile_dir) / "Default" / "Cookies"
-                if has_profiles_root:
-                    acc_status = "active" if (cookies_path.exists() and cookies_path.stat().st_size > 0) else "need_relogin"
-                    last_err = (
-                        None
-                        if acc_status == "active"
-                        else f"Profil belum login Google Flow. Jalankan ./scripts/login_flow_profile.sh {acc_id} untuk login."
-                    )
-                else:
-                    acc_status = "active"
-                    last_err = None
-                connection.execute(
-                    text(
-                        "INSERT INTO flow_accounts "
-                        "(id, label, profile_dir, status, daily_count, last_reset_date, total_count, consecutive_failures, last_error, updated_at) "
-                        "VALUES (:id, :label, :profile_dir, :status, 0, :last_reset_date, 0, 0, :last_error, :updated_at)"
-                    ),
-                    {
-                        "id": acc_id,
-                        "label": f"Akun Pro {acc_id}",
-                        "profile_dir": profile_dir,
-                        "status": acc_status,
-                        "last_reset_date": today_str,
-                        "last_error": last_err,
-                        "updated_at": now_dt,
-                    },
+        existing_ids = {
+            row[0]
+            for row in connection.execute(text("SELECT id FROM flow_accounts")).fetchall()
+        }
+        now_dt = datetime.now(timezone.utc)
+        today_str = now_dt.strftime("%Y-%m-%d")
+        profiles_root = Path("/opt/flow-profiles")
+        has_profiles_root = profiles_root.exists() and profiles_root.is_dir()
+        for acc_id in range(1, 13):
+            if acc_id in existing_ids:
+                continue
+            profile_dir = f"/opt/flow-profiles/akun_{acc_id}"
+            if has_profiles_root:
+                is_logged_in = _has_google_flow_auth_cookies(Path(profile_dir))
+                acc_status = "active" if is_logged_in else "need_relogin"
+                last_err = (
+                    None
+                    if acc_status == "active"
+                    else f"Profil belum login Google Flow. Jalankan ./scripts/login_flow_profile.sh {acc_id} untuk login."
                 )
+            else:
+                acc_status = "active"
+                last_err = None
+            connection.execute(
+                text(
+                    "INSERT INTO flow_accounts "
+                    "(id, label, profile_dir, status, daily_count, last_reset_date, total_count, consecutive_failures, last_error, updated_at) "
+                    "VALUES (:id, :label, :profile_dir, :status, 0, :last_reset_date, 0, 0, :last_error, :updated_at)"
+                ),
+                {
+                    "id": acc_id,
+                    "label": f"Akun Pro {acc_id}",
+                    "profile_dir": profile_dir,
+                    "status": acc_status,
+                    "last_reset_date": today_str,
+                    "last_error": last_err,
+                    "updated_at": now_dt,
+                },
+            )
 
     if "flow_settings" in tables:
         defaults = {
@@ -90,9 +115,89 @@ def _ensure_sqlite_schema_sync(connection) -> None:
     ``CharacterModel.sheet_overrides``) was added without a prior migration.
     """
     Base.metadata.create_all(connection)
+    
+    # Enable WAL mode for high concurrency
+    connection.execute(text("PRAGMA journal_mode=WAL;"))
+    connection.execute(text("PRAGMA busy_timeout=5000;"))
+    connection.execute(text("PRAGMA foreign_keys=ON;"))
+
+    # Phase 1: Worker Pool Tables
+    connection.execute(text("""
+        CREATE TABLE IF NOT EXISTS worker_accounts (
+            worker_id TEXT PRIMARY KEY,
+            provider TEXT NOT NULL,
+            proxy_url TEXT,
+            status TEXT DEFAULT 'IDLE',
+            cooldown_until TIMESTAMP,
+            daily_quota_used INTEGER DEFAULT 0,
+            last_used_at TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """))
+
+    connection.execute(text("""
+        CREATE TABLE IF NOT EXISTS continuous_chains (
+            chain_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            placement TEXT DEFAULT 'PRE_SCENE_1',
+            mode TEXT DEFAULT 'SEQUENTIAL',
+            total_segments INTEGER NOT NULL,
+            audio_track_path TEXT,
+            final_video_path TEXT,
+            status TEXT DEFAULT 'PENDING',
+            prompt_strategy TEXT DEFAULT 'SEAMLESS_TEMPLATE',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+    """))
+
+    connection.execute(text("""
+        CREATE TABLE IF NOT EXISTS chain_segments (
+            segment_id TEXT PRIMARY KEY,
+            chain_id TEXT NOT NULL,
+            segment_index INTEGER NOT NULL,
+            assigned_worker_id TEXT,
+            provider_used TEXT,
+            compiled_prompt TEXT NOT NULL,
+            negative_prompt TEXT NOT NULL,
+            start_frame_path TEXT,
+            end_frame_path TEXT,
+            custom_bg_path TEXT,
+            dna_anchor_refs TEXT,
+            audio_start_sec REAL DEFAULT 0.0,
+            audio_end_sec REAL DEFAULT 10.0,
+            output_video_path TEXT,
+            last_frame_extracted_path TEXT,
+            trim_start_frames INTEGER DEFAULT 2,
+            qc_passed INTEGER DEFAULT 0,
+            retry_count INTEGER DEFAULT 0,
+            max_retries INTEGER DEFAULT 2,
+            lease_expires_at TIMESTAMP,
+            status TEXT DEFAULT 'PENDING',
+            error_log TEXT,
+            FOREIGN KEY(chain_id) REFERENCES continuous_chains(chain_id)
+        );
+    """))
+
+    # Seed initial 5 workers
+    connection.execute(text("""
+        INSERT OR IGNORE INTO worker_accounts (worker_id, provider, status)
+        VALUES 
+            ('flow_acc_01', 'google_flow', 'IDLE'),
+            ('flow_acc_02', 'google_flow', 'IDLE'),
+            ('flow_acc_03', 'google_flow', 'IDLE'),
+            ('flow_acc_04', 'google_flow', 'IDLE'),
+            ('flow_acc_05', 'google_flow', 'IDLE');
+    """))
 
     inspector = sa_inspect(connection)
     tables = set(inspector.get_table_names())
+    
+    if "continuous_chains" in tables:
+        columns = {col["name"] for col in inspector.get_columns("continuous_chains")}
+        if "prompt_strategy" not in columns:
+            connection.execute(text("ALTER TABLE continuous_chains ADD COLUMN prompt_strategy TEXT DEFAULT 'SEAMLESS_TEMPLATE'"))
+
     if "characters" in tables:
         columns = {col["name"] for col in inspector.get_columns("characters")}
         if "sheet_overrides" not in columns:
@@ -107,6 +212,23 @@ def _ensure_sqlite_schema_sync(connection) -> None:
                 text(
                     "ALTER TABLE characters "
                     "ADD COLUMN imported_from_bank_id CHAR(36)"
+                )
+            )
+
+    if "projects" in tables:
+        project_columns = {col["name"] for col in inspector.get_columns("projects")}
+        if "special_genre_slug" not in project_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE projects "
+                    "ADD COLUMN special_genre_slug VARCHAR(32)"
+                )
+            )
+        if "visual_style_mode" not in project_columns:
+            connection.execute(
+                text(
+                    "ALTER TABLE projects "
+                    "ADD COLUMN visual_style_mode VARCHAR(32) NOT NULL DEFAULT 'hollywood_style'"
                 )
             )
 

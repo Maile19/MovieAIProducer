@@ -190,11 +190,32 @@ export interface SheetOverrideInput {
   negative_prompt_override?: string | null;
 }
 
+export interface SpecialGenre {
+  slug: string;
+  name: string;
+  family: string;
+  description: string;
+  fallback_directives: string;
+}
+
+export interface CinematicTechnique {
+  slug: string;
+  code: string;
+  name: string;
+  family: string;
+  stackable: boolean;
+  description: string;
+  fallback_directives: string;
+}
+
 export interface ProjectCreateInput {
   title: string;
   slug?: string;
   aspect_ratio?: string;
   target_style_code?: string;
+  special_genre_slug?: string;
+  visual_style_mode?: string;
+  cinematic_techniques?: string[];
   settings?: Record<string, unknown>;
   preset_id?: string;
 }
@@ -289,7 +310,9 @@ export interface Scene {
   status: string;
   dialogue?: string | null;
   speaking_character?: string | null;
+  character_id?: string | null;
   preview_url?: string | null;
+  video_url?: string | null;
   preview_provider?: string | null;
   act_number: number;
   shots_count?: number;
@@ -326,6 +349,10 @@ export interface Shot {
   prompt_compiled?: string;
   prompt_override?: string;
   preview_url?: string | null;
+  video_url?: string | null;
+  preview_provider?: string | null;
+  speaking_character?: string | null;
+  character_id?: string | null;
   fg_bg_layers?: Record<string, any>;
   custom_background?: string | null;
   effective_background_url?: string | null;
@@ -335,6 +362,82 @@ export interface Shot {
   status: string;
   created_at: string;
   updated_at?: string;
+}
+
+export interface CloudProviderInfo {
+  key: string;
+  name: string;
+  configured: boolean;
+  base_url: string;
+  portal_url: string;
+  tier: "official" | "aggregator";
+  discount_badge?: string | null;
+  estimated_cost_per_10s: number;
+  default_model_id: string;
+  masked_api_key?: string;
+}
+
+export interface VideoEngineCatalog {
+  name: string;
+  providers: CloudProviderInfo[];
+  best_recommendation: string | null;
+}
+
+export interface AudioProviderInfo {
+  key: string;
+  name: string;
+  base_url: string;
+  portal_url: string;
+  configured: boolean;
+  masked_api_key?: string;
+  extra_config: {
+    default_voice_id: string;
+    default_model_id: string;
+    [key: string]: unknown;
+  };
+}
+
+export interface AudioProvidersBlock extends VideoEngineCatalog {
+  elevenlabs: AudioProviderInfo;
+}
+
+export interface ProvidersCatalog {
+  [engineKey: string]: VideoEngineCatalog | AudioProvidersBlock;
+}
+
+export type VideoRenderState =
+  | "queued"
+  | "generating_audio"
+  | "submitting_cloud"
+  | "cloud_rendering"
+  | "downloading"
+  | "completed"
+  | "failed";
+
+export interface VideoRenderStatus {
+  id: number;
+  project_id: string;
+  scene_id: string;
+  engine: string;
+  provider_key: string;
+  status: VideoRenderState;
+  progress: number;
+  cloud_job_id: string | null;
+  error_message: string | null;
+  video_path: string | null;
+  stream_url: string;
+}
+
+export interface FullMovieExportStatus {
+  export_id: string;
+  project_id: string;
+  status: string;
+  progress: number;
+  scene_count: number;
+  video_path: string | null;
+  error_message: string | null;
+  export_mode: "stream_copy" | "manifest_fallback";
+  download_url: string;
 }
 
 export interface DirectorPolishTake {
@@ -1226,6 +1329,63 @@ export const api = {
     getGoogleLoginUrl: (): string => {
       return "/api/v1/auth/google/login";
     },
+  },
+
+  settings: {
+    getProviders: async (): Promise<ProvidersCatalog> => {
+      return apiRequest<ProvidersCatalog>("/settings/providers");
+    },
+    saveProvider: async (
+      providerKey: string,
+      payload: {
+        api_key: string;
+        base_url_override?: string;
+        extra_config?: Record<string, unknown>;
+      }
+    ): Promise<{ status: string; provider_key: string }> => {
+      return apiRequest<{ status: string; provider_key: string }>(
+        `/settings/providers/${providerKey}`,
+        { method: "PUT", body: JSON.stringify(payload) }
+      );
+    },
+  },
+
+  video: {
+    render: async (
+      projectId: string,
+      sceneId: string,
+      payload: Record<string, unknown>
+    ): Promise<Record<string, unknown>> => {
+      return apiRequest<Record<string, unknown>>(
+        `/projects/${projectId}/scenes/${sceneId}/render-video`,
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+    },
+    status: async (projectId: string, sceneId: string): Promise<VideoRenderStatus> => {
+      return apiRequest<VideoRenderStatus>(
+        `/projects/${projectId}/scenes/${sceneId}/video-status`
+      );
+    },
+    streamUrl: (projectId: string, sceneId: string, download = false): string =>
+      `/api/v1/projects/${projectId}/scenes/${sceneId}/video/stream${download ? "?download=1" : ""}`,
+  },
+
+  exports: {
+    start: async (projectId: string): Promise<Record<string, unknown>> => {
+      return apiRequest<Record<string, unknown>>(`/projects/${projectId}/export-full-movie`, {
+        method: "POST",
+      });
+    },
+    readiness: async (projectId: string): Promise<{ ready: number; total: number }> => {
+      return apiRequest<{ ready: number; total: number }>(
+        `/projects/${projectId}/export-full-movie/readiness`
+      );
+    },
+    status: async (projectId: string): Promise<FullMovieExportStatus> => {
+      return apiRequest<FullMovieExportStatus>(`/projects/${projectId}/export-full-movie/status`);
+    },
+    downloadUrl: (projectId: string, exportId?: string): string =>
+      `/api/v1/projects/${projectId}/export-full-movie/download${exportId ? `?export_id=${exportId}` : ""}`,
   },
 
   // Projects
@@ -2440,6 +2600,12 @@ export const api = {
     getMatrix: async (category?: string): Promise<{ data: MatrixCatalog }> => {
       const q = category ? `?category=${encodeURIComponent(category)}` : "";
       return apiRequest<{ data: MatrixCatalog }>(`/catalog/matrix${q}`);
+    },
+    getSpecialGenres: async (): Promise<{ data: SpecialGenre[] }> => {
+      return apiRequest<{ data: SpecialGenre[] }>("/catalog/special-genres");
+    },
+    getCinematicTechniques: async (): Promise<{ data: CinematicTechnique[] }> => {
+      return apiRequest<{ data: CinematicTechnique[] }>("/catalog/cinematic-techniques");
     },
   },
 

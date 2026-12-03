@@ -16,14 +16,25 @@ from backend.app.api.v1.scenes import router as scenes_router
 from backend.app.api.v1.shots import router as shots_router
 from backend.app.api.v1.transpile import router as transpile_router
 from backend.app.api.v1.hermes_nova import router as hermes_nova_router
+from backend.app.api.v1.isolated_training import router as isolated_training_router
 from backend.app.api.v1.look_dev import router as look_dev_router
 from backend.app.api.v1.render_settings import router as render_settings_router
+from backend.app.api.v1.render_jobs import router as render_jobs_router
+from backend.app.api.v1.providers import router as providers_router
+from backend.app.api.v1.training import router as training_router
+from backend.app.api.v1.video_portals import router as video_portals_router
+from backend.app.api.v1.continuous_chains import router as continuous_chains_router
 
 v1_router = APIRouter(prefix="/api/v1")
 
 v1_router.include_router(auth_router)
 v1_router.include_router(projects_router)
 v1_router.include_router(render_settings_router)
+v1_router.include_router(video_portals_router)
+v1_router.include_router(render_jobs_router)
+v1_router.include_router(providers_router)
+v1_router.include_router(training_router)
+v1_router.include_router(isolated_training_router)
 v1_router.include_router(presets_router)
 v1_router.include_router(bible_router)
 v1_router.include_router(character_bank_router)
@@ -39,5 +50,6 @@ v1_router.include_router(previews_router)
 v1_router.include_router(render_batches_router)
 v1_router.include_router(flow_router)
 v1_router.include_router(hermes_nova_router)
+v1_router.include_router(continuous_chains_router)
 
 __all__ = ["v1_router"]

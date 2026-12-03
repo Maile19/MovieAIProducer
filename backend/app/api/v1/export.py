@@ -1,8 +1,9 @@
-from typing import Any
+from typing import Any, Dict, Optional
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +18,13 @@ from backend.app.infrastructure.database.models.project import (
     ProjectModel,
 )
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
+from backend.app.services.video_orchestrator import (
+    VideoPipelineError,
+    get_export_download_path,
+    get_export_readiness,
+    get_export_status,
+    start_full_movie_export,
+)
 
 router = APIRouter(tags=["Export Package"])
 
@@ -431,3 +439,35 @@ async def export_project_package(
             "total_scenes": len(scenes_json),
         }
     }
+
+@router.get("/projects/{project_id}/export-full-movie/readiness", status_code=status.HTTP_200_OK)
+async def get_full_movie_readiness(project_id: str) -> Dict[str, Any]:
+    return await run_in_threadpool(get_export_readiness, project_id)
+
+
+@router.post("/projects/{project_id}/export-full-movie", status_code=status.HTTP_202_ACCEPTED)
+async def export_full_movie(project_id: str) -> Dict[str, Any]:
+    try:
+        return await run_in_threadpool(start_full_movie_export, project_id)
+    except VideoPipelineError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+
+@router.get("/projects/{project_id}/export-full-movie/status", status_code=status.HTTP_200_OK)
+async def get_full_movie_export_status(
+    project_id: str,
+    export_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    try:
+        return await run_in_threadpool(get_export_status, project_id, export_id)
+    except VideoPipelineError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+
+
+@router.get("/projects/{project_id}/export-full-movie/download", status_code=status.HTTP_200_OK)
+async def download_full_movie(project_id: str, export_id: Optional[str] = None):
+    try:
+        path = await run_in_threadpool(get_export_download_path, project_id, export_id)
+    except VideoPipelineError as error:
+        raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+    return FileResponse(path, filename=path.rsplit("/", 1)[-1])

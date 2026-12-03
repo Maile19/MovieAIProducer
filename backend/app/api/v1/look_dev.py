@@ -8,6 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from backend.app.api.deps import get_current_user, get_session
 from backend.app.domain.catalog import STYLE_CATALOG
 from backend.app.domain.director_rag import DirectorRAGClient
+from backend.app.domain.isolated_training_catalog import (
+    effective_project_rag_style,
+    effective_project_rag_techniques,
+)
 from backend.app.domain.look_dev import get_look_dev_presets
 from backend.app.infrastructure.database.models.auth import ProjectMemberModel, UserModel
 from backend.app.infrastructure.database.models.project import (
@@ -79,7 +83,11 @@ async def _resolve_style_code(
     return "#Style 01"
 
 
-async def _fetch_look_dev_rag_cues(style_code: str, style_label: str) -> str:
+async def _fetch_look_dev_rag_cues(
+    style_code: str,
+    style_label: str,
+    technique_slugs: list[str] | None = None,
+) -> str:
     """Best-effort Director RAG cues; 1.5s timeout and empty fallback are enforced client-side."""
     try:
         rag_res = await DirectorRAGClient.retrieve(
@@ -87,6 +95,7 @@ async def _fetch_look_dev_rag_cues(style_code: str, style_label: str) -> str:
             style_code=style_code,
             engine="flux",
             top_k=2,
+            technique_slugs=technique_slugs,
         )
         cues_text, _ = DirectorRAGClient.format_transpile_cues(rag_res, max_shots=2)
         return (cues_text or "")[:240].strip()
@@ -111,8 +120,12 @@ async def get_look_dev_presets_endpoint(
         (item.get("name", "") for item in STYLE_CATALOG if item["code"] == resolved_style),
         "",
     )
+    rag_style = (
+        resolved_style if style_code else effective_project_rag_style(project)
+    )
+    technique_slugs = effective_project_rag_techniques(project)
     rag_cues = (
-        await _fetch_look_dev_rag_cues(resolved_style, style_label)
+        await _fetch_look_dev_rag_cues(rag_style, style_label, technique_slugs=technique_slugs)
         if include_rag_cues
         else ""
     )

@@ -104,6 +104,7 @@ class Settings(BaseSettings):
     llm_base_url: str = "http://127.0.0.1:8080/v1"
     llm_api_key: str = "sk-3f8dbe69b93ed880-df5qur-b3936273"
     llm_model: str = "geminis"
+    screenwriter_llm_model: str = "gemini/gemini-3.5-flash-lite"
     llm_timeout_seconds: float = 180.0
     openai_base_url: str | None = None
     openai_api_key: str | None = None

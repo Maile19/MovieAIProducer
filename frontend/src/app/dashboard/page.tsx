@@ -30,7 +30,7 @@ import {
 } from "lucide-react";
 import AppShell from "@/components/layout/AppShell";
 import { useAuth } from "@/hooks/useAuth";
-import { api, Project, ProjectCreateInput } from "@/lib/api";
+import { api, CinematicTechnique, Project, ProjectCreateInput, SpecialGenre } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { DEFAULT_STYLES, DEFAULT_GENRES } from "@/lib/studio-constants";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
@@ -75,6 +75,8 @@ export default function DashboardPage() {
   const [newAspectRatio, setNewAspectRatio] = useState("16:9");
   const [newStyleCode, setNewStyleCode] = useState("#Style 01");
   const [newGenre, setNewGenre] = useState("");
+  const [newSpecialGenreSlug, setNewSpecialGenreSlug] = useState("");
+  const [selectedTechniques, setSelectedTechniques] = useState<string[]>([]);
   const [newLogline, setNewLogline] = useState("");
   const [selectedPresetId, setSelectedPresetId] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
@@ -86,6 +88,24 @@ export default function DashboardPage() {
     queryFn: () => api.presets.list(),
     enabled: isAuthenticated,
   });
+
+  // Fetch Special Genre catalog (Roblox / Minecraft / Gacha Life) for the New Production dropdown
+  const { data: specialGenresData } = useQuery({
+    queryKey: ["catalog", "special-genres"],
+    queryFn: () => api.catalog.getSpecialGenres(),
+    enabled: !!isAuthenticated, // Fetch regardless of modal state to pre-cache
+    staleTime: 5 * 60 * 1000,
+  });
+  const specialGenres: SpecialGenre[] = specialGenresData?.data || [];
+
+  // Fetch stackable Cinematic Techniques (Continuous Flow, Cold Open)
+  const { data: techniquesData } = useQuery({
+    queryKey: ["catalog", "cinematic-techniques"],
+    queryFn: () => api.catalog.getCinematicTechniques(),
+    enabled: !!isAuthenticated,
+    staleTime: 5 * 60 * 1000,
+  });
+  const cinematicTechniques: CinematicTechnique[] = techniquesData?.data || [];
 
   // Refinement 5: Safe deduplication without mutating database rows
   // Deduplicate presets by normalized name, prioritizing is_system === true, then most recent
@@ -160,6 +180,8 @@ export default function DashboardPage() {
     setNewAspectRatio("16:9");
     setNewStyleCode("#Style 01");
     setNewGenre("");
+    setNewSpecialGenreSlug("");
+    setSelectedTechniques([]);
     setNewLogline("");
     setSelectedPresetId("");
     setFormError(null);
@@ -210,9 +232,21 @@ export default function DashboardPage() {
       slug: newSlug.trim() || undefined,
       aspect_ratio: newAspectRatio,
       target_style_code: newStyleCode,
+      ...(newSpecialGenreSlug
+        ? {
+            special_genre_slug: newSpecialGenreSlug,
+            visual_style_mode: "special_isolated_kb",
+          }
+        : {}),
+      ...(selectedTechniques.length > 0
+        ? { cinematic_techniques: selectedTechniques }
+        : {}),
       settings: {
         logline: newLogline.trim(),
         ...(newGenre.trim() ? { genre: newGenre.trim() } : {}),
+        ...(selectedTechniques.length > 0
+          ? { cinematic_techniques: selectedTechniques }
+          : {}),
       },
       preset_id: selectedPresetId || undefined,
     });
@@ -283,6 +317,14 @@ export default function DashboardPage() {
               <Plus className="w-4 h-4 stroke-[2.5]" />
               <span>Create New Production</span>
             </button>
+            <button
+              type="button"
+              className="flex items-center gap-2 px-4 py-2.5 rounded-lg bg-panel hover:bg-elevated border border-border text-obsidian-primary font-semibold text-xs sm:text-sm transition-all shrink-0 cursor-pointer"
+            >
+              <Film className="w-4 h-4" />
+              <span>Export Full Movie</span>
+            </button>
+
           </div>
         </div>
 
@@ -781,8 +823,18 @@ export default function DashboardPage() {
                     </label>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <select
-                        value={DEFAULT_GENRES.includes(newGenre) ? newGenre : ""}
-                        onChange={(e) => setNewGenre(e.target.value)}
+                        value={newSpecialGenreSlug || (DEFAULT_GENRES.includes(newGenre) ? newGenre : "")}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          const special = specialGenres.find((g) => g.slug === val);
+                          if (special) {
+                            setNewSpecialGenreSlug(special.slug);
+                            setNewGenre(special.name);
+                          } else {
+                            setNewSpecialGenreSlug("");
+                            setNewGenre(val);
+                          }
+                        }}
                         className="w-full bg-canvas border border-border rounded-lg px-3 py-2 text-xs font-mono text-obsidian-primary focus:outline-none focus:border-amber-500"
                       >
                         <option value="">Pilih Genre Preset...</option>
@@ -791,16 +843,86 @@ export default function DashboardPage() {
                             {g}
                           </option>
                         ))}
+                        {specialGenres.length > 0 && (
+                          <optgroup label="Special Movie Genres">
+                            {specialGenres.map((g) => (
+                              <option key={g.slug} value={g.slug}>
+                                {g.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                        )}
                       </select>
                       <input
                         type="text"
                         value={newGenre}
-                        onChange={(e) => setNewGenre(e.target.value)}
+                        onChange={(e) => {
+                          setNewSpecialGenreSlug("");
+                          setNewGenre(e.target.value);
+                        }}
                         placeholder="Atau ketik genre kustom (opsional)"
                         className="w-full bg-canvas border border-border rounded-lg px-3 py-2 text-xs text-obsidian-primary placeholder:text-obsidian-muted focus:outline-none focus:border-amber-500"
                       />
                     </div>
+                    {newSpecialGenreSlug && (
+                      <div className="mt-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[10px] font-mono text-amber-300">
+                        Special genre aktif:{" "}
+                        <span className="font-bold">
+                          {specialGenres.find((g) => g.slug === newSpecialGenreSlug)?.name || newSpecialGenreSlug}
+                        </span>
+                        {specialGenres.find((g) => g.slug === newSpecialGenreSlug)?.family
+                          ? ` • family: ${specialGenres.find((g) => g.slug === newSpecialGenreSlug)?.family}`
+                          : ""}{" "}
+                        • isolated KB
+                      </div>
+                    )}
                   </div>
+
+                  {/* Stackable Cinematic Techniques */}
+                  {cinematicTechniques.length > 0 && (
+                    <div>
+                      <label className="block text-xs font-mono uppercase text-obsidian-secondary mb-1.5 flex items-center gap-1.5">
+                        <Sparkles className="w-3.5 h-3.5 text-sky-400" />
+                        <span>Cinematic Techniques (Stackable Modifiers)</span>
+                      </label>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        {cinematicTechniques.map((tech) => {
+                          const active = selectedTechniques.includes(tech.slug);
+                          return (
+                            <button
+                              key={tech.slug}
+                              type="button"
+                              onClick={() =>
+                                setSelectedTechniques((prev) =>
+                                  prev.includes(tech.slug)
+                                    ? prev.filter((item) => item !== tech.slug)
+                                    : [...prev, tech.slug]
+                                )
+                              }
+                              className={cn(
+                                "p-2.5 rounded-lg border text-left transition",
+                                active
+                                  ? "bg-sky-500/10 border-sky-500 text-sky-300"
+                                  : "bg-canvas border-border text-obsidian-secondary hover:border-obsidian-muted"
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-xs font-semibold text-obsidian-primary">
+                                  {tech.name}
+                                </span>
+                                <span className="text-[9px] font-mono uppercase px-1.5 py-0.5 rounded border border-sky-500/40 text-sky-300">
+                                  {active ? "Aktif" : tech.code}
+                                </span>
+                              </div>
+                              <p className="text-[10px] text-obsidian-muted mt-1 line-clamp-2">
+                                {tech.description}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
 
                   {/* Logline */}
                   <div>

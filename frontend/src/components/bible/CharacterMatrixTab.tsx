@@ -3591,7 +3591,7 @@ export default function CharacterMatrixTab({
                     <span className="text-obsidian-muted uppercase">Active Engine:</span>
                     <span className="text-amber-400 font-bold text-right truncate">
                       {isFlowEngine
-                        ? "Google Flow (6 Akun PRO)"
+                        ? "Google Flow (12 Akun PRO)"
                         : engineInfo.label}
                     </span>
                   </div>
@@ -4326,7 +4326,7 @@ export default function CharacterMatrixTab({
                         {AI_RENDER_PROVIDERS.map((p) => (
                           <option key={p.id} value={p.id}>
                             {p.id === "google-flow"
-                              ? "Google Flow (6 Akun PRO) [Recommended]"
+                              ? "Google Flow (12 Akun PRO) [Recommended]"
                               : `${p.name} (${p.vendor})`}
                           </option>
                         ))}
@@ -4841,7 +4841,7 @@ export default function CharacterMatrixTab({
                             !isGoogleFlowProvider(addCharImageProvider)) && (
                             <div className="mt-2 pt-2 border-t border-rose-500/20 flex flex-wrap items-center justify-between gap-2">
                               <span className="text-[10px] text-amber-300">
-                                Rekomendasi: Beralih ke Google Flow [6 Akun PRO] yang memiliki kuota aktif dan stabil.
+                                Rekomendasi: Beralih ke Google Flow [12 Akun PRO] yang memiliki kuota aktif dan stabil.
                               </span>
                               {!isGoogleFlowProvider(addCharImageProvider) && (
                                 <button

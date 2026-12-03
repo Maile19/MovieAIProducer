@@ -33,7 +33,7 @@ class FlowJobCreateRequest(BaseModel):
     project_id: uuid.UUID | None = Field(default=None, description="Project ID konteks")
     scene_id: uuid.UUID | None = Field(default=None, description="Scene ID konteks")
     shot_id: uuid.UUID | None = Field(default=None, description="Shot ID konteks spesifik")
-    preferred_account_id: int | None = Field(default=None, ge=1, le=6, description="Nomor akun spesifik (1-6)")
+    preferred_account_id: int | None = Field(default=None, ge=1, le=12, description="Nomor akun spesifik (1-12)")
 
 
 class FlowAccountPatchRequest(BaseModel):
@@ -288,7 +288,7 @@ async def list_accounts(
     session: AsyncSession = Depends(get_session),
     current_user: UserModel = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """List all 6 accounts in the Google Flow pool with their real-time state."""
+    """List all accounts in the Google Flow pool with their real-time state."""
     stmt = select(FlowAccountModel).order_by(FlowAccountModel.id.asc())
     result = await session.execute(stmt)
     accounts = result.scalars().all()
@@ -438,6 +438,23 @@ async def test_account_generate(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Account #{account_id} not found.",
+        )
+
+    if account.status == "need_relogin":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error_code": "ACCOUNT_NEEDS_LOGIN",
+                "message": f"{account.label} belum login (Needs Login). Jalankan ./scripts/login_flow_profile.sh {account_id} terlebih dahulu.",
+            },
+        )
+    if account.status == "disabled":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error_code": "ACCOUNT_DISABLED",
+                "message": f"{account.label} sedang dinonaktifkan (disabled).",
+            },
         )
 
     test_prompt = (

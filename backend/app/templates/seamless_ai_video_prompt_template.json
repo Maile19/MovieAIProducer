@@ -1,0 +1,22 @@
+{
+  "template_name": "seamless-ai-video-prompt-template",
+  "version": "5.1",
+  "source_repo": "https://github.com/Eric-Lautanen/seamless-ai-video-prompt-template",
+  "commit_sha": "8044f0b2d8bced723434aa336c9fd06700aa3c5e",
+  "synced_at": "2026-12-03T07:00:00Z",
+  "upstream_files": [
+    "README.md",
+    "seamless-ai-prompt-template-token-effecient.txt",
+    "seamless-ai-video-prompt-lite.txt",
+    "seamless_video_prompt_template.txt"
+  ],
+  "rules": {
+    "camera_continuity": "Maintain focal length, angle, and movement speed across cuts.",
+    "anchor_state": "Ensure consistent character, environment, and prop positioning.",
+    "continuous_motion_handoff": "Start frame motion must match end frame motion of previous shot.",
+    "entry_exit_continuity": "Characters must enter/exit from consistent spatial zones.",
+    "visibility_inheritance": "All visible elements in clip N+1 must be visible in clip N end frame.",
+    "composition_lock": "No new elements introduced in post-clip 1 without environment definition."
+  },
+  "prompt_structure": "{style_instruction} {camera_continuity} {anchor_state} {continuous_motion_handoff} {entry_exit_continuity} {scene_description} {custom_bg} {performance_directives}"
+}

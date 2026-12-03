@@ -1,16 +1,18 @@
 "use client";
 
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import { useParams } from "next/navigation";
 import { useQueryClient } from "@tanstack/react-query";
 import AppShell from "@/components/layout/AppShell";
 import LeftNavPipeline from "@/components/studio/LeftNavPipeline";
-import DualViewportPlayer, { AspectRatioType } from "@/components/studio/DualViewportPlayer";
+import FullMovieExportWidget from "@/components/studio/FullMovieExportWidget";
+import DualViewportPlayer, { AspectRatioType, PlaybackScope } from "@/components/studio/DualViewportPlayer";
 import ScrubberTimeline from "@/components/studio/ScrubberTimeline";
 import ApprovalGateModal from "@/components/studio/ApprovalGateModal";
 import MatrixSelector, { SelectedMatrixState } from "@/components/studio/MatrixSelector";
 import PromptTranspiler from "@/components/studio/PromptTranspiler";
 import SavePresetModal from "@/components/presets/SavePresetModal";
+import { ContinuousFlowStudio } from "@/components/studio/ContinuousFlowStudio";
 import { api, Project, Character, PipelineStatusResponse, Scene, Shot, QCReport, ProjectQCSummary } from "@/lib/api";
 import { Loader2, AlertCircle, ArrowLeft, RefreshCw, BookmarkPlus, Sparkles, Film } from "lucide-react";
 import Link from "next/link";
@@ -38,12 +40,17 @@ export default function StudioPage() {
   const [characters, setCharacters] = useState<Character[]>([]);
   const [activeCharacterId, setActiveCharacterId] = useState<string | null>(null);
 
-  // Active Scene, Primary Shot, and real QC state
+  // Active Scene, Shots cache, Primary Shot, and real QC state
   const [scenes, setScenes] = useState<Scene[]>([]);
   const [activeSceneId, setActiveSceneId] = useState<string | null>(null);
+  const [shotsByScene, setShotsByScene] = useState<Record<string, Shot[]>>({});
+  const [playbackScope, setPlaybackScope] = useState<PlaybackScope>("scene");
   const [activeShot, setActiveShot] = useState<Shot | null>(null);
   const [qcSummary, setQcSummary] = useState<ProjectQCSummary | null>(null);
   const [activeSceneQc, setActiveSceneQc] = useState<QCReport | null>(null);
+  const shotsBySceneRef = useRef<Record<string, Shot[]>>({});
+  shotsBySceneRef.current = shotsByScene;
+  const loadingAllShotsRef = useRef(false);
 
   // Studio viewport & matrix state
   const [aspectRatio, setAspectRatio] = useState<AspectRatioType>("2.39:1");
@@ -116,6 +123,7 @@ export default function StudioPage() {
       if (scenesRes.status === "fulfilled" && scenesRes.value?.data) {
         const scList = scenesRes.value.data;
         setScenes(scList);
+        setShotsByScene({});
         setActiveSceneId((prev) => (prev && scList.some((s) => s.id === prev) ? prev : scList[0]?.id || null));
       }
 
@@ -135,7 +143,19 @@ export default function StudioPage() {
     }
   }, [projectId, loadStudioData]);
 
-  // Hydrate primary shot & real QC audit for active scene
+  const applyShotToMatrix = useCallback((shot: Shot) => {
+    setSelectedMatrix((prev) => ({
+      ...prev,
+      camCode: shot.camera_code || prev.camCode,
+      lensCode: shot.lens_code || prev.lensCode,
+      compCode: shot.comp_code || prev.compCode,
+      lightCode: shot.light_code || shot.lighting_code || prev.lightCode,
+      actCode: shot.act_code || prev.actCode,
+      speedCode: shot.speed_code || prev.speedCode,
+    }));
+  }, []);
+
+  // Hydrate all shots & real QC audit for active scene
   useEffect(() => {
     if (!activeSceneId) {
       setActiveShot(null);
@@ -146,18 +166,24 @@ export default function StudioPage() {
     Promise.allSettled([api.scenes.listShots(activeSceneId), api.qc.auditScene(activeSceneId)]).then(
       ([shotsRes, auditRes]) => {
         if (cancelled) return;
-        if (shotsRes.status === "fulfilled" && shotsRes.value?.data?.length) {
-          const prim = shotsRes.value.data[0];
-          setActiveShot(prim);
-          setSelectedMatrix((prev) => ({
-            ...prev,
-            camCode: prim.camera_code || prev.camCode,
-            lensCode: prim.lens_code || prev.lensCode,
-            compCode: prim.comp_code || prev.compCode,
-            lightCode: prim.light_code || prim.lighting_code || prev.lightCode,
-            actCode: prim.act_code || prev.actCode,
-            speedCode: prim.speed_code || prev.speedCode,
-          }));
+        if (shotsRes.status === "fulfilled" && Array.isArray(shotsRes.value?.data)) {
+          const sortedShots = [...shotsRes.value.data].sort(
+            (a, b) => (a.shot_number ?? 0) - (b.shot_number ?? 0)
+          );
+          setShotsByScene((prev) => ({ ...prev, [activeSceneId]: sortedShots }));
+          if (sortedShots.length > 0) {
+            setActiveShot((prevShot) => {
+              const preserved =
+                prevShot && prevShot.scene_id === activeSceneId
+                  ? sortedShots.find((sh) => sh.id === prevShot.id)
+                  : null;
+              const chosen = preserved || sortedShots[0];
+              applyShotToMatrix(chosen);
+              return chosen;
+            });
+          } else {
+            setActiveShot(null);
+          }
         } else {
           setActiveShot(null);
         }
@@ -169,7 +195,67 @@ export default function StudioPage() {
     return () => {
       cancelled = true;
     };
-  }, [activeSceneId]);
+  }, [activeSceneId, applyShotToMatrix]);
+
+  // Preload shots for remaining scenes when user enters "All Scenes" full-animatic mode
+  const loadAllScenesShots = useCallback(async () => {
+    if (loadingAllShotsRef.current || scenes.length === 0) return;
+    const missingScenes = scenes.filter((sc) => !shotsBySceneRef.current[sc.id]);
+    if (missingScenes.length === 0) return;
+
+    loadingAllShotsRef.current = true;
+    try {
+      const batchSize = 6;
+      for (let i = 0; i < missingScenes.length; i += batchSize) {
+        const batch = missingScenes.slice(i, i + batchSize);
+        const results = await Promise.allSettled(
+          batch.map(async (sc) => {
+            const res = await api.scenes.listShots(sc.id);
+            const list = Array.isArray(res?.data)
+              ? [...res.data].sort((a, b) => (a.shot_number ?? 0) - (b.shot_number ?? 0))
+              : [];
+            return { sceneId: sc.id, shots: list };
+          })
+        );
+        const updates: Record<string, Shot[]> = {};
+        for (const r of results) {
+          if (r.status === "fulfilled") {
+            updates[r.value.sceneId] = r.value.shots;
+          }
+        }
+        if (Object.keys(updates).length > 0) {
+          setShotsByScene((prev) => ({ ...prev, ...updates }));
+        }
+      }
+    } finally {
+      loadingAllShotsRef.current = false;
+    }
+  }, [scenes]);
+
+  const handleActiveShotChange = useCallback(
+    (shot: Shot | null) => {
+      setActiveShot(shot);
+      if (shot) {
+        applyShotToMatrix(shot);
+      }
+    },
+    [applyShotToMatrix]
+  );
+
+  const handlePlaybackScopeChange = useCallback((scope: PlaybackScope) => {
+    setPlaybackScope(scope);
+  }, []);
+
+  useEffect(() => {
+    if (playbackScope === "all" && scenes.length > 0) {
+      void loadAllScenesShots();
+    }
+  }, [playbackScope, scenes, loadAllScenesShots]);
+
+  const activeSceneShots = useMemo(
+    () => (activeSceneId ? shotsByScene[activeSceneId] || [] : []),
+    [activeSceneId, shotsByScene]
+  );
 
   const handleUpdateMatrix = (updates: Partial<SelectedMatrixState>) => {
     setSelectedMatrix((prev) => ({ ...prev, ...updates }));
@@ -386,6 +472,10 @@ export default function StudioPage() {
           </div>
         </div>
 
+        <div className="pt-1">
+          <FullMovieExportWidget projectId={projectId} />
+        </div>
+
         {/* =========================================================================
          * NLE 3-Pane Dual-Viewport Studio Grid (Left Nav | Center Stage | Right Inspector)
          * ========================================================================= */}
@@ -426,6 +516,14 @@ export default function StudioPage() {
               previewError={previewError}
               qcStatus={resolvedQcStatus}
               qcScore={resolvedQcScore}
+              scenes={scenes}
+              activeSceneId={activeSceneId}
+              shots={activeSceneShots}
+              shotsByScene={shotsByScene}
+              activeShotId={activeShot?.id ?? null}
+              onSelectScene={(sceneId) => setActiveSceneId(sceneId)}
+              onActiveShotChange={handleActiveShotChange}
+              onPlaybackScopeChange={handlePlaybackScopeChange}
             />
 
             {/* 12-Step Timeline Scrubber */}
@@ -491,6 +589,14 @@ export default function StudioPage() {
               }
             />
           </div>
+        </div>
+
+        {/* Continuous Flow Chain Studio (PRE_SCENE_1 + Worker Pool) */}
+        <div className="mt-6">
+          <ContinuousFlowStudio
+            projectId={projectId}
+            defaultPlacement="PRE_SCENE_1"
+          />
         </div>
 
         {/* Save as Preset Modal */}

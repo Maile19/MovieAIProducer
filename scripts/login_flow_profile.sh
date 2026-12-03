@@ -2,20 +2,20 @@
 set -e
 
 # ==============================================================================
-# Helper Login Profil Google Flow (1 - 6) via noVNC (Port 6080)
+# Helper Login Profil Google Flow (1 - 12) via noVNC (Port 6080)
 # ==============================================================================
 
 if [ -z "$1" ]; then
     echo "============================================================"
-    echo "Penggunaan: $0 <nomor_akun_1_sampai_6>"
-    echo "Contoh    : $0 1"
+    echo "Penggunaan: $0 <nomor_akun_1_sampai_12>"
+    echo "Contoh    : $0 6"
     echo "============================================================"
     exit 1
 fi
 
 ACCOUNT_NUM="$1"
-if ! [[ "$ACCOUNT_NUM" =~ ^[1-6]$ ]]; then
-    echo "Error: Nomor akun harus berupa angka antara 1 sampai 6."
+if ! [[ "$ACCOUNT_NUM" =~ ^([1-9]|1[0-2])$ ]]; then
+    echo "Error: Nomor akun harus berupa angka antara 1 sampai 12."
     exit 1
 fi
 
@@ -82,6 +82,7 @@ WEBSOCKIFY_PID=$!
 
 # Handler Cleanup saat script dihentikan (Ctrl+C atau SIGTERM)
 cleanup() {
+    trap - SIGINT SIGTERM EXIT
     echo ""
     echo "============================================================"
     echo ">> Menerima sinyal keluar, membersihkan sesi login..."
@@ -89,14 +90,14 @@ cleanup() {
     if [ -n "$CHROME_PID" ] && kill -0 "$CHROME_PID" 2>/dev/null; then
         echo ">> Menutup Google Chrome secara graceful agar cookie tersimpan..."
         kill -TERM "$CHROME_PID" 2>/dev/null || true
-        for i in 1 2 3; do
+        for i in 1 2 3 4 5; do
             if ! kill -0 "$CHROME_PID" 2>/dev/null; then
                 break
             fi
             sleep 1
         done
         if kill -0 "$CHROME_PID" 2>/dev/null; then
-            echo ">> Chrome belum berhenti setelah 3 detik, mengirim SIGKILL..."
+            echo ">> Chrome belum berhenti setelah 5 detik, mengirim SIGKILL..."
             kill -9 "$CHROME_PID" 2>/dev/null || true
         fi
     fi
@@ -108,6 +109,63 @@ cleanup() {
     fi
     if [ -n "$FLUXBOX_PID" ] && kill -0 "$FLUXBOX_PID" 2>/dev/null; then
         kill "$FLUXBOX_PID" 2>/dev/null || true
+    fi
+
+    # Sinkronkan status DB hanya jika cookie auth Google terdeteksi setelah login manual
+    DB_FILE="${ROOT_DIR}/data/movieai.db"
+    PY_BIN="${ROOT_DIR}/.venv/bin/python"
+    if [ ! -x "$PY_BIN" ]; then
+        PY_BIN="python3"
+    fi
+    if [ -f "$DB_FILE" ]; then
+        "$PY_BIN" - "$PROFILE_DIR" "$DB_FILE" "$ACCOUNT_NUM" <<'PYEOF' || true
+from datetime import datetime, timezone
+from pathlib import Path
+import sqlite3
+import sys
+
+profile_dir = Path(sys.argv[1])
+db_path = Path(sys.argv[2])
+acc_id = int(sys.argv[3])
+cookies_path = profile_dir / "Default" / "Cookies"
+
+has_auth = False
+if cookies_path.exists() and cookies_path.stat().st_size > 0:
+    try:
+        cconn = sqlite3.connect(f"file:{cookies_path}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = cconn.execute(
+                "SELECT COUNT(*) FROM cookies "
+                "WHERE host_key LIKE '%google%' "
+                "AND name IN ('SID', 'SSID', 'HSID', 'SAPISID', '__Secure-1PSID')"
+            ).fetchone()
+            has_auth = bool(row and row[0] > 0)
+        finally:
+            cconn.close()
+    except Exception:
+        has_auth = False
+
+if has_auth:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    dconn = sqlite3.connect(str(db_path), timeout=10.0)
+    try:
+        dconn.execute("PRAGMA busy_timeout=10000;")
+        cur = dconn.execute(
+            "UPDATE flow_accounts "
+            "SET status = 'active', cooldown_until = NULL, consecutive_failures = 0, last_error = NULL, updated_at = ? "
+            "WHERE id = ? AND status IN ('need_relogin', 'disabled')",
+            (now_iso, acc_id),
+        )
+        dconn.commit()
+        if cur.rowcount > 0:
+            print(f">> Status Akun #{acc_id} di database otomatis diaktifkan ('active').")
+        else:
+            print(f">> Cookie login Google Akun #{acc_id} terverifikasi.")
+    finally:
+        dconn.close()
+else:
+    print(f">> Belum terdeteksi cookie login Google pada Akun #{acc_id}; status tetap 'Needs Login' (dilewati worker).")
+PYEOF
     fi
 
     # Pastikan worker kembali aktif jika service ada

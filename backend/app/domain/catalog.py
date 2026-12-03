@@ -415,3 +415,76 @@ def validate_matrix_code(layer: str, code: str | None) -> str | None:
             f"Invalid {layer} matrix code '{code}'. Expected canonical code ({ordered[0]}..{ordered[-1]})."
         )
     return canonical
+
+# ==========================================
+# SPECIAL GENRES CATALOG (Isolated Training)
+# ==========================================
+SPECIAL_GENRE_CATALOG: list[dict[str, str]] = [
+    {
+        "slug": "roblox_movie",
+        "name": "Roblox Movie",
+        "family": "stylized_3d",
+        "description": "Roblox 3D blocky character aesthetic, stylized plastic/game engine lighting, R6/R15 proportions.",
+        "fallback_directives": "Roblox 3D blocky character aesthetic, stylized plastic/game engine lighting, R6/R15 proportions. Rigid toy-like joint movements and high-key saturation.",
+    },
+    {
+        "slug": "minecraft_movie",
+        "name": "Minecraft Movie",
+        "family": "stylized_3d",
+        "description": "Minecraft voxel 3D world, blocky cubic geometry, cinematic shader lighting.",
+        "fallback_directives": "Minecraft voxel 3D world, blocky cubic geometry, cinematic shader lighting. Raytraced sunlight scattering through cubic terrain and voxel foliage.",
+    },
+    {
+        "slug": "gacha_life_movie",
+        "name": "Gacha Life Movie",
+        "family": "anime_2d",
+        "description": "2D Gacha Life / anime chibi character art style, crisp outlines, vibrant 2D visual-novel/animated framing.",
+        "fallback_directives": "2D Gacha Life / anime chibi character art style, crisp outlines, vibrant 2D visual-novel/animated framing. Exaggerated anime eyes and cell-shaded pastel palette.",
+    },
+]
+
+def get_special_genres() -> list[dict[str, str]]:
+    return SPECIAL_GENRE_CATALOG
+
+
+# ==========================================
+# CINEMATIC TECHNIQUES CATALOG (Stackable Isolated Training)
+# ==========================================
+TECHNIQUE_CATALOG: list[dict[str, Any]] = [
+    {
+        "slug": "continuous_flow",
+        "code": "CONTINUOUS_FLOW",
+        "name": "Continuous Flow",
+        "family": "photorealistic",
+        "stackable": True,
+        "description": (
+            "One-prompt continuous-shot cinematography: unbroken camera movement, seamless long takes, "
+            "and fluid spatial transitions across environments (city flyover -> hotel -> streets -> traffic) "
+            "with zero hard cuts."
+        ),
+        "fallback_directives": (
+            "Continuous single-take camera language, unbroken spatial continuity, zero hard cuts, "
+            "motivated camera momentum, fluid environment-to-environment transitions, steady speed ramps."
+        ),
+    },
+    {
+        "slug": "cold_open",
+        "code": "COLD_OPEN",
+        "name": "Cold Open",
+        "family": "photorealistic",
+        "stackable": True,
+        "description": (
+            "High-retention 2-to-3-minute film opening technique: visual spectacle, immediate audience hook, "
+            "dynamic pacing, and seamless transitions via match cuts, audio bridges, dialogue carry-over, "
+            "and consistent visual motifs."
+        ),
+        "fallback_directives": (
+            "Strong opening audience retention hook, escalating visual spectacle, 2-to-3-minute cold open structure, "
+            "match cuts, audio bridges, dialogue carry-over, and recurring visual motifs."
+        ),
+    },
+]
+
+
+def get_cinematic_techniques() -> list[dict[str, Any]]:
+    return [dict(entry) for entry in TECHNIQUE_CATALOG]

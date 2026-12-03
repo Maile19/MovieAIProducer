@@ -480,6 +480,7 @@ class LivePromptTranspiler:
     async def transpile_with_rag(
         provider_target: str,
         style_code: str = "#Style 01",
+        rag_style_code: str | None = None,
         camera_code: str = "#Cam 01",
         lens_code: str = "#Lens 01",
         comp_code: str = "#Comp 01",
@@ -511,6 +512,7 @@ class LivePromptTranspiler:
         narrative_goal: str = "",
         act_number: int | None = None,
         duration_seconds: float | None = None,
+        technique_slugs: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Compile prompt deterministically then enrich with Dual-RAG (8765 Director + 8766 Screenwriter)."""
         base = LivePromptTranspiler.transpile(
@@ -548,20 +550,23 @@ class LivePromptTranspiler:
 
         beat_parts = [p.strip() for p in (slugline, narrative_goal, action_description, env_dna) if p and p.strip()]
         scene_beat = ". ".join(beat_parts) or f"{style_code} {camera_code} {light_code} cinematic shot"
+        resolved_rag_style = rag_style_code or style_code
 
         rag_result, sw_result = await asyncio.gather(
             DirectorRAGClient.retrieve(
                 scene_beat=scene_beat,
                 genre=genre,
-                style_code=style_code,
+                style_code=resolved_rag_style,
                 engine=provider_target,
                 top_k=top_k,
+                technique_slugs=technique_slugs,
             ),
             ScreenwriterRAGClient.retrieve_scene_craft(
-                style_code=style_code,
+                style_code=resolved_rag_style,
                 act_number=act_number,
                 narrative_goal=scene_beat,
                 top_k=2,
+                technique_slugs=technique_slugs,
             ),
         )
         cues_text, rag_refs = DirectorRAGClient.format_transpile_cues(rag_result, max_shots=top_k)
@@ -591,6 +596,7 @@ class LivePromptTranspiler:
         base["metadata"]["screenwriter_cues"] = sw_cues_text or None
         base["metadata"]["continuity_sources"] = {
             "style_code": style_code,
+            "rag_style_code": resolved_rag_style,
             "style_family": base["metadata"]["style_family"],
             "character_name": character_name or None,
             "state_code": state_code,

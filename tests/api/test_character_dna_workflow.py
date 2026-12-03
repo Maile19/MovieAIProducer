@@ -1180,11 +1180,11 @@ def test_flow_accounts_seeded_and_character_sheet_accepts_google_flow_aliases(
     client: TestClient, auth_headers: dict[str, str]
 ):
     """Verify Flow accounts are auto-seeded globally, FreePortals/render-provider preserves configs, and google_flow/google-flow aliases queue Character Sheet jobs."""
-    # 1. Global /api/flow/accounts must return the 6 seeded accounts
+    # 1. Global /api/flow/accounts must return the 12 seeded accounts
     acc_res = client.get("/api/flow/accounts", headers=auth_headers)
     assert acc_res.status_code == 200, acc_res.text
     accounts = acc_res.json()["accounts"]
-    assert len(accounts) == 6
+    assert len(accounts) == 12
     assert any(a["status"] == "active" for a in accounts)
 
     # 2. Create project + character

@@ -49,3 +49,85 @@ body {
 .crisp-border {
   border: 1px solid #262C36;
 }
+
+/* Hybrid Animatic Ken Burns Camera Motion Keyframes */
+@keyframes kb-dolly-in {
+  0% {
+    transform: scale(1) translate3d(0%, 0%, 0);
+  }
+  100% {
+    transform: scale(1.12) translate3d(0%, -1%, 0);
+  }
+}
+
+@keyframes kb-dolly-out {
+  0% {
+    transform: scale(1.12) translate3d(0%, -1%, 0);
+  }
+  100% {
+    transform: scale(1) translate3d(0%, 0%, 0);
+  }
+}
+
+@keyframes kb-pan-left {
+  0% {
+    transform: scale(1.09) translate3d(2.5%, 0%, 0);
+  }
+  100% {
+    transform: scale(1.09) translate3d(-2.5%, 0%, 0);
+  }
+}
+
+@keyframes kb-pan-right {
+  0% {
+    transform: scale(1.09) translate3d(-2.5%, 0%, 0);
+  }
+  100% {
+    transform: scale(1.09) translate3d(2.5%, 0%, 0);
+  }
+}
+
+@keyframes kb-crane-up {
+  0% {
+    transform: scale(1.09) translate3d(0%, 2.5%, 0);
+  }
+  100% {
+    transform: scale(1.09) translate3d(0%, -2.5%, 0);
+  }
+}
+
+@keyframes kb-crane-down {
+  0% {
+    transform: scale(1.09) translate3d(0%, -2.5%, 0);
+  }
+  100% {
+    transform: scale(1.09) translate3d(0%, 2.5%, 0);
+  }
+}
+
+@keyframes kb-handheld {
+  0% {
+    transform: scale(1.07) translate3d(0%, 0%, 0) rotate(0deg);
+  }
+  25% {
+    transform: scale(1.08) translate3d(-0.8%, 0.5%, 0) rotate(-0.3deg);
+  }
+  50% {
+    transform: scale(1.09) translate3d(0.7%, -0.4%, 0) rotate(0.25deg);
+  }
+  75% {
+    transform: scale(1.08) translate3d(-0.5%, -0.5%, 0) rotate(-0.2deg);
+  }
+  100% {
+    transform: scale(1.07) translate3d(0.4%, 0.3%, 0) rotate(0deg);
+  }
+}
+
+@keyframes kb-subtle {
+  0% {
+    transform: scale(1) translate3d(0%, 0%, 0);
+  }
+  100% {
+    transform: scale(1.07) translate3d(-1%, -0.5%, 0);
+  }
+}

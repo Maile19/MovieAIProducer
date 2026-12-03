@@ -8,6 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.deps import get_session
 from backend.app.domain.catalog import STYLE_CATALOG
+from backend.app.domain.isolated_training_catalog import (
+    effective_project_rag_style,
+    effective_project_rag_techniques,
+)
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine
 from backend.app.domain.transpiler import LivePromptTranspiler
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
@@ -165,6 +169,10 @@ async def transpile_prompt(
         if "style_code" in fields_set
         else (bible_styles.get("master_style_code") or (project.target_style_code if project else None) or payload.style_code)
     )
+    rag_style_code = (
+        style_code if "style_code" in fields_set else effective_project_rag_style(project, bible=bible)
+    )
+    technique_slugs = effective_project_rag_techniques(project, bible=bible)
     style_cat = next((s for s in STYLE_CATALOG if s.get("code") == style_code), None)
     aesthetic_directives = payload.aesthetic_directives or str(
         bible_styles.get("aesthetic_directives") or (style_cat.get("aesthetic_directives") if style_cat else "") or ""
@@ -231,6 +239,7 @@ async def transpile_prompt(
     result = await LivePromptTranspiler.transpile_with_rag(
         provider_target=payload.provider_target,
         style_code=style_code,
+        rag_style_code=rag_style_code,
         camera_code=camera_code,
         lens_code=lens_code,
         comp_code=comp_code,
@@ -261,5 +270,6 @@ async def transpile_prompt(
         narrative_goal=narrative_goal,
         act_number=scene.act_number if scene else None,
         duration_seconds=resolved_duration,
+        technique_slugs=technique_slugs,
     )
     return {"data": result}

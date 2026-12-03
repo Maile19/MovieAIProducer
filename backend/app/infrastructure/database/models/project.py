@@ -38,6 +38,15 @@ class ProjectModel(Base):
         default="16:9",
         nullable=False,
     )
+    special_genre_slug: Mapped[str | None] = mapped_column(
+        String(32),
+        nullable=True,
+    )
+    visual_style_mode: Mapped[str] = mapped_column(
+        String(32),
+        default="hollywood_style",
+        nullable=False,
+    )
     target_style_code: Mapped[str] = mapped_column(
         String(16),
         default="#Style 01",

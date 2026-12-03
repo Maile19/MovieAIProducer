@@ -25,6 +25,11 @@ from pydantic import BaseModel, Field, field_validator
 from backend.app.core.config import get_settings
 from backend.app.domain.catalog import LIGHTING_MATRIX, STYLE_CATALOG, validate_matrix_code
 from backend.app.domain.director_rag import DirectorRAGClient
+from backend.app.domain.isolated_training_catalog import (
+    effective_project_rag_style,
+    effective_project_rag_techniques,
+    normalize_cinematic_techniques,
+)
 from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
 
 logger = logging.getLogger("polya.screenwriter")
@@ -413,6 +418,18 @@ class ProjectNarrativeContext(BaseModel):
     cast_characters: list[dict[str, Any]] = Field(default_factory=list)
     storyboard_scenes: list[dict[str, Any]] = Field(default_factory=list)
     ranked_locations: list[tuple[str, int]] = Field(default_factory=list)
+    cinematic_techniques: list[str] = Field(default_factory=list)
+
+
+def _resolve_technique_slugs(project_context: Any, explicit: Any = None) -> list[str]:
+    """Extract normalized stackable cinematic techniques from explicit args or context."""
+    if explicit is not None:
+        return normalize_cinematic_techniques(explicit)
+    if isinstance(project_context, dict):
+        return normalize_cinematic_techniques(project_context.get("cinematic_techniques"))
+    if project_context is not None:
+        return normalize_cinematic_techniques(getattr(project_context, "cinematic_techniques", None))
+    return []
 
 
 class CharacterStateData(BaseModel):
@@ -507,14 +524,22 @@ def extract_project_narrative_context(
         if k in ("render_pipeline", "film_stock", "anamorphic_squeeze", "aspect_ratio", "halation_level", "color_palette", "lighting_preset", "lens_code")
         and v is not None
     }
-    style_code = (
-        mpb_styles.get("master_style_code")
-        or getattr(project, "target_style_code", None)
-        or "#Style 01"
-    )
+    style_code = effective_project_rag_style(project, bible=bible)
 
-    # Style catalog lookup
-    catalog_entry = next((s for s in STYLE_CATALOG if s.get("code") == style_code), None) or STYLE_CATALOG[0]
+    # Style catalog lookup (special genres keep their isolated namespace but inherit
+    # the closest visual family directives for prompt scaffolding).
+    catalog_entry = next((s for s in STYLE_CATALOG if s.get("code") == style_code), None)
+    if catalog_entry is None:
+        from backend.app.domain.isolated_training_catalog import get_isolated_training_target
+
+        special = get_isolated_training_target(style_code)
+        if special:
+            catalog_entry = next(
+                (s for s in STYLE_CATALOG if s.get("family") == special.get("style_family")),
+                STYLE_CATALOG[0],
+            )
+        else:
+            catalog_entry = STYLE_CATALOG[0]
     style_name = catalog_entry.get("name", "Hollywood Cinematic")
     aesthetic_directives = catalog_entry.get("aesthetic_directives", "")
     color_grade_emulation = catalog_entry.get("color_grade_emulation", "")
@@ -631,6 +656,7 @@ def extract_project_narrative_context(
 
     aspect_ratio = getattr(project, "aspect_ratio", None) or "16:9"
     operational_stage = getattr(project, "operational_stage", 1) or 1
+    cinematic_techniques = effective_project_rag_techniques(project, bible=bible)
 
     return ProjectNarrativeContext(
         project_id=str(getattr(project, "id", "")),
@@ -653,6 +679,7 @@ def extract_project_narrative_context(
         cast_characters=cast_characters,
         storyboard_scenes=storyboard_scenes,
         ranked_locations=ranked_locations,
+        cinematic_techniques=cinematic_techniques,
     )
 
 
@@ -734,7 +761,7 @@ class PolyaScreenwriterEngine:
         settings = get_settings()
         self.base_url = base_url or settings.effective_llm_base_url
         self.api_key = api_key or settings.effective_llm_api_key
-        self.model = model or settings.llm_model
+        self.model = model or getattr(settings, "screenwriter_llm_model", None) or settings.llm_model
         env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS")
         if timeout is not None:
             self.timeout = timeout
@@ -766,18 +793,46 @@ class PolyaScreenwriterEngine:
         }
 
         raw_content = ""
-        try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-                if resp.status_code != 200:
-                    raise RuntimeError(
-                        f"Polya AI LLM returned HTTP {resp.status_code}: {resp.text[:300]}"
+        attempts = 2
+        request_timeout = min(float(self.timeout), 90.0)
+        last_exc: Exception | None = None
+        for attempt in range(1, attempts + 1):
+            try:
+                async with httpx.AsyncClient(timeout=request_timeout) as client:
+                    resp = await client.post(url, headers=headers, json=payload)
+            except (httpx.TimeoutException, httpx.TransportError) as exc:
+                last_exc = exc
+                logger.warning(
+                    "Polya AI completion transport error (attempt %s/%s): %r",
+                    attempt, attempts, exc,
+                )
+                if attempt < attempts:
+                    await asyncio.sleep(2.0)
+                    continue
+                raise RuntimeError(f"Polya AI Screenwriter call failed: {exc}") from exc
+
+            if resp.status_code != 200:
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < attempts:
+                    logger.warning(
+                        "Polya AI LLM transient HTTP %s (attempt %s/%s); retrying.",
+                        resp.status_code, attempt, attempts,
                     )
+                    await asyncio.sleep(2.0)
+                    continue
+                raise RuntimeError(
+                    f"Polya AI LLM returned HTTP {resp.status_code}: {resp.text[:300]}"
+                )
+
+            try:
                 data = resp.json()
                 raw_content = data["choices"][0]["message"]["content"]
-        except Exception as exc:
-            logger.error("Polya AI completion network error: %s", exc)
-            raise RuntimeError(f"Polya AI Screenwriter call failed: {exc}") from exc
+            except Exception as exc:
+                last_exc = exc
+                raise RuntimeError(f"Polya AI Screenwriter call failed: {exc}") from exc
+            break
+
+        if not raw_content and last_exc is not None:
+            raise RuntimeError(f"Polya AI Screenwriter call failed: {last_exc}")
 
         parsed = self._clean_and_parse_json(raw_content)
         if parsed is not None:
@@ -3265,6 +3320,7 @@ Scene Boundaries ({num_acts} Acts):
 {acts_boundary_desc}
 {cold_open_inst}{preset_contract_block}"""
 
+        technique_slugs = _resolve_technique_slugs(project_context, kwargs.get("cinematic_techniques"))
         sw_struct_res, sw_rag_res, sw_voice_res, rag_result = await asyncio.gather(
             ScreenwriterRAGClient.retrieve_structure_rules(
                 style_code=style_code,
@@ -3272,6 +3328,7 @@ Scene Boundaries ({num_acts} Acts):
                 total_scenes=total_scenes,
                 query=f"{film_title} {genre} {film_premise[:220]}".strip(),
                 top_k=4,
+                technique_slugs=technique_slugs,
             ),
             ScreenwriterRAGClient.retrieve_treatment_beats(
                 style_code=style_code,
@@ -3279,6 +3336,7 @@ Scene Boundaries ({num_acts} Acts):
                 genre_tone=genre,
                 premise=film_premise,
                 top_k=4,
+                technique_slugs=technique_slugs,
             ),
             ScreenwriterRAGClient.retrieve_character_voice(
                 style_code=style_code,
@@ -3291,6 +3349,7 @@ Scene Boundaries ({num_acts} Acts):
                 genre=genre,
                 style_code=style_code,
                 top_k=3,
+                technique_slugs=technique_slugs,
             ),
         )
         rag_telemetry = [
@@ -3473,6 +3532,7 @@ Return a strictly valid JSON object matching this schema:
             total_acts=num_acts,
         )
 
+        technique_slugs = _resolve_technique_slugs(project_context)
         sw_rag_res, dir_rag_res = await asyncio.gather(
             ScreenwriterRAGClient.retrieve_treatment_beats(
                 style_code=style_code,
@@ -3480,12 +3540,14 @@ Return a strictly valid JSON object matching this schema:
                 genre_tone=genre,
                 premise=film_premise,
                 top_k=3,
+                technique_slugs=technique_slugs,
             ),
             DirectorRAGClient.retrieve(
                 scene_beat=film_premise,
                 genre=genre,
                 style_code=style_code,
                 top_k=2,
+                technique_slugs=technique_slugs,
             ),
         )
         sw_family = sw_rag_res.get("style_family") or get_style_family(style_code or "")
@@ -3775,6 +3837,7 @@ Return a strictly valid JSON object matching this schema:
         duration_tier = "5s_max14" if scene_duration <= 5.0 else "10s_max28"
         rag_scene_beat = f"{act_title}: {act_goal} {key_beat}".strip() or f"Act {act_number}"
 
+        technique_slugs = _resolve_technique_slugs(project_context, kwargs.get("cinematic_techniques"))
         # Engage ALL 5 Port 8766 capabilities + Port 8765 Director grammar in parallel
         sw_struct_res, sw_act_res, sw_dlg_res, sw_voice_res, rag_act_res = await asyncio.gather(
             ScreenwriterRAGClient.retrieve_structure_rules(
@@ -3783,6 +3846,7 @@ Return a strictly valid JSON object matching this schema:
                 total_scenes=total_scenes,
                 query=rag_scene_beat,
                 top_k=3,
+                technique_slugs=technique_slugs,
             ),
             ScreenwriterRAGClient.retrieve_scene_craft(
                 style_code=rag_style_code,
@@ -3790,12 +3854,14 @@ Return a strictly valid JSON object matching this schema:
                 narrative_goal=rag_scene_beat,
                 duration_tier=duration_tier,
                 top_k=4,
+                technique_slugs=technique_slugs,
             ),
             ScreenwriterRAGClient.retrieve_dialogue_cut(
                 style_code=rag_style_code,
                 max_words=max_words if max_words > 0 else 14,
                 dialogue_text=rag_scene_beat,
                 top_k=3,
+                technique_slugs=technique_slugs,
             ),
             ScreenwriterRAGClient.retrieve_character_voice(
                 style_code=rag_style_code,
@@ -3808,6 +3874,7 @@ Return a strictly valid JSON object matching this schema:
                 genre=rag_genre,
                 style_code=rag_style_code,
                 top_k=4,
+                technique_slugs=technique_slugs,
             ),
         )
         rag_telemetry = [
@@ -4429,8 +4496,10 @@ Return valid JSON in this exact structure:
         adjacent_scenes: dict[str, Any] | None = None,
         act_number: int | None = None,
         speaking_character: str | None = None,
+        cinematic_techniques: list[str] | None = None,
     ) -> dict[str, Any]:
         """Polya AI Director Polish: Dual RAG (8766 + 8765) generating 3 selectable creative takes + backward-compatible suggestions."""
+        technique_slugs = _resolve_technique_slugs(project_context, cinematic_techniques)
         sw_scene_res, sw_dlg_res, dir_res = await asyncio.gather(
             ScreenwriterRAGClient.retrieve_scene_craft(
                 style_code=style_code,
@@ -4438,17 +4507,20 @@ Return valid JSON in this exact structure:
                 narrative_goal=narrative_goal,
                 duration_tier="10s_max28",
                 top_k=2,
+                technique_slugs=technique_slugs,
             ),
             ScreenwriterRAGClient.retrieve_dialogue_cut(
                 style_code=style_code,
                 max_words=28,
                 dialogue_text=dialogue or narrative_goal,
                 top_k=2,
+                technique_slugs=technique_slugs,
             ),
             DirectorRAGClient.retrieve(
                 scene_beat=f"{slugline}: {narrative_goal}",
                 style_code=style_code,
                 top_k=2,
+                technique_slugs=technique_slugs,
             ),
         )
         sw_scene_block = str(sw_scene_res.get("prompt_block") or "").strip()
@@ -4644,6 +4716,7 @@ Return valid JSON in this exact structure:
         voice_dna_profile: str | None = None,
         active_state: dict[str, Any] | str | None = None,
         speaking_character: str | None = None,
+        cinematic_techniques: list[str] | None = None,
     ) -> list[dict[str, Any]]:
         """Co-plan multi-shot coverage (8766 beat/dialogue split + 8765 camera/lens/lighting grammar)."""
         preset_key = coverage_style if coverage_style in COVERAGE_STYLE_PRESETS else "classic_coverage"
@@ -4668,6 +4741,7 @@ Return valid JSON in this exact structure:
             diff = round(safe_target - sum(shot_durations), 1)
             shot_durations[-1] = round(shot_durations[-1] + diff, 1)
 
+        technique_slugs = _resolve_technique_slugs(None, cinematic_techniques)
         sw_res, dir_res = await asyncio.gather(
             ScreenwriterRAGClient.retrieve_scene_craft(
                 style_code=style_code,
@@ -4675,11 +4749,13 @@ Return valid JSON in this exact structure:
                 narrative_goal=f"{narrative_goal} ({preset['label']})",
                 duration_tier="5s_max14" if needed_shots > 1 else "10s_max28",
                 top_k=2,
+                technique_slugs=technique_slugs,
             ),
             DirectorRAGClient.retrieve(
                 scene_beat=f"{preset['label']}: {slugline} — {narrative_goal}",
                 style_code=style_code,
                 top_k=2,
+                technique_slugs=technique_slugs,
             ),
         )
         sw_block = str(sw_res.get("prompt_block") or "").strip()
@@ -4881,6 +4957,7 @@ Return valid JSON in this exact structure:
                 })
 
         # Query Polia AI Director RAG (8765) with graceful fallback
+        technique_slugs = _resolve_technique_slugs(context)
         if include_rag:
             try:
                 rag_result = await DirectorRAGClient.retrieve(
@@ -4888,6 +4965,7 @@ Return valid JSON in this exact structure:
                     style_code=style_code,
                     engine="veo",
                     top_k=3,
+                    technique_slugs=technique_slugs,
                 )
             except Exception as exc:
                 logger.info("director_advisor_rag_fallback: %s", exc)

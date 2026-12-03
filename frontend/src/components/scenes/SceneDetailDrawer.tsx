@@ -35,6 +35,7 @@ import {
 import DialogueCalibrator from "./DialogueCalibrator";
 import ShotListManager, { BatchShotRenderStatus } from "./ShotListManager";
 import QcScorecard from "./QcScorecard";
+import FreeGenerateVideoPortals from "./FreeGenerateVideoPortals";
 import { cn } from "@/lib/utils";
 import {
   copyTextToClipboard,
@@ -1820,7 +1821,7 @@ export default function SceneDetailDrawer({
                       <strong className="text-obsidian-primary">
                         {activeJob?.status === "processing"
                           ? `Sedang Render di Playwright (Akun #${activeJob.account_id || 1})`
-                          : "Menunggu Antrean Worker Pool (Round-Robin 6 Akun)..."}
+                          : "Menunggu Antrean Worker Pool (Round-Robin Akun Aktif)..."}
                       </strong>
                     </>
                   ) : (
@@ -2307,6 +2308,9 @@ export default function SceneDetailDrawer({
             </div>
           )}
         </div>
+
+        {/* Free Generate Video Portals (Global across all scenes in the project) */}
+        {scene.project_id && <FreeGenerateVideoPortals projectId={scene.project_id} />}
 
         {/* Automated QC Scorecard */}
         <QcScorecard sceneId={scene.id} keyframeUrl={previewUrl} />

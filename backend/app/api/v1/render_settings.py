@@ -45,10 +45,15 @@ def get_db():
             apply_to_all_scenes INTEGER NOT NULL DEFAULT 1,
             provider_configs_json TEXT NOT NULL,
             free_portals_json TEXT NOT NULL,
+            video_portals_json TEXT NOT NULL DEFAULT '[]',
             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
     """)
-    conn.commit()
+    try:
+        conn.execute("ALTER TABLE project_render_settings ADD COLUMN video_portals_json TEXT NOT NULL DEFAULT '[]'")
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass  # Column already exists
     return conn
 
 
@@ -276,6 +281,7 @@ class RenderSettingsPayload(BaseModel):
     applyToAllScenes: bool = True
     configs: Dict[str, ProviderConfig]
     freePortals: List[FreePortal] = []
+    videoPortals: List[FreePortal] = []
 
 
 class TestKeyPayload(BaseModel):
@@ -334,13 +340,14 @@ def save_render_settings(project_id: str, payload: RenderSettingsPayload):
     conn.execute(
         """
         INSERT INTO project_render_settings
-            (project_id, active_provider_id, apply_to_all_scenes, provider_configs_json, free_portals_json, updated_at)
-        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            (project_id, active_provider_id, apply_to_all_scenes, provider_configs_json, free_portals_json, video_portals_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(project_id) DO UPDATE SET
             active_provider_id = excluded.active_provider_id,
             apply_to_all_scenes = excluded.apply_to_all_scenes,
             provider_configs_json = excluded.provider_configs_json,
             free_portals_json = excluded.free_portals_json,
+            video_portals_json = excluded.video_portals_json,
             updated_at = CURRENT_TIMESTAMP
         """,
         (
@@ -349,6 +356,7 @@ def save_render_settings(project_id: str, payload: RenderSettingsPayload):
             int(payload.applyToAllScenes),
             json.dumps(merged_configs),
             json.dumps([p.model_dump() for p in payload.freePortals]),
+            json.dumps([p.model_dump() for p in payload.videoPortals]),
         ),
     )
     conn.commit()
@@ -396,6 +404,12 @@ def get_render_settings(project_id: str):
     except Exception:
         free_portals = []
 
+    video_portals: List[Any] = []
+    try:
+        video_portals = json.loads(row["video_portals_json"])
+    except Exception:
+        video_portals = []
+
     return {
         "configured": True,
         "projectId": row["project_id"],
@@ -403,6 +417,7 @@ def get_render_settings(project_id: str):
         "applyToAllScenes": bool(row["apply_to_all_scenes"]),
         "configs": masked_configs,
         "freePortals": free_portals,
+        "videoPortals": video_portals,
         "updatedAt": row["updated_at"],
     }
 

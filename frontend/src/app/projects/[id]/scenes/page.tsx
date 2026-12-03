@@ -7,10 +7,13 @@ import AppShell from "@/components/layout/AppShell";
 import ActFilterBar, { ActFilterType } from "@/components/scenes/ActFilterBar";
 import SceneCard from "@/components/scenes/SceneCard";
 import SceneDetailDrawer from "@/components/scenes/SceneDetailDrawer";
+import FullMovieExportWidget from "@/components/studio/FullMovieExportWidget";
 import BlueprintModal from "@/components/scenes/BlueprintModal";
 import ContinuityAuditPanel from "@/components/scenes/ContinuityAuditPanel";
+import { ContinuousFlowStudio } from "@/components/studio/ContinuousFlowStudio";
 import AIRenderProviderCard from "@/components/AIRenderProviderCard";
-import { api, Project, Scene, ProjectQCSummary, SceneRenderBatchStatus } from "@/lib/api";
+import { api, Project, Scene, ProjectQCSummary, SceneRenderBatchStatus, ProvidersCatalog } from "@/lib/api";
+import { loadSceneRenderConfig, SceneRenderConfig } from "@/lib/videoRenderConfig";
 import {
   Grid,
   Film,
@@ -49,6 +52,10 @@ export default function ScenesStoryboardPage() {
   const [isBatchActionLoading, setIsBatchActionLoading] = useState(false);
   const [batchActionError, setBatchActionError] = useState<string | null>(null);
   const [confirmStartModalOpen, setConfirmStartModalOpen] = useState(false);
+  const [providerCatalog, setProviderCatalog] = useState<ProvidersCatalog | null>(null);
+  const [defaultRenderConfig, setDefaultRenderConfig] = useState<SceneRenderConfig>(() =>
+    loadSceneRenderConfig(projectId)
+  );
   const prevBatchProgressRef = useRef<{
     shots: number;
     scenes: number;
@@ -63,6 +70,21 @@ export default function ScenesStoryboardPage() {
     setSelectedScene((prev) =>
       prev && prev.id === patched.id ? { ...prev, ...patched } : prev
     );
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api.settings
+      .getProviders()
+      .then((catalog) => {
+        if (active) setProviderCatalog(catalog);
+      })
+      .catch(() => {
+        if (active) setProviderCatalog({});
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Load project & scenes
@@ -503,16 +525,29 @@ export default function ScenesStoryboardPage() {
           </div>
         </div>
 
+        <div className="pt-4">
+          <FullMovieExportWidget projectId={projectId} />
+        </div>
+
         {/* =========================================================================
          * AI Render Provider Card (Global Acuan SQLite)
          * ========================================================================= */}
         <AIRenderProviderCard projectId={projectId} />
 
         {showContinuityAudit && (
-          <ContinuityAuditPanel
-            projectId={projectId}
-            onClose={() => setShowContinuityAudit(false)}
-          />
+          <>
+            <div className="mb-4">
+              <ContinuousFlowStudio
+                projectId={projectId}
+                defaultPlacement={selectedScene ? `SCENE_${selectedScene.scene_number}` : "SCENE_1"}
+              />
+            </div>
+
+            <ContinuityAuditPanel
+              projectId={projectId}
+              onClose={() => setShowContinuityAudit(false)}
+            />
+          </>
         )}
 
         {/* =========================================================================
@@ -805,6 +840,11 @@ export default function ScenesStoryboardPage() {
                 onSelect={(s) => setSelectedScene(s)}
                 structureType={structureType}
                 totalActs={totalActs}
+                projectId={projectId}
+                catalog={providerCatalog}
+                defaultConfig={defaultRenderConfig}
+                projectAspectRatio={project?.aspect_ratio}
+                onDefaultsChanged={setDefaultRenderConfig}
               />
             ))}
           </div>

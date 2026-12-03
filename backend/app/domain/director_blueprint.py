@@ -403,6 +403,7 @@ class PolyaDirectorBlueprintEngine:
         auto_split_shots: bool = True,
         style_code: str | None = None,
         legacy_preset_data: dict[str, Any] | None = None,
+        technique_slugs: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Plan full 7-Layer DaVinci Matrix shots for all scenes in an Act via sequence-cluster batches."""
         eff_contract = contract or resolve_blueprint_contract(
@@ -435,6 +436,7 @@ class PolyaDirectorBlueprintEngine:
                 style_code=eff_style,
                 engine="veo",
                 top_k=6,
+                technique_slugs=technique_slugs,
             )
             if isinstance(rag_res.get("telemetry"), dict):
                 rag_telemetry.append({

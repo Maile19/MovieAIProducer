@@ -2012,7 +2012,7 @@ async def suggest_character_state(
 
     result_data = None
     try:
-        engine = PolyaScreenwriterEngine(model=model_choice, timeout=15.0)
+        engine = PolyaScreenwriterEngine(model=model_choice, timeout=90.0)
         result_data = await engine.suggest_character_state(
             project_context=proj_ctx,
             character=char,
@@ -5006,7 +5006,7 @@ async def auto_generate_character_endpoint(
 
     result_data = None
     try:
-        engine = PolyaScreenwriterEngine(model=model_choice, timeout=15.0)
+        engine = PolyaScreenwriterEngine(model=model_choice, timeout=90.0)
         result_data = await engine.auto_generate_character(
             project_context=proj_ctx,
             existing_names=existing_names,

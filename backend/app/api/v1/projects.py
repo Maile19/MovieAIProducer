@@ -11,6 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.domain.isolated_training_catalog import (
+    effective_project_rag_techniques,
+    normalize_cinematic_techniques,
+)
 from backend.app.infrastructure.database.models.auth import ProjectMemberModel, UserModel
 from backend.app.infrastructure.database.models.character import (
     CharacterModel,
@@ -63,6 +67,12 @@ class ProjectCreateRequest(BaseModel):
     slug: str | None = Field(default=None, max_length=255, description="URL-safe slug")
     aspect_ratio: str = Field(default="16:9", description="16:9 or 9:16")
     target_style_code: str = Field(default="#Style 01", description="#Style 01 to #Style 18")
+    special_genre_slug: str | None = Field(default=None, description="Special genre slug")
+    visual_style_mode: str = Field(default="hollywood_style", description="Visual style mode")
+    cinematic_techniques: list[str] | None = Field(
+        default=None,
+        description="Optional stackable cinematic technique slugs (e.g. continuous_flow, cold_open)",
+    )
     settings: dict[str, Any] = Field(default_factory=dict, description="Project settings")
     preset_id: str | None = Field(default=None, description="Optional preset ID or slug to apply")
 
@@ -72,6 +82,7 @@ class ProjectUpdateRequest(BaseModel):
     aspect_ratio: str | None = None
     target_style_code: str | None = None
     status: str | None = None
+    cinematic_techniques: list[str] | None = None
     settings: dict[str, Any] | None = None
     operational_stage: int | None = Field(default=None, ge=1, le=16)
 
@@ -182,6 +193,9 @@ async def list_projects(
                 "status": p.status,
                 "aspect_ratio": p.aspect_ratio,
                 "target_style_code": p.target_style_code,
+                "special_genre_slug": p.special_genre_slug,
+                "visual_style_mode": p.visual_style_mode,
+                "cinematic_techniques": effective_project_rag_techniques(p),
                 "operational_stage": p.operational_stage,
                 "stage_name": STAGE_NAMES.get(p.operational_stage, "Unknown Stage"),
                 "owner_id": str(p.owner_id) if p.owner_id else None,
@@ -246,6 +260,12 @@ async def create_project(
         final_style_code = proj_defaults["target_style_code"]
 
     final_settings = dict(payload.settings or {})
+    if payload.cinematic_techniques is not None:
+        final_settings["cinematic_techniques"] = normalize_cinematic_techniques(payload.cinematic_techniques)
+    elif "cinematic_techniques" in final_settings:
+        final_settings["cinematic_techniques"] = normalize_cinematic_techniques(
+            final_settings.get("cinematic_techniques")
+        )
     if preset_obj:
         final_settings["preset_id"] = str(preset_obj.id)
         final_settings["preset_slug"] = preset_obj.slug
@@ -259,6 +279,8 @@ async def create_project(
         status="PLANNING",
         aspect_ratio=final_aspect_ratio,
         target_style_code=final_style_code,
+        special_genre_slug=payload.special_genre_slug,
+        visual_style_mode=payload.visual_style_mode,
         operational_stage=1,
         owner_id=current_user.id,
         settings=final_settings,
@@ -319,6 +341,9 @@ async def create_project(
             "status": project.status,
             "aspect_ratio": project.aspect_ratio,
             "target_style_code": project.target_style_code,
+            "special_genre_slug": project.special_genre_slug,
+            "visual_style_mode": project.visual_style_mode,
+            "cinematic_techniques": effective_project_rag_techniques(project),
             "operational_stage": project.operational_stage,
             "stage_name": STAGE_NAMES.get(project.operational_stage, "Unknown Stage"),
             "owner_id": str(project.owner_id) if project.owner_id else None,
@@ -404,6 +429,9 @@ async def get_project(
             "status": project.status,
             "aspect_ratio": project.aspect_ratio,
             "target_style_code": project.target_style_code,
+            "special_genre_slug": project.special_genre_slug,
+            "visual_style_mode": project.visual_style_mode,
+            "cinematic_techniques": effective_project_rag_techniques(project, bible=active_bible),
             "operational_stage": current_working_stage,
             "derived_stage": current_working_stage,
             "stage_name": STAGE_NAMES.get(current_working_stage, "Unknown Stage"),
@@ -480,7 +508,24 @@ async def update_project(
         new_settings = copy.deepcopy(payload.settings)
         if "stage_manually_set" in new_settings:
             del new_settings["stage_manually_set"]
+        if payload.cinematic_techniques is not None:
+            new_settings["cinematic_techniques"] = normalize_cinematic_techniques(payload.cinematic_techniques)
+        elif "cinematic_techniques" in new_settings:
+            new_settings["cinematic_techniques"] = normalize_cinematic_techniques(
+                new_settings.get("cinematic_techniques")
+            )
+        elif isinstance(project.settings, dict) and "cinematic_techniques" in project.settings:
+            new_settings["cinematic_techniques"] = normalize_cinematic_techniques(
+                project.settings.get("cinematic_techniques")
+            )
         project.settings = new_settings
+        flag_modified(project, "settings")
+    elif payload.cinematic_techniques is not None:
+        updated_settings = copy.deepcopy(project.settings) if isinstance(project.settings, dict) else {}
+        updated_settings["cinematic_techniques"] = normalize_cinematic_techniques(payload.cinematic_techniques)
+        if "stage_manually_set" in updated_settings:
+            del updated_settings["stage_manually_set"]
+        project.settings = updated_settings
         flag_modified(project, "settings")
     elif isinstance(project.settings, dict) and "stage_manually_set" in project.settings:
         updated_settings = copy.deepcopy(project.settings)
@@ -505,6 +550,9 @@ async def update_project(
             "status": project.status,
             "aspect_ratio": project.aspect_ratio,
             "target_style_code": project.target_style_code,
+            "special_genre_slug": project.special_genre_slug,
+            "visual_style_mode": project.visual_style_mode,
+            "cinematic_techniques": effective_project_rag_techniques(project),
             "operational_stage": project.operational_stage,
             "derived_stage": pipeline_status["header_metrics"]["current_working_stage"],
             "stage_name": STAGE_NAMES.get(project.operational_stage, "Unknown Stage"),

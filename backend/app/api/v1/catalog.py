@@ -42,3 +42,17 @@ async def get_matrix_catalog(
             return {"data": {"speeds": SPEED_MATRIX}}
 
     return {"data": full}
+
+from backend.app.domain.catalog import get_cinematic_techniques, get_special_genres
+
+
+@router.get("/special-genres")
+async def list_special_genres_endpoint():
+    """Retrieve special genres list with their visual descriptions and fallback rules."""
+    return {"data": get_special_genres()}
+
+
+@router.get("/cinematic-techniques")
+async def list_cinematic_techniques_endpoint():
+    """Retrieve stackable cinematic techniques catalog for New Production selection."""
+    return {"data": get_cinematic_techniques()}

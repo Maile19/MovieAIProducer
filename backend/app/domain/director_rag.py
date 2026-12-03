@@ -7,6 +7,7 @@ times out, or has an empty knowledge base.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from typing import Any
@@ -14,7 +15,13 @@ from typing import Any
 import httpx
 
 from backend.app.core.config import get_settings
-from backend.app.domain.catalog import STYLE_CATALOG
+from backend.app.domain.catalog import SPECIAL_GENRE_CATALOG, STYLE_CATALOG
+from backend.app.domain.isolated_training_catalog import (
+    SPECIAL_GENRE_KEYS,
+    get_isolated_training_target,
+    normalize_style_key,
+    resolve_technique_namespaces,
+)
 
 logger = logging.getLogger("polia.director_rag")
 
@@ -104,11 +111,58 @@ def normalize_style_code(value: str | None) -> str | None:
     return _STYLE_NAME_TO_CODE.get(cleaned.lower())
 
 
+_SPECIAL_NAME_TO_KEY: dict[str, str] = {
+    str(entry.get("name") or "").strip().lower(): str(entry["slug"])
+    for entry in SPECIAL_GENRE_CATALOG
+    if entry.get("slug") and entry.get("name")
+}
+
+
+def _resolve_special_namespace(value: str | None) -> str | None:
+    """Resolve a special genre slug/name into its canonical isolated namespace."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    lowered = value.strip().lower()
+    if lowered in SPECIAL_GENRE_KEYS:
+        return lowered
+    if lowered in _SPECIAL_NAME_TO_KEY:
+        return _SPECIAL_NAME_TO_KEY[lowered]
+    key = normalize_style_key(lowered)
+    if key in SPECIAL_GENRE_KEYS:
+        return key
+    compact = lowered.replace(" ", "_").replace("-", "_")
+    if compact in SPECIAL_GENRE_KEYS:
+        return compact
+    if compact in ("roblox", "minecraft", "gacha_life", "gacha"):
+        aliases = {
+            "roblox": "roblox_movie",
+            "minecraft": "minecraft_movie",
+            "gacha_life": "gacha_life_movie",
+            "gacha": "gacha_life_movie",
+        }
+        return aliases[compact]
+    return None
+
+
 def resolve_style_filter(style_code: str | None = None, genre: str | None = None) -> str | None:
-    """Resolve MovieAIProducer style/genre inputs into canonical `#Style 01`..`#Style 18`."""
+    """Resolve MovieAIProducer style/genre inputs into canonical RAG namespaces."""
+    for candidate in (style_code, genre):
+        resolved_key = normalize_style_key(candidate)
+        if resolved_key:
+            target = get_isolated_training_target(resolved_key)
+            if target:
+                return str(target["director_namespace"])
+    explicit_special = _resolve_special_namespace(style_code)
+    if explicit_special:
+        return explicit_special
+
     explicit = normalize_style_code(style_code)
     if explicit:
         return explicit
+
+    genre_special = _resolve_special_namespace(genre)
+    if genre_special:
+        return genre_special
 
     genre_as_style = normalize_style_code(genre)
     if genre_as_style:
@@ -116,6 +170,10 @@ def resolve_style_filter(style_code: str | None = None, genre: str | None = None
 
     if isinstance(genre, str) and genre.strip():
         lowered = genre.strip().lower()
+        if lowered in SPECIAL_GENRE_KEYS:
+            # Return genre verbatim so trainer performs isolated partition query, NOT photorealistic fallback
+            return lowered
+
         if lowered in _LEGACY_GENRE_STYLE_MAP:
             return _LEGACY_GENRE_STYLE_MAP[lowered]
         for part in re.split(r"[/,&|]+", lowered):
@@ -222,6 +280,86 @@ class DirectorRAGClient:
         raw_timeout = settings.polia_rag_timeout_sec if timeout_sec is None else timeout_sec
         self.timeout_sec = max(8.0, float(raw_timeout or 8.0)) if timeout_sec is None else float(raw_timeout)
 
+    async def _fetch_technique_contexts(
+        self,
+        query: str,
+        technique_slugs: Any,
+        headers: dict[str, str],
+    ) -> dict[str, Any]:
+        """Fetch isolated Director knowledge for stackable cinematic techniques."""
+        namespaces = resolve_technique_namespaces(technique_slugs)
+        if not namespaces or not self.enabled:
+            return {
+                "applied_techniques": [],
+                "technique_context": "",
+                "technique_cues": "",
+                "technique_hits": 0,
+                "technique_contexts": [],
+            }
+
+        url = f"{self.base_url}/api/v1/director/knowledge/retrieve"
+
+        async def _query_one(tech_ns: str) -> dict[str, Any] | None:
+            payload = {
+                "namespace": tech_ns,
+                "query": query[:1200],
+                "top_k": 5,
+                "track": "director",
+            }
+            try:
+                async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
+                    resp = await client.post(url, json=payload, headers=headers)
+                    if resp.status_code != 200:
+                        return None
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        return None
+                    items = data.get("items") if isinstance(data.get("items"), list) else []
+                    ctx = str(data.get("director_context") or "").strip()
+                    if not items and not ctx:
+                        return None
+                    return {"namespace": tech_ns, "items": items, "director_context": ctx}
+            except Exception:
+                return None
+
+        results = await asyncio.gather(*(_query_one(ns) for ns in namespaces))
+        blocks: list[str] = []
+        cue_bits: list[str] = []
+        contexts: list[dict[str, Any]] = []
+        total_hits = 0
+
+        for res in results:
+            if not res:
+                continue
+            tech_ns = res["namespace"]
+            target = get_isolated_training_target(tech_ns) or {}
+            label = f"{target.get('name', tech_ns)} ({target.get('code', tech_ns.upper())})"
+            items = res["items"]
+            total_hits += len(items)
+            ctx = res["director_context"]
+            if not ctx and items:
+                ctx = "\n".join(
+                    f"- {str(it.get('title') or tech_ns)}: {str(it.get('content') or '').strip()}"
+                    for it in items[:4]
+                    if isinstance(it, dict) and str(it.get("content") or "").strip()
+                )
+            if ctx:
+                blocks.append(f"[CINEMATIC TECHNIQUE: {label} | namespace={tech_ns}]\n{ctx}")
+            for it in items[:2]:
+                if isinstance(it, dict):
+                    snippet = str(it.get("content") or "").strip()[:140].rstrip(" ,.;")
+                    if snippet:
+                        cue_bits.append(f"{target.get('code', tech_ns)}: {snippet}")
+            contexts.append(res)
+
+        return {
+            "applied_techniques": namespaces,
+            "technique_context": "\n\n".join(blocks),
+            "technique_cues": " | ".join(cue_bits),
+            "technique_hits": total_hits,
+            "technique_contexts": contexts,
+        }
+
     @_InstanceOrClassMethod
     async def retrieve(
         self,
@@ -230,6 +368,7 @@ class DirectorRAGClient:
         engine: str = "veo",
         top_k: int = 4,
         style_code: str | None = None,
+        technique_slugs: list[str] | tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Query `/api/v1/director/retrieve` with 8.0s timeout, 1x retry, and explicit RAG telemetry."""
         if not self.enabled:
@@ -297,30 +436,48 @@ class DirectorRAGClient:
                 logger.warning("Director RAG unexpected error (%s)", type(exc).__name__)
                 break
 
+        tech_data = await self._fetch_technique_contexts(cleaned_beat, technique_slugs, headers)
         elapsed = (time.perf_counter() - t0) * 1000.0
         if not isinstance(data, dict):
-            return empty_rag_result(
+            res = empty_rag_result(
                 status=last_status,
                 error=last_err,
                 style_filter=resolved_style,
                 latency_ms=elapsed,
             )
+            if tech_data["technique_context"]:
+                res["director_context"] = tech_data["technique_context"]
+                res["technique_context"] = tech_data["technique_context"]
+                res["technique_cues"] = tech_data["technique_cues"]
+                res["technique_contexts"] = tech_data["technique_contexts"]
+                res["telemetry"]["applied_techniques"] = tech_data["applied_techniques"]
+                res["telemetry"]["technique_hits"] = tech_data["technique_hits"]
+            return res
 
         shots = data.get("shots") if isinstance(data.get("shots"), list) else []
         grammars = data.get("grammars") if isinstance(data.get("grammars"), list) else []
         total_hits = len(shots) + len(grammars)
+        base_context = str(data.get("director_context") or "").strip()
+        combined_context = "\n\n".join(
+            part for part in (base_context, tech_data["technique_context"]) if part
+        )
         return {
-            "director_context": str(data.get("director_context") or ""),
+            "director_context": combined_context,
             "shots": shots,
             "grammars": grammars,
+            "technique_context": tech_data["technique_context"],
+            "technique_cues": tech_data["technique_cues"],
+            "technique_contexts": tech_data["technique_contexts"],
             "telemetry": {
                 "service": "director_8765",
                 "endpoint": "/api/v1/director/retrieve",
-                "status": "ok" if total_hits > 0 else "empty",
+                "status": "ok" if (total_hits > 0 or tech_data["technique_hits"] > 0) else "empty",
                 "shots_hits": len(shots),
                 "grammars_hits": len(grammars),
                 "hits": total_hits,
                 "style_filter": resolved_style,
+                "applied_techniques": tech_data["applied_techniques"],
+                "technique_hits": tech_data["technique_hits"],
                 "unfiltered_fallback": used_unfiltered_fallback,
                 "error": None,
                 "latency_ms": round(elapsed, 2),
@@ -331,64 +488,80 @@ class DirectorRAGClient:
     def format_treatment_grammar(rag_result: dict[str, Any]) -> str:
         """Format retrieved Sequence Grammar for Master Treatment prompts."""
         grammars = rag_result.get("grammars") or []
-        if not grammars:
+        technique_context = str(rag_result.get("technique_context") or "").strip()
+        if not grammars and not technique_context:
             return ""
 
-        g = grammars[0]
-        lines = ["DIRECTOR KNOWLEDGE BASE REFERENCE (Optional Cinematography Inspiration):"]
-        if g.get("title"):
-            lines.append(f"- Reference Sequence: {g['title']}")
-        if g.get("director_master_rule"):
-            lines.append(f"- Director Master Rule: {g['director_master_rule']}")
-        if g.get("pacing_curve"):
-            lines.append(f"- Pacing Curve: {g['pacing_curve']}")
+        lines: list[str] = []
+        if grammars:
+            g = grammars[0]
+            lines.append("DIRECTOR KNOWLEDGE BASE REFERENCE (Optional Cinematography Inspiration):")
+            if g.get("title"):
+                lines.append(f"- Reference Sequence: {g['title']}")
+            if g.get("director_master_rule"):
+                lines.append(f"- Director Master Rule: {g['director_master_rule']}")
+            if g.get("pacing_curve"):
+                lines.append(f"- Pacing Curve: {g['pacing_curve']}")
 
-        mini_arcs = g.get("dramatic_mini_arcs") or []
-        if isinstance(mini_arcs, list) and mini_arcs:
-            arc_bits = []
-            for arc in mini_arcs[:3]:
-                if isinstance(arc, dict):
-                    br = arc.get("beat_range", "")
-                    intent = arc.get("narrative_intent", "")
-                    strat = arc.get("visual_strategy", "")
-                    arc_bits.append(f"Beats {br} ({intent}: {strat})".strip())
-            if arc_bits:
-                lines.append(f"- Dramatic Mini-Arcs: {'; '.join(arc_bits)}")
+            mini_arcs = g.get("dramatic_mini_arcs") or []
+            if isinstance(mini_arcs, list) and mini_arcs:
+                arc_bits = []
+                for arc in mini_arcs[:3]:
+                    if isinstance(arc, dict):
+                        br = arc.get("beat_range", "")
+                        intent = arc.get("narrative_intent", "")
+                        strat = arc.get("visual_strategy", "")
+                        arc_bits.append(f"Beats {br} ({intent}: {strat})".strip())
+                if arc_bits:
+                    lines.append(f"- Dramatic Mini-Arcs: {'; '.join(arc_bits)}")
+            if len(lines) == 1:
+                lines.clear()
 
-        return "\n".join(lines) if len(lines) > 1 else ""
+        if technique_context:
+            lines.append(technique_context)
+
+        return "\n\n".join(lines) if lines else ""
 
     @staticmethod
     def format_act_context(rag_result: dict[str, Any]) -> str:
         """Format retrieved directing grammar/context for Act scene chunk prompts."""
         grammars = rag_result.get("grammars") or []
         shots = rag_result.get("shots") or []
-        if not grammars and not shots:
+        technique_context = str(rag_result.get("technique_context") or "").strip()
+        if not grammars and not shots and not technique_context:
             return ""
 
-        lines = ["DIRECTOR DIRECTING REFERENCE (Adapt pacing & camera flow when helpful):"]
-        if grammars:
-            g = grammars[0]
-            for label, key in (
-                ("Pacing Curve", "pacing_curve"),
-                ("Lens Progression", "lens_progression"),
-                ("Lighting Evolution", "lighting_evolution"),
-                ("Audio Bridge Strategy", "audio_bridge_strategy"),
-            ):
-                val = g.get(key)
-                if val:
-                    lines.append(f"- {label}: {val}")
-        elif shots:
-            for s in shots[:2]:
-                mc = s.get("matrix_codes") or {}
-                codes = " ".join(
-                    str(mc.get(k))
-                    for k in ("camera_code", "lens_code", "light_code", "speed_code")
-                    if mc.get(k)
-                )
-                if codes:
-                    lines.append(f"- Reference Beat ({s.get('shot_id', 'shot')}): {codes}")
+        lines: list[str] = []
+        if grammars or shots:
+            lines.append("DIRECTOR DIRECTING REFERENCE (Adapt pacing & camera flow when helpful):")
+            if grammars:
+                g = grammars[0]
+                for label, key in (
+                    ("Pacing Curve", "pacing_curve"),
+                    ("Lens Progression", "lens_progression"),
+                    ("Lighting Evolution", "lighting_evolution"),
+                    ("Audio Bridge Strategy", "audio_bridge_strategy"),
+                ):
+                    val = g.get(key)
+                    if val:
+                        lines.append(f"- {label}: {val}")
+            elif shots:
+                for s in shots[:2]:
+                    mc = s.get("matrix_codes") or {}
+                    codes = " ".join(
+                        str(mc.get(k))
+                        for k in ("camera_code", "lens_code", "light_code", "speed_code")
+                        if mc.get(k)
+                    )
+                    if codes:
+                        lines.append(f"- Reference Beat ({s.get('shot_id', 'shot')}): {codes}")
+            if len(lines) == 1:
+                lines.clear()
 
-        return "\n".join(lines) if len(lines) > 1 else ""
+        if technique_context:
+            lines.append(technique_context)
+
+        return "\n\n".join(lines) if lines else ""
 
     @staticmethod
     def format_transpile_cues(
@@ -397,7 +570,8 @@ class DirectorRAGClient:
     ) -> tuple[str, list[dict[str, Any]]]:
         """Extract compact cinematography cues and lightweight metadata from shot matches."""
         shots = (rag_result.get("shots") or [])[:max_shots]
-        if not shots:
+        technique_cues = str(rag_result.get("technique_cues") or "").strip()
+        if not shots and not technique_cues:
             return "", []
 
         cue_snippets: list[str] = []
@@ -417,6 +591,9 @@ class DirectorRAGClient:
             if pos:
                 trimmed = pos[:180].rstrip(" ,.;")
                 cue_snippets.append(trimmed)
+
+        if technique_cues:
+            cue_snippets.append(technique_cues[:240].rstrip(" ,.;"))
 
         cues_text = " | ".join(cue_snippets) if cue_snippets else ""
         return cues_text, refs
