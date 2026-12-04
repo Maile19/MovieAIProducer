@@ -11,6 +11,7 @@ from sqlalchemy import text
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from backend.app.api.deps import delete_session_cookie
+from backend.app.domain.common.exceptions import DomainException
 from backend.app.api.flow import router as flow_router
 from backend.app.api.health import router as health_router
 from backend.app.api.v1 import v1_router
@@ -411,6 +412,47 @@ def create_app() -> FastAPI:
         if exc.status_code == 401:
             delete_session_cookie(response, settings)
 
+        return response
+
+    @app.exception_handler(DomainException)
+    async def domain_exception_handler(
+        request: Request,
+        exc: DomainException,
+    ):
+        """Map domain failures to CDA-0005 HTTP statuses.
+
+        Domain rejections are expected business outcomes (4xx), not crashes.
+        Provider failures become 502 so callers can retry elsewhere.
+        """
+        status_map = {
+            "authn": 401,
+            "authz": 403,
+            "resource": 404,
+            "conflict": 409,
+            "provider": 502,
+            "tech_infra": 503,
+            "validation": 422,
+            "business_rule": 422,
+            "quality_production": 422,
+            "internal_app": 500,
+        }
+        status_code = status_map.get(exc.category, 422)
+        request_id = getattr(request.state, "request_id", None)
+        headers = {"X-Request-ID": request_id} if request_id else {}
+        content = {
+            "error": {
+                "code": exc.code,
+                "message": exc.message,
+                "request_id": request_id,
+                "category": exc.category,
+                "details": exc.details,
+            }
+        }
+        response = JSONResponse(
+            status_code=status_code, content=content, headers=headers
+        )
+        if status_code == 401:
+            delete_session_cookie(response, settings)
         return response
 
     @app.exception_handler(Exception)

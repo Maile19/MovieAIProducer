@@ -57,3 +57,19 @@ class UnitOfWork(Protocol):
     async def rollback(self) -> None:
         """Roll back all pending changes within this unit of work."""
         ...
+
+@runtime_checkable
+class Transactor(Protocol):
+    """Port interface for explicit commit/rollback on a unit of work.
+
+    Used by use cases that own a single aggregate transaction without a full
+    Unit of Work (e.g. the Creative Brief update).
+    """
+
+    async def commit(self) -> None:
+        """Persist all pending changes."""
+        ...
+
+    async def rollback(self) -> None:
+        """Discard all pending changes."""
+        ...

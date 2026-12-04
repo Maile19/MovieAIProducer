@@ -5,7 +5,7 @@ from typing import Any
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import case, delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -27,6 +27,19 @@ from backend.app.infrastructure.database.models.project import (
     ProjectModel,
 )
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
+from backend.app.application.project.creative_brief_use_case import (
+    CreativeBriefUpdateCommand,
+    UpdateProjectCreativeBriefUseCase,
+)
+from backend.app.application.project.dashboard import ProjectDashboardService
+from backend.app.domain.common.constants import VALID_ASPECT_RATIOS
+from backend.app.infrastructure.database.dashboard_data_source import (
+    SqlAlchemyDashboardDataSource,
+)
+from backend.app.infrastructure.database.project_repository import (
+    SqlAlchemyProjectRepository,
+)
+from backend.app.infrastructure.database.transactor import SqlSessionTransactor
 from backend.app.services.pipeline_status import (
     apply_gate_signoff,
     compute_project_pipeline_status,
@@ -34,24 +47,7 @@ from backend.app.services.pipeline_status import (
 
 router = APIRouter(prefix="/projects", tags=["Projects"])
 
-STAGE_NAMES: dict[int, str] = {
-    1: "Concept & Logline Specification",
-    2: "Genre & Visual Style Catalog (#Style)",
-    3: "4-Act Storyboard & 50-Scene Blueprint",
-    4: "Character Profile & Voice DNA",
-    5: "Dynamic Character Evolution Matrix (#State)",
-    6: "Environment Bible & Hero Prop Continuity",
-    7: "Dialogue Pacing & Audio Bridge Calibration",
-    8: "Cinematography Optics & Framing Matrix (#Cam, #Lens, #Comp)",
-    9: "Cinematic Lighting & Performance Matrix (#Light, #Act)",
-    10: "Prompt Transpilation & Compiler Freeze",
-    11: "Generative Video & Audio Inference Execution",
-    12: "Automated Biometric & Aesthetic QC Audit",
-    13: "Timeline Multi-Track Assembly (NLE)",
-    14: "Cinematic Color Timing & Film Emulation",
-    15: "Soundtrack & Foley Acoustic Mastering",
-    16: "Final Showrunner Master Cut Delivery",
-}
+from backend.app.domain.stages import STAGE_NAMES
 
 
 def slugify(text: str) -> str:
@@ -725,3 +721,92 @@ async def process_stage_gate(
             "updated_at": project.updated_at.isoformat(),
         }
     }
+
+class CreativeBriefUpdateRequest(BaseModel):
+    """Payload for ``PATCH /projects/{id}``.
+
+    ``creative_brief`` may be an object (attach/replace) or ``null`` (clear).
+    Omitting the key entirely is distinct from sending ``null``: omitting both
+    fields is rejected by :meth:`_validate_payload`.
+    """
+
+    creative_brief: dict[str, Any] | None = Field(
+        default=None,
+        description="Full creative brief. Send null to clear it.",
+    )
+    aspect_ratio: str | None = Field(
+        default=None,
+        max_length=16,
+        description="Target aspect ratio. Must agree with creative_brief when both are sent.",
+    )
+
+    @model_validator(mode="after")
+    def _validate_payload(self) -> "CreativeBriefUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError(
+                "Provide creative_brief and/or aspect_ratio."
+            )
+        if (
+            self.aspect_ratio is not None
+            and self.aspect_ratio not in VALID_ASPECT_RATIOS
+        ):
+            raise ValueError(
+                "Invalid aspect_ratio. Expected one of: "
+                + ", ".join(sorted(VALID_ASPECT_RATIOS))
+            )
+        return self
+
+
+@router.patch("/{project_id}", status_code=status.HTTP_200_OK)
+async def update_project_creative_brief(
+    project_id: str,
+    payload: CreativeBriefUpdateRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Attach, replace or clear a project's Creative Brief.
+
+    The Project aggregate owns the aspect-ratio invariant, so a conflicting
+    brief/ratio pair is rejected with a 422 ``CREATIVE_BRIEF_ASPECT_MISMATCH``
+    before any write is committed.
+    """
+    project_model = await verify_project_access(
+        project_id, current_user, session, require_manage=True
+    )
+
+    fields = payload.model_fields_set
+    clear_brief = "creative_brief" in fields and payload.creative_brief is None
+
+    command = CreativeBriefUpdateCommand(
+        project_id=project_model.id,
+        creative_brief=payload.creative_brief,
+        aspect_ratio=payload.aspect_ratio,
+        clear_brief=clear_brief,
+    )
+    use_case = UpdateProjectCreativeBriefUseCase(
+        SqlAlchemyProjectRepository(session),
+        SqlSessionTransactor(session),
+    )
+    project = await use_case.execute(command)
+    return {"data": project.to_dict()}
+
+
+@router.get("/{project_id}/dashboard", status_code=status.HTTP_200_OK)
+async def get_project_dashboard(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Studio dashboard read model for a project.
+
+    Aggregates scene, shot, character, QC, asset and job counts and derives
+    completion percentages. Read-only: no aggregate is mutated.
+    """
+    project_model = await verify_project_access(
+        project_id, current_user, session, require_manage=False
+    )
+    data_source = SqlAlchemyDashboardDataSource(session)
+    dashboard = await ProjectDashboardService(data_source).get_dashboard(
+        project_model.id
+    )
+    return {"data": dashboard.to_dict()}
