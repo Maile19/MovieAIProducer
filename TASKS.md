@@ -73,7 +73,7 @@ _Alignment: Hollywood Operational Stage 01 (Creative Brief & Film Strategy)_
   - _Implementation:_ `backend/app/domain/creative_brief.py` (`CreativeBrief`, `EmotionalArc`, `from_dict`/`to_dict`), shared limits in `backend/app/domain/common/constants.py`. Integrated with TASK-008 via `Project.set_creative_brief/clear_creative_brief/creative_brief` and `persist_settings`; aspect-ratio mismatch rejected with `CREATIVE_BRIEF_ASPECT_MISMATCH`.
   - _Persistence:_ brief is stored in the existing `projects.settings` JSON under the reserved `creative_brief` key — no migration; legacy rows load with `creative_brief=None` (or hydrate if the key is already present).
   - _Verification:_ 34 passed — `uv run pytest tests/domain/test_creative_brief.py` (7 repository tests in `tests/infrastructure/test_creative_brief_repository.py`).
-- [ ] **TASK-010: Project Studio Dashboard Services**
+- [x] **TASK-010: Project Studio Dashboard Services**
   - _Scope:_ Implement read-model aggregator providing real-time production statistics and completion percentages.
   - _Verification:_ `uv run pytest tests/application/test_dashboard_service.py`
 
@@ -82,6 +82,42 @@ _Alignment: Hollywood Operational Stage 01 (Creative Brief & Film Strategy)_
 ### PHASE 3: STORY ARCHITECTURE & SCREENPLAY ENGINE (P0) — PLANNED
 
 _Alignment: Hollywood Operational Stages 02–04 (Story Architecture & Script Breakdown)_
+
+**TASK-010 — Implementation & Evidence**
+
+_Scope:_ Studio Dashboard read-model service + `PATCH /projects/{id}` wiring (brief set/update/clear + aspect-ratio coordination). Domain purity preserved; schema & router stay thin.
+
+_New files_
+- `backend/app/application/project/dashboard.py` — `DashboardSnapshot`, `DashboardDataSource` port, `compute_completion`, `ProjectDashboardService`, `ProjectDashboard.to_dict()`. Completion = mean of workstreams that have data (stage_gates 16, story_scenes, shot_shots, qc_pass_rate, production_jobs); empty workstreams are excluded, never invented as 100%.
+- `backend/app/application/project/creative_brief_use_case.py` — `CreativeBriefUpdateCommand` + `UpdateProjectCreativeBriefUseCase`: set/replace, clear (`clear_brief`), ratio-only, ratio+brief (must agree), not found, empty payload, set+clear conflict.
+- `backend/app/infrastructure/database/dashboard_data_source.py` — aggregate counts (scenes/shots incl. completed, characters face/voice, QC passed, assets, jobs completed, approved gate signoffs, acts).
+- `backend/app/infrastructure/database/transactor.py` — `SqlSessionTransactor` (commit/rollback on the request session).
+- `backend/app/domain/stages.py` — canonical `STAGE_NAMES` shared by API + dashboard (previously duplicated in the API module).
+- `tests/application/test_dashboard_service.py` — completion math (empty, exclusion of empty workstreams, 100%, blueprint cap), dashboard assembly/not-found, use-case set/clear/align/conflict/not-found/empty-payload.
+- `tests/api/test_project_patch_dashboard.py` — set, replace, ratio-only, ratio+brief consistent, clear-null, clear+ratio, mismatch 422, contradictory 422, empty payload 422, invalid ratio 422, unknown project 404 (both routes), 401 auth, dashboard zeroed metrics.
+
+_Modified_
+- `backend/app/api/v1/projects.py` — `CreativeBriefUpdateRequest` (`creative_brief` object or `null`; omitting both fields is a 422) + `PATCH /projects/{project_id}` (manage access) and `GET /projects/{project_id}/dashboard` (read access). Router delegates to the use case/service only.
+- `backend/app/main.py` — `DomainException` handler mapping CDA-0005 categories to HTTP: authn 401, authz 403, resource 404, conflict 409, provider 502, tech_infra 503, validation/business_rule/quality_production 422, internal_app 500; response uses the existing `{"error": {"code", "message", "request_id", "category", "details"}}` envelope.
+- `backend/app/application/common/ports.py` — `Transactor` port.
+- `backend/app/domain/project.py`, `backend/app/domain/creative_brief.py`, `tests/domain/test_creative_brief.py`, `tests/infrastructure/test_creative_brief_repository.py` — immutability + `change_aspect_ratio` guard from the hardening step (separate commit).
+
+_Behaviour_ (`PATCH /projects/{id}`)
+- `{"creative_brief": {...}}` → attach/replace; brief ratio must equal the project ratio else `CREATIVE_BRIEF_ASPECT_MISMATCH` (422).
+- `{"aspect_ratio": "9:16"}` → allowed only when no mismatched brief is attached; otherwise 422 `CREATIVE_BRIEF_ASPECT_MISMATCH`.
+- `{"aspect_ratio": "9:16", "creative_brief": {...9:16...}}` → atomic align + replace in one transaction.
+- `{"creative_brief": null}` → clear only; `{"creative_brief": null, "aspect_ratio": "1:1"}` → clear + change atomically.
+- `{}` → 422; invalid ratio → 422; unknown project → 404; unauthenticated → 401; non-member → 404 (existing access rule); non-manager member → 403 (existing access rule).
+
+_Error mapping (HTTP)_
+- 401 `DomainException(authn)` / missing session · 403 `authz` · 404 `resource` (`PROJECT_NOT_FOUND`, unknown project) · 409 `conflict` (`PROJECT_CONFLICTING_BRIEF_OPERATIONS`) · 422 `business_rule` (`PROJECT_EMPTY_PAYLOAD`, `CREATIVE_BRIEF_INVALID_FIELD`, `CREATIVE_BRIEF_ASPECT_MISMATCH`) · 502 `provider`.
+
+_Verification_
+- `uv run pytest tests/api/test_project_patch_dashboard.py tests/application/test_dashboard_service.py` → `27 passed`.
+- `uv run pytest -q --no-header -p no:warnings --ignore=tests/api/test_parallel_flow_scene_batches.py` → `429 passed`.
+- `uv run pytest tests/api/test_parallel_flow_scene_batches.py` (isolated) → `9 passed` (collection flake in that untouched file when run inside the full run; passes standalone and passed in an earlier full run).
+- Totals: 438 collected tests, 0 failures, 0 regressions (baseline before this batch: 394).
+- `ruff` is not installed in this environment (`.venv/bin/ruff` absent), so lint/format could not be re-run locally.
 
 - [ ] **TASK-011: 4-Act Story Curve Generator**
   - _Scope:_ Build narrative generator dividing project into 4 standard acts with inciting incidents, midpoints, and climaxes.
