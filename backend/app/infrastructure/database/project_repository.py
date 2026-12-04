@@ -74,7 +74,7 @@ class SqlAlchemyProjectRepository(
             target_style_code=entity.target_style_code,
             operational_stage=entity.operational_stage,
             owner_id=entity.owner_id,
-            settings=entity.settings,
+            settings=entity.persist_settings(),
             created_at=entity.created_at,
             updated_at=entity.updated_at,
         )
@@ -90,7 +90,7 @@ class SqlAlchemyProjectRepository(
         model.target_style_code = entity.target_style_code
         model.operational_stage = entity.operational_stage
         model.owner_id = entity.owner_id
-        model.settings = entity.settings
+        model.settings = entity.persist_settings()
         model.updated_at = entity.updated_at
 
     # -- translation helpers ------------------------------------------------

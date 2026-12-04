@@ -28,18 +28,20 @@ from enum import Enum
 from typing import Any
 from uuid import UUID
 
+from backend.app.domain.common.constants import (
+    MAX_OPERATIONAL_STAGE,
+    MAX_SLUG_LENGTH,
+    MAX_TITLE_LENGTH,
+    MIN_OPERATIONAL_STAGE,
+    VALID_ASPECT_RATIOS,
+)
 from backend.app.domain.common.entity import Entity
 from backend.app.domain.common.exceptions import (
     BusinessRuleValidationException,
     ConflictException,
 )
 from backend.app.domain.common.repository import BaseRepository
-
-VALID_ASPECT_RATIOS = frozenset({"16:9", "9:16", "1:1", "2.39:1"})
-MAX_TITLE_LENGTH = 255
-MAX_SLUG_LENGTH = 255
-MIN_OPERATIONAL_STAGE = 1
-MAX_OPERATIONAL_STAGE = 16
+from backend.app.domain.creative_brief import CreativeBrief
 
 
 class ProjectStatus(str, Enum):
@@ -153,6 +155,7 @@ class Project(Entity):
         operational_stage: int = MIN_OPERATIONAL_STAGE,
         owner_id: UUID | None = None,
         settings: dict[str, Any] | None = None,
+        creative_brief: CreativeBrief | None = None,
         id_: UUID | None = None,
         created_at=None,
         updated_at=None,
@@ -173,7 +176,23 @@ class Project(Entity):
         )
         self._operational_stage = self._validate_stage(operational_stage)
         self._owner_id = owner_id
-        self._settings = dict(settings or {})
+
+        # The brief lives in settings under a reserved key when read from the
+        # database, so a single JSON column suffices and legacy rows without the
+        # key simply map to None.
+        merged_settings = dict(settings or {})
+        if creative_brief is None and "creative_brief" in merged_settings:
+            creative_brief = CreativeBrief.from_dict(
+                merged_settings.pop("creative_brief")
+            )
+        elif creative_brief is not None and "creative_brief" in merged_settings:
+            raise BusinessRuleValidationException(
+                "creative_brief supplied both explicitly and inside settings.",
+                code="CREATIVE_BRIEF_CONFLICT",
+                details={"field": "creative_brief"},
+            )
+        self._creative_brief = creative_brief
+        self._settings = merged_settings
 
     # -- construction -------------------------------------------------------
 
@@ -190,6 +209,7 @@ class Project(Entity):
         target_style_code: str = "#Style 01",
         operational_stage: int = MIN_OPERATIONAL_STAGE,
         settings: dict[str, Any] | None = None,
+        creative_brief: CreativeBrief | None = None,
     ) -> "Project":
         """Create a project in its initial Draft state."""
         return cls(
@@ -203,6 +223,7 @@ class Project(Entity):
             target_style_code=target_style_code,
             operational_stage=operational_stage,
             settings=settings,
+            creative_brief=creative_brief,
         )
 
     # -- validation helpers -------------------------------------------------
@@ -368,8 +389,57 @@ class Project(Entity):
 
     @property
     def settings(self) -> dict[str, Any]:
-        """Return a defensive copy of the aggregate's settings bag."""
+        """Return a defensive copy of the aggregate's settings bag.
+
+        The reserved ``creative_brief`` key is excluded here because the brief
+        has its own typed property; ``persist_settings`` is the single place
+        that writes it back for persistence.
+        """
         return dict(self._settings)
+
+    @property
+    def creative_brief(self) -> CreativeBrief | None:
+        """The project's creative brief, or None when unset."""
+        return self._creative_brief
+
+    def set_creative_brief(self, brief: CreativeBrief) -> CreativeBrief:
+        """Attach a creative brief, enforcing aspect-ratio compatibility.
+
+        The brief is a strategic constraint, so a mismatch with the project's
+        locked aspect ratio is a business-rule violation rather than a silent
+        co-existence.
+        """
+        if not isinstance(brief, CreativeBrief):
+            raise BusinessRuleValidationException(
+                "brief must be a CreativeBrief instance.",
+                code="CREATIVE_BRIEF_INVALID_FIELD",
+                details={"field": "creative_brief"},
+            )
+        if brief.aspect_ratio != self._aspect_ratio:
+            raise BusinessRuleValidationException(
+                f"Creative brief aspect ratio {brief.aspect_ratio!r} does not "
+                f"match project aspect ratio {self._aspect_ratio!r}.",
+                code="CREATIVE_BRIEF_ASPECT_MISMATCH",
+                details={
+                    "brief": brief.aspect_ratio,
+                    "project": self._aspect_ratio,
+                },
+            )
+        self._creative_brief = brief
+        self.touch()
+        return brief
+
+    def clear_creative_brief(self) -> None:
+        """Remove the creative brief, if any."""
+        self._creative_brief = None
+        self.touch()
+
+    def persist_settings(self) -> dict[str, Any]:
+        """Settings plus the serialized brief, for a single JSON column."""
+        data = dict(self._settings)
+        if self._creative_brief is not None:
+            data["creative_brief"] = self._creative_brief.to_dict()
+        return data
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize the aggregate for read models and API responses."""
@@ -385,6 +455,9 @@ class Project(Entity):
             "target_style_code": self.target_style_code,
             "operational_stage": self.operational_stage,
             "owner_id": str(self.owner_id) if self.owner_id else None,
+            "creative_brief": (
+                self._creative_brief.to_dict() if self._creative_brief else None
+            ),
             "settings": self.settings,
             "created_at": self.created_at.isoformat(),
             "updated_at": self.updated_at.isoformat(),
