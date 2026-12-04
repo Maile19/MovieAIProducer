@@ -253,3 +253,64 @@ async def test_brief_with_mismatched_ratio_is_not_attached_silently(session_fact
         loaded.set_creative_brief(loaded.creative_brief)  # type: ignore[arg-type]
     assert exc.value.code == "CREATIVE_BRIEF_ASPECT_MISMATCH"
 
+
+
+async def _seed_project_with_brief(session_factory) -> Project:
+    project = await _seed_project(session_factory)
+    project.set_creative_brief(CreativeBrief.from_dict(BRIEF_16x9))
+    async with session_factory() as session:
+        await get_project_repository(session).save(project)
+        await session.commit()
+    return project
+
+
+async def test_change_aspect_ratio_aligns_brief_and_persists(session_factory):
+    project = await _seed_project_with_brief(session_factory)
+
+    async with session_factory() as session:
+        repo = get_project_repository(session)
+        loaded = await repo.get_by_id(project.id)
+        assert loaded is not None
+        loaded.change_aspect_ratio("9:16", align_brief=True)
+        await repo.save(loaded)
+        await session.commit()
+
+    loaded = await _load(session_factory, project.id)
+    assert loaded.aspect_ratio == "9:16"
+    assert loaded.creative_brief is not None
+    assert loaded.creative_brief.aspect_ratio == "9:16"
+    assert loaded.creative_brief.genre == "Sci-Fi"
+
+
+async def test_change_aspect_ratio_clears_brief_and_persists(session_factory):
+    project = await _seed_project_with_brief(session_factory)
+
+    async with session_factory() as session:
+        repo = get_project_repository(session)
+        loaded = await repo.get_by_id(project.id)
+        assert loaded is not None
+        loaded.change_aspect_ratio("9:16", clear_brief=True)
+        await repo.save(loaded)
+        await session.commit()
+
+    loaded = await _load(session_factory, project.id)
+    assert loaded.aspect_ratio == "9:16"
+    assert loaded.creative_brief is None
+    assert "creative_brief" not in loaded.persist_settings()
+
+
+async def test_aspect_ratio_conflict_is_not_persisted(session_factory):
+    project = await _seed_project_with_brief(session_factory)
+
+    async with session_factory() as session:
+        repo = get_project_repository(session)
+        loaded = await repo.get_by_id(project.id)
+        assert loaded is not None
+        with pytest.raises(BusinessRuleValidationException):
+            loaded.change_aspect_ratio("9:16")
+        await session.rollback()
+
+    loaded = await _load(session_factory, project.id)
+    assert loaded.aspect_ratio == "16:9"
+    assert loaded.creative_brief is not None
+    assert loaded.creative_brief.aspect_ratio == "16:9"

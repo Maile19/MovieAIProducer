@@ -24,6 +24,7 @@ remains reusable by infrastructure adapters, tests and future use cases.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from enum import Enum
 from typing import Any
 from uuid import UUID
@@ -433,6 +434,60 @@ class Project(Entity):
         """Remove the creative brief, if any."""
         self._creative_brief = None
         self.touch()
+
+    def change_aspect_ratio(
+        self,
+        new_ratio: str,
+        *,
+        align_brief: bool = False,
+        clear_brief: bool = False,
+    ) -> str:
+        """Change the project aspect ratio, keeping the brief consistent.
+
+        Aspect ratio is a structural constraint on the brief, so changing it
+        while a brief is attached is rejected by default with
+        ``CREATIVE_BRIEF_ASPECT_MISMATCH``. The caller must resolve the
+        contradiction inside the same operation:
+
+        * ``align_brief=True``  -> the brief is re-stamped with the new ratio;
+        * ``clear_brief=True``  -> the brief is removed;
+        * both flags            -> rejected (``PROJECT_INVALID_ARGUMENT``);
+        * no flag               -> rejected (``CREATIVE_BRIEF_ASPECT_MISMATCH``).
+
+        An invalid ratio is rejected before any state is mutated.
+        """
+        if align_brief and clear_brief:
+            raise BusinessRuleValidationException(
+                "align_brief and clear_brief are mutually exclusive.",
+                code="PROJECT_INVALID_ARGUMENT",
+                details={"flags": {"align_brief": True, "clear_brief": True}},
+            )
+
+        normalized = self._validate_aspect_ratio(new_ratio)
+        brief = self._creative_brief
+
+        if brief is not None and brief.aspect_ratio != normalized:
+            if align_brief:
+                self._creative_brief = replace(
+                    brief, aspect_ratio=normalized
+                )
+            elif clear_brief:
+                self._creative_brief = None
+            else:
+                raise BusinessRuleValidationException(
+                    f"Cannot change aspect ratio to {normalized!r} while a "
+                    f"creative brief with {brief.aspect_ratio!r} is attached.",
+                    code="CREATIVE_BRIEF_ASPECT_MISMATCH",
+                    details={
+                        "brief": brief.aspect_ratio,
+                        "project": normalized,
+                        "hint": "pass align_brief=True or clear_brief=True",
+                    },
+                )
+
+        self._aspect_ratio = normalized
+        self.touch()
+        return normalized
 
     def persist_settings(self) -> dict[str, Any]:
         """Settings plus the serialized brief, for a single JSON column."""

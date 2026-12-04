@@ -7,6 +7,7 @@ the Project aggregate, and extraction of the brief from legacy settings.
 from __future__ import annotations
 
 import json
+from dataclasses import FrozenInstanceError
 
 import pytest
 
@@ -278,3 +279,167 @@ def test_invalid_brief_in_legacy_settings_fails_loudly():
             settings={"creative_brief": {"genre": "Drama"}},
         )
     assert exc.value.code == "CREATIVE_BRIEF_INVALID_FIELD"
+
+
+# ---------------------------------------------------------------------------
+# Immutability
+# ---------------------------------------------------------------------------
+
+
+def test_creative_brief_is_frozen():
+    brief = make_brief()
+    with pytest.raises(FrozenInstanceError):
+        brief.genre = "Hacked"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        brief.sub_genre = "Hacked"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        brief.aspect_ratio = "9:16"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        brief.emotional_arc = EmotionalArc("Other")  # type: ignore[misc]
+
+
+def test_emotional_arc_is_frozen():
+    arc = EmotionalArc("Hope", "dread")
+    with pytest.raises(FrozenInstanceError):
+        arc.primary = "Fear"  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        arc.secondary = "Anger"  # type: ignore[misc]
+
+
+def test_frozen_brief_is_hashable_and_stable_in_collections():
+    brief = make_brief()
+    fingerprint = hash(brief)
+    assert len({brief, make_brief(), make_brief(genre="Drama")}) == 2
+    assert {brief: "v"}[brief] == "v"
+    assert hash(brief) == fingerprint
+
+
+def test_to_dict_returns_detached_copy():
+    brief = make_brief()
+    payload = brief.to_dict()
+    payload["genre"] = "Mutated"
+    payload["emotional_arc"]["primary"] = "Mutated"
+    assert brief.genre == "Sci-Fi"
+    assert brief.emotional_arc.primary == "Isolation to belonging"
+
+
+def test_from_dict_produces_equivalent_frozen_instance():
+    brief = make_brief(sub_genre="thriller", emotional_arc_secondary="fear")
+    rebuilt = CreativeBrief.from_dict(brief.to_dict())
+    assert rebuilt == brief
+    assert rebuilt is not brief
+
+
+# ---------------------------------------------------------------------------
+# Project.aspect_ratio guard
+# ---------------------------------------------------------------------------
+
+
+def test_aspect_ratio_is_read_only_outside_guarded_operation():
+    project = Project.create(title="Frame", slug="frame")
+    with pytest.raises(AttributeError):
+        project.aspect_ratio = "9:16"  # type: ignore[misc]
+    assert project.aspect_ratio == "16:9"
+
+
+def test_change_aspect_ratio_without_brief_succeeds():
+    project = Project.create(title="Frame", slug="frame")
+    project.change_aspect_ratio("9:16")
+    assert project.aspect_ratio == "9:16"
+
+
+def test_change_aspect_ratio_to_same_value_keeps_brief():
+    brief = make_brief(aspect_ratio="16:9")
+    project = Project.create(
+        title="Frame", slug="frame", creative_brief=brief
+    )
+    project.change_aspect_ratio("16:9")
+    assert project.aspect_ratio == "16:9"
+    assert project.creative_brief == brief
+
+
+def test_change_aspect_ratio_rejected_while_brief_attached():
+    project = Project.create(
+        title="Frame",
+        slug="frame",
+        creative_brief=make_brief(aspect_ratio="16:9"),
+    )
+    with pytest.raises(BusinessRuleValidationException) as exc:
+        project.change_aspect_ratio("9:16")
+    assert exc.value.code == "CREATIVE_BRIEF_ASPECT_MISMATCH"
+    assert exc.value.details["hint"].startswith("pass align_brief")
+    # Rejected mutation leaves the aggregate untouched.
+    assert project.aspect_ratio == "16:9"
+    assert project.creative_brief is not None
+    assert project.creative_brief.aspect_ratio == "16:9"
+
+
+def test_change_aspect_ratio_aligns_brief_in_same_operation():
+    project = Project.create(
+        title="Frame",
+        slug="frame",
+        creative_brief=make_brief(
+            aspect_ratio="16:9",
+            sub_genre="thriller",
+            emotional_arc_secondary="dread",
+        ),
+    )
+    project.change_aspect_ratio("9:16", align_brief=True)
+
+    assert project.aspect_ratio == "9:16"
+    assert project.creative_brief is not None
+    assert project.creative_brief.aspect_ratio == "9:16"
+    # Untouched fields survive the re-stamp.
+    assert project.creative_brief.genre == "Sci-Fi"
+    assert project.creative_brief.sub_genre == "thriller"
+    assert project.creative_brief.emotional_arc.secondary == "dread"
+
+
+def test_change_aspect_ratio_can_clear_brief_in_same_operation():
+    project = Project.create(
+        title="Frame",
+        slug="frame",
+        creative_brief=make_brief(aspect_ratio="16:9"),
+    )
+    project.change_aspect_ratio("9:16", clear_brief=True)
+    assert project.aspect_ratio == "9:16"
+    assert project.creative_brief is None
+    assert "creative_brief" not in project.persist_settings()
+
+
+def test_change_aspect_ratio_rejects_both_alignment_flags():
+    project = Project.create(
+        title="Frame",
+        slug="frame",
+        creative_brief=make_brief(aspect_ratio="16:9"),
+    )
+    with pytest.raises(BusinessRuleValidationException) as exc:
+        project.change_aspect_ratio("9:16", align_brief=True, clear_brief=True)
+    assert exc.value.code == "PROJECT_INVALID_ARGUMENT"
+    assert project.aspect_ratio == "16:9"
+    assert project.creative_brief is not None
+
+
+def test_change_aspect_ratio_rejects_invalid_ratio_before_mutation():
+    project = Project.create(
+        title="Frame",
+        slug="frame",
+        creative_brief=make_brief(aspect_ratio="16:9"),
+    )
+    with pytest.raises(BusinessRuleValidationException) as exc:
+        project.change_aspect_ratio("2.35:1", clear_brief=True)
+    assert exc.value.code == "PROJECT_INVALID_ASPECT_RATIO"
+    # Invalid input must not clear the brief either.
+    assert project.creative_brief is not None
+    assert project.aspect_ratio == "16:9"
+
+
+def test_persist_settings_reflects_aligned_ratio():
+    project = Project.create(
+        title="Frame",
+        slug="frame",
+        creative_brief=make_brief(aspect_ratio="16:9"),
+    )
+    project.change_aspect_ratio("9:16", align_brief=True)
+    assert project.persist_settings()["creative_brief"]["aspect_ratio"] == "9:16"
+    assert "creative_brief" not in project.settings

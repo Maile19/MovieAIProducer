@@ -3,14 +3,20 @@
 The Creative Brief fixes the strategic creative constraints of a project before
 story architecture begins: genre, sub-genre, emotional arc and aspect ratio.
 
-It is a value object (no identity) and remains framework-free. It deliberately
-does not import the Project aggregate; Project depends on this module instead.
-Aspect-ratio compatibility with a project is therefore enforced by Project
-(``Project.set_creative_brief``), which keeps this module free of cycles.
+``CreativeBrief`` and ``EmotionalArc`` are frozen dataclasses: attributes cannot
+be reassigned (``FrozenInstanceError``) and ``__eq__``/``__hash__`` are derived
+from immutable field values, so they are safe as dict keys, set members and
+cache entries.
+
+The module stays framework-free and deliberately does not import the Project
+aggregate. Aspect-ratio compatibility with a project is enforced by Project
+(``Project.set_creative_brief`` / ``Project.change_aspect_ratio``), which keeps
+this module cycle-free.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 from backend.app.domain.common.constants import (
@@ -22,50 +28,83 @@ from backend.app.domain.common.constants import (
 from backend.app.domain.common.exceptions import BusinessRuleValidationException
 from backend.app.domain.common.value_object import ValueObject
 
+
+def _clean_text(value: Any, field: str, max_length: int) -> str:
+    """Trim and length-check a required text value."""
+    if value is None:
+        raise BusinessRuleValidationException(
+            f"{field} is required.",
+            code="CREATIVE_BRIEF_INVALID_FIELD",
+            details={"field": field},
+        )
+    cleaned = str(value).strip()
+    if not cleaned:
+        raise BusinessRuleValidationException(
+            f"{field} must not be empty.",
+            code="CREATIVE_BRIEF_INVALID_FIELD",
+            details={"field": field},
+        )
+    if len(cleaned) > max_length:
+        raise BusinessRuleValidationException(
+            f"{field} exceeds {max_length} characters.",
+            code="CREATIVE_BRIEF_INVALID_FIELD",
+            details={"field": field, "max_length": max_length},
+        )
+    return cleaned
+
+
+def _clean_optional_text(value: Any, field: str, max_length: int) -> str | None:
+    """Trim and length-check an optional text value; blank becomes None."""
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_length:
+        raise BusinessRuleValidationException(
+            f"{field} exceeds {max_length} characters.",
+            code="CREATIVE_BRIEF_INVALID_FIELD",
+            details={"field": field, "max_length": max_length},
+        )
+    return cleaned
+
+
+def _validated_aspect_ratio(value: Any) -> str:
+    normalized = str(value or "").strip()
+    if normalized not in VALID_ASPECT_RATIOS:
+        raise BusinessRuleValidationException(
+            f"Unsupported aspect ratio: {value!r}.",
+            code="CREATIVE_BRIEF_INVALID_ASPECT_RATIO",
+            details={"allowed": sorted(VALID_ASPECT_RATIOS)},
+        )
+    return normalized
+
+
+@dataclass(frozen=True)
 class EmotionalArc(ValueObject):
     """Emotional trajectory of the narrative: a primary and optional secondary arc."""
 
-    def __init__(self, primary: str, secondary: str | None = None) -> None:
-        self._primary = self._validate_arc_text(primary, "primary")
-        self._secondary = (
-            self._validate_arc_text(secondary, "secondary") if secondary else None
+    primary: str
+    secondary: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "primary",
+            _clean_text(self.primary, "primary", MAX_EMOTIONAL_ARC_LENGTH),
         )
-
-    @staticmethod
-    def _validate_arc_text(value: str, field: str) -> str:
-        if value is None:
-            raise BusinessRuleValidationException(
-                f"Emotional arc {field} is required.",
-                code="CREATIVE_BRIEF_INVALID_FIELD",
-                details={"field": field},
-            )
-        cleaned = str(value).strip()
-        if not cleaned:
-            raise BusinessRuleValidationException(
-                f"Emotional arc {field} must not be empty.",
-                code="CREATIVE_BRIEF_INVALID_FIELD",
-                details={"field": field},
-            )
-        if len(cleaned) > MAX_EMOTIONAL_ARC_LENGTH:
-            raise BusinessRuleValidationException(
-                f"Emotional arc {field} exceeds {MAX_EMOTIONAL_ARC_LENGTH} characters.",
-                code="CREATIVE_BRIEF_INVALID_FIELD",
-                details={"field": field, "max_length": MAX_EMOTIONAL_ARC_LENGTH},
-            )
-        return cleaned
-
-    @property
-    def primary(self) -> str:
-        return self._primary
-
-    @property
-    def secondary(self) -> str | None:
-        return self._secondary
+        object.__setattr__(
+            self,
+            "secondary",
+            _clean_optional_text(
+                self.secondary, "secondary", MAX_EMOTIONAL_ARC_LENGTH
+            ),
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "primary": self._primary,
-            "secondary": self._secondary,
+            "primary": self.primary,
+            "secondary": self.secondary,
         }
 
     @classmethod
@@ -76,106 +115,47 @@ class EmotionalArc(ValueObject):
                 code="CREATIVE_BRIEF_INVALID_FIELD",
                 details={"field": "emotional_arc"},
             )
-        primary = data.get("primary")
-        if primary is None:
+        if data.get("primary") is None:
             raise BusinessRuleValidationException(
                 "Emotional arc is missing its 'primary' entry.",
                 code="CREATIVE_BRIEF_INVALID_FIELD",
                 details={"field": "emotional_arc"},
             )
         return cls(
-            primary=str(primary),
-            secondary=(
-                str(data["secondary"]) if data.get("secondary") is not None else None
-            ),
+            primary=data["primary"],
+            secondary=data.get("secondary"),
         )
 
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, EmotionalArc):
-            return NotImplemented
-        return (
-            self._primary == other._primary
-            and self._secondary == other._secondary
-        )
 
-    def __hash__(self) -> int:
-        return hash((self._primary, self._secondary))
-
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"<EmotionalArc primary={self._primary!r} secondary={self._secondary!r}>"
-
-
+@dataclass(frozen=True)
 class CreativeBrief(ValueObject):
     """Strategic creative constraints for a project."""
 
-    def __init__(
-        self,
-        genre: str,
-        emotional_arc: EmotionalArc,
-        aspect_ratio: str,
-        sub_genre: str | None = None,
-    ) -> None:
-        self._genre = self._validate_text(
-            genre, "genre", MAX_GENRE_LENGTH, required=True
+    genre: str
+    emotional_arc: EmotionalArc
+    aspect_ratio: str
+    sub_genre: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "genre", _clean_text(self.genre, "genre", MAX_GENRE_LENGTH)
         )
-        self._sub_genre = (
-            self._validate_text(
-                sub_genre,
-                "sub_genre",
-                MAX_SUBD_GENRE_LENGTH,
-                required=False,
-            )
-            if sub_genre
-            else None
+        object.__setattr__(
+            self,
+            "sub_genre",
+            _clean_optional_text(
+                self.sub_genre, "sub_genre", MAX_SUBD_GENRE_LENGTH
+            ),
         )
-        if not isinstance(emotional_arc, EmotionalArc):
+        if not isinstance(self.emotional_arc, EmotionalArc):
             raise BusinessRuleValidationException(
                 "emotional_arc must be an EmotionalArc instance.",
                 code="CREATIVE_BRIEF_INVALID_FIELD",
                 details={"field": "emotional_arc"},
             )
-        self._emotional_arc = emotional_arc
-        self._aspect_ratio = self._validate_aspect_ratio(aspect_ratio)
-
-    # -- validation ---------------------------------------------------------
-
-    @staticmethod
-    def _validate_text(
-        value: str, field: str, max_length: int, *, required: bool
-    ) -> str:
-        if value is None or (not required and str(value).strip() == ""):
-            if not required:
-                return ""
-            raise BusinessRuleValidationException(
-                f"{field} is required.",
-                code="CREATIVE_BRIEF_INVALID_FIELD",
-                details={"field": field},
-            )
-        cleaned = str(value).strip()
-        if required and not cleaned:
-            raise BusinessRuleValidationException(
-                f"{field} must not be empty.",
-                code="CREATIVE_BRIEF_INVALID_FIELD",
-                details={"field": field},
-            )
-        if len(cleaned) > max_length:
-            raise BusinessRuleValidationException(
-                f"{field} exceeds {max_length} characters.",
-                code="CREATIVE_BRIEF_INVALID_FIELD",
-                details={"field": field, "max_length": max_length},
-            )
-        return cleaned
-
-    @classmethod
-    def _validate_aspect_ratio(cls, value: str) -> str:
-        normalized = str(value or "").strip()
-        if normalized not in VALID_ASPECT_RATIOS:
-            raise BusinessRuleValidationException(
-                f"Unsupported aspect ratio: {value!r}.",
-                code="CREATIVE_BRIEF_INVALID_ASPECT_RATIO",
-                details={"allowed": sorted(VALID_ASPECT_RATIOS)},
-            )
-        return normalized
+        object.__setattr__(
+            self, "aspect_ratio", _validated_aspect_ratio(self.aspect_ratio)
+        )
 
     # -- construction --------------------------------------------------------
 
@@ -192,36 +172,22 @@ class CreativeBrief(ValueObject):
         """Build a brief from flat inputs (API/use-case friendly entry point)."""
         return cls(
             genre=genre,
-            emotional_arc=EmotionalArc(emotional_arc_primary, emotional_arc_secondary),
+            emotional_arc=EmotionalArc(
+                emotional_arc_primary, emotional_arc_secondary
+            ),
             aspect_ratio=aspect_ratio,
             sub_genre=sub_genre,
         )
 
     # -- read model ----------------------------------------------------------
 
-    @property
-    def genre(self) -> str:
-        return self._genre
-
-    @property
-    def sub_genre(self) -> str | None:
-        return self._sub_genre
-
-    @property
-    def emotional_arc(self) -> EmotionalArc:
-        return self._emotional_arc
-
-    @property
-    def aspect_ratio(self) -> str:
-        return self._aspect_ratio
-
     def to_dict(self) -> dict[str, Any]:
         """Serialize to a JSON-safe mapping (stable key order for auditing)."""
         return {
-            "genre": self._genre,
-            "sub_genre": self._sub_genre,
-            "emotional_arc": self._emotional_arc.to_dict(),
-            "aspect_ratio": self._aspect_ratio,
+            "genre": self.genre,
+            "sub_genre": self.sub_genre,
+            "emotional_arc": self.emotional_arc.to_dict(),
+            "aspect_ratio": self.aspect_ratio,
         }
 
     @classmethod
@@ -239,21 +205,3 @@ class CreativeBrief(ValueObject):
             aspect_ratio=data.get("aspect_ratio", ""),
             sub_genre=data.get("sub_genre"),
         )
-
-    def __eq__(self, other: object) -> bool:
-        if not isinstance(other, CreativeBrief):
-            return NotImplemented
-        return (
-            self._genre == other._genre
-            and self._sub_genre == other._sub_genre
-            and self._emotional_arc == other._emotional_arc
-            and self._aspect_ratio == other._aspect_ratio
-        )
-
-    def __hash__(self) -> int:
-        return hash(
-            (self._genre, self._sub_genre, self._emotional_arc, self._aspect_ratio)
-        )
-
-    def __repr__(self) -> str:  # pragma: no cover - debugging aid
-        return f"<CreativeBrief genre={self._genre!r} ratio={self._aspect_ratio!r}>"
