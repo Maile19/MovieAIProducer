@@ -68,9 +68,11 @@ _Alignment: Hollywood Operational Stage 01 (Creative Brief & Film Strategy)_
   - _Implementation:_ `backend/app/domain/project.py` (aggregate + `ProjectStatus` mapping to persisted vocabulary) and `backend/app/infrastructure/database/project_repository.py` (`SqlAlchemyProjectRepository`: get_by_slug, exists_by_slug, list_by_owner, slug conflict → `PROJECT_SLUG_CONFLICT`). Domain stays framework-free; layer-boundary test covers it.
   - _Notes:_ Persisted vocabulary includes legacy values (`active`, `PLANNING`, text `operational_stage` labels) — loaded without failure, normalized and preserved in `settings['legacy_operational_stage']`.
   - _Verification:_ 60 passed (47 domain + 13 repository) — `tests/domain/test_project.py`, `tests/infrastructure/test_project_repository.py`.
-- [ ] **TASK-009: Creative Brief Domain Model & Validation**
+- [x] **TASK-009: Creative Brief Domain Model & Validation**
   - _Scope:_ Implement Creative Brief models for Genre, Sub-Genre, Emotional Arc, and Aspect Ratio (16:9 / 9:16).
-  - _Verification:_ `uv run pytest tests/domain/test_creative_brief.py`
+  - _Implementation:_ `backend/app/domain/creative_brief.py` (`CreativeBrief`, `EmotionalArc`, `from_dict`/`to_dict`), shared limits in `backend/app/domain/common/constants.py`. Integrated with TASK-008 via `Project.set_creative_brief/clear_creative_brief/creative_brief` and `persist_settings`; aspect-ratio mismatch rejected with `CREATIVE_BRIEF_ASPECT_MISMATCH`.
+  - _Persistence:_ brief is stored in the existing `projects.settings` JSON under the reserved `creative_brief` key — no migration; legacy rows load with `creative_brief=None` (or hydrate if the key is already present).
+  - _Verification:_ 34 passed — `uv run pytest tests/domain/test_creative_brief.py` (7 repository tests in `tests/infrastructure/test_creative_brief_repository.py`).
 - [ ] **TASK-010: Project Studio Dashboard Services**
   - _Scope:_ Implement read-model aggregator providing real-time production statistics and completion percentages.
   - _Verification:_ `uv run pytest tests/application/test_dashboard_service.py`
