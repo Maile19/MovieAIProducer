@@ -51,20 +51,23 @@
 - [x] **TASK-006: Asynchronous Database Foundation & Migration Baseline**
   - _Scope:_ Implement async SQLAlchemy 2.0 engine, Unit of Work pattern, generic Repository contracts, and Alembic migrations.
   - _Evidence:_ Commit `cad786c`. Migration `0001_initial_database_foundation.py` applied. Verified with 50 passing tests via `uv run pytest`.
-- [ ] **TASK-007: Project Asset Storage Abstraction**
+- [x] **TASK-007: Project Asset Storage Abstraction**
   - _Scope:_ Implement abstract asset storage repository supporting local filesystem and S3-compatible object storage with SHA-256 checksums.
   - _Acceptance Criteria:_ File upload/retrieval contracts pass unit tests; binary files stored with deterministic hash keys.
-  - _Verification:_ `uv run pytest tests/infrastructure/test_storage.py`
+  - _Implementation:_ `backend/app/domain/common/storage_repository.py` (port), `backend/app/infrastructure/storage/local_storage.py` (`LocalFileSystemStorageAdapter`, SHA-256 `get_checksum`).
+  - _Verification:_ 1 passed — `tests/infrastructure/test_storage.py`.
 
 ---
 
-### PHASE 2: PROJECT MANAGEMENT & CREATIVE BRIEF (P0) — PLANNED
+### PHASE 2: PROJECT MANAGEMENT & CREATIVE BRIEF (P0) — IN PROGRESS
 
 _Alignment: Hollywood Operational Stage 01 (Creative Brief & Film Strategy)_
 
-- [ ] **TASK-008: Project Entity Domain & CRUD Operations**
+- [x] **TASK-008: Project Entity Domain & CRUD Operations**
   - _Scope:_ Implement Project aggregate root, lifecycle state transitions (`Draft`, `Active`, `Archived`), and repository persistence.
-  - _Verification:_ `uv run pytest tests/domain/test_project.py`
+  - _Implementation:_ `backend/app/domain/project.py` (aggregate + `ProjectStatus` mapping to persisted vocabulary) and `backend/app/infrastructure/database/project_repository.py` (`SqlAlchemyProjectRepository`: get_by_slug, exists_by_slug, list_by_owner, slug conflict → `PROJECT_SLUG_CONFLICT`). Domain stays framework-free; layer-boundary test covers it.
+  - _Notes:_ Persisted vocabulary includes legacy values (`active`, `PLANNING`, text `operational_stage` labels) — loaded without failure, normalized and preserved in `settings['legacy_operational_stage']`.
+  - _Verification:_ 60 passed (47 domain + 13 repository) — `tests/domain/test_project.py`, `tests/infrastructure/test_project_repository.py`.
 - [ ] **TASK-009: Creative Brief Domain Model & Validation**
   - _Scope:_ Implement Creative Brief models for Genre, Sub-Genre, Emotional Arc, and Aspect Ratio (16:9 / 9:16).
   - _Verification:_ `uv run pytest tests/domain/test_creative_brief.py`
