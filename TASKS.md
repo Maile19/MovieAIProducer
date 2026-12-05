@@ -9,9 +9,9 @@
 | Phase        | Milestone               | Operational Stage | Total Tasks | Completed | In Progress | Planned |
 | :----------- | :---------------------- | :---------------- | :---------- | :-------- | :---------- | :------ |
 | **Phase 0**  | R0: Discovery           | Stage 00          | 3           | 3         | 0           | 0       |
-| **Phase 1**  | R1: Foundation          | Stage 00          | 4           | 3         | 1           | 0       |
-| **Phase 2**  | R2: Project Mgmt        | Stage 01          | 3           | 0         | 0           | 3       |
-| **Phase 3**  | R3: Story & Screenplay  | Stage 02–04       | 3           | 0         | 0           | 3       |
+| **Phase 1**  | R1: Foundation          | Stage 00          | 4           | 4         | 0           | 0       |
+| **Phase 2**  | R2: Project Mgmt        | Stage 01          | 3           | 3         | 0           | 0       |
+| **Phase 3**  | R3: Story & Screenplay  | Stage 02–04       | 3           | 1         | 0           | 2       |
 | **Phase 4**  | R4: Production Bible    | Stage 05–08       | 4           | 0         | 0           | 4       |
 | **Phase 5**  | R5: Visual Direction    | Stage 10–14       | 4           | 0         | 0           | 4       |
 | **Phase 6**  | R6: Previs & Storyboard | Stage 09          | 3           | 0         | 0           | 3       |
@@ -20,7 +20,7 @@
 | **Phase 9**  | R9: Audio & Voice       | Stage 13          | 2           | 0         | 0           | 2       |
 | **Phase 10** | R10: Continuity & QC    | Stage 16          | 3           | 0         | 0           | 3       |
 | **Phase 11** | R11: Delivery & Export  | Stage 16          | 2           | 0         | 0           | 2       |
-| **Total**    |                         |                   | **38**      | **6**     | **1**       | **31**  |
+| **Total**    |                         |                   | **38**      | **11**    | **0**       | **27**  |
 
 ---
 
@@ -79,9 +79,15 @@ _Alignment: Hollywood Operational Stage 01 (Creative Brief & Film Strategy)_
 
 ---
 
-### PHASE 3: STORY ARCHITECTURE & SCREENPLAY ENGINE (P0) — PLANNED
+### PHASE 3: STORY ARCHITECTURE & SCREENPLAY ENGINE (P0) — IN PROGRESS
 
 _Alignment: Hollywood Operational Stages 02–04 (Story Architecture & Script Breakdown)_
+
+- [x] **TASK-011: 4-Act Story Curve Generator**
+  - _Scope:_ Build narrative generator dividing project into 4 standard acts with inciting incidents, midpoints, and climaxes.
+  - _Implementation:_ `backend/app/domain/story_arc.py` — pure, deterministic `generate_story_arc(premise, total_scenes=50, ...)` returning an immutable `StoryArc` of `ActStructure` / `StoryBeat` value objects. Canonical 50-scene blueprint: Act I 01–12 (The Setup & Catalyst), Act II-A 13–25 (Rising Action & Promise of Premise), Act II-B 26–38 (Descent & Dark Night of the Soul), Act III 39–50 (Climax, Final Battle & Resolution); 33 beats with key turns at 06 / 12 / 25 / 35 / 38 / 45 / 50. Supports 12–500 scenes by scaling each beat inside its own act (act split 25/25/25/25, last act absorbs rounding); anchors are protected when a short film must compress beats. `partition_acts()` is the shared splitter and is validated against `screenwriter.get_act_bounds`. Serialization via `to_dict`/`from_dict` plus `validate()` invariants (contiguous coverage, ordered beats, unique codes, required key turns, canonical scene pins at 50).
+  - _Verification:_ `uv run pytest tests/domain/test_story_arc.py` → `51 passed`; full suite `489 passed` (baseline 438 + 51 new), 0 failures. Also verified in isolation that act ranges match `screenwriter.get_act_bounds` for 50/100/200 scenes.
+  - _Notes:_ Domain-only by design (no API/DB persistence yet); TASK-012 consumes the curve for the 50-scene breakdown.
 
 **TASK-010 — Implementation & Evidence**
 
@@ -119,9 +125,6 @@ _Verification_
 - Totals: 438 collected tests, 0 failures, 0 regressions (baseline before this batch: 394).
 - `ruff` is not installed in this environment (`.venv/bin/ruff` absent), so lint/format could not be re-run locally.
 
-- [ ] **TASK-011: 4-Act Story Curve Generator**
-  - _Scope:_ Build narrative generator dividing project into 4 standard acts with inciting incidents, midpoints, and climaxes.
-  - _Verification:_ `uv run pytest tests/domain/test_story_arc.py`
 - [ ] **TASK-012: 50-Scene Structural Breakdown Engine**
   - _Scope:_ Decompose screenplay into exactly 50 scenes, each strictly calibrated to 5.0-second durations.
   - _Verification:_ `uv run pytest tests/application/test_scene_breakdown.py`
