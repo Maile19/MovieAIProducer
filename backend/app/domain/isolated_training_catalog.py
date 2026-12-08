@@ -39,6 +39,9 @@ TECHNIQUE_KEYS: tuple[str, ...] = tuple(
     entry["slug"] for entry in TECHNIQUE_CATALOG
 )
 
+# Only these training cards ingest raw video (.mp4) through the Muse multimodal pipeline.
+VIDEO_INGEST_KEYS: tuple[str, ...] = ("cold_open", "continuous_flow")
+
 VISUAL_STYLE_KEYS: tuple[str, ...] = tuple(
     f"style_{idx:02d}" for idx in range(1, len(STYLE_CATALOG) + 1)
 )
@@ -116,6 +119,8 @@ def _build_visual_style_entries() -> list[dict[str, Any]]:
                 "screenwriter_namespace": style["code"],
                 "target_agents": ["screenwriter", "director"],
                 "kind": "visual_style",
+                "video_ingest": False,
+                "accepted_extensions": [".pdf", ".txt", ".md", ".docx"],
             }
         )
     return entries
@@ -143,6 +148,8 @@ def _build_special_genre_entries() -> list[dict[str, Any]]:
                 "screenwriter_namespace": slug,
                 "target_agents": ["screenwriter", "director"],
                 "kind": "special_genre",
+                "video_ingest": False,
+                "accepted_extensions": [".pdf", ".txt", ".md", ".docx"],
             }
         )
     return entries
@@ -171,6 +178,12 @@ def _build_technique_entries() -> list[dict[str, Any]]:
                 "target_agents": ["screenwriter", "director"],
                 "kind": "cinematic_technique",
                 "stackable": bool(tech.get("stackable", True)),
+                "video_ingest": slug in VIDEO_INGEST_KEYS,
+                "accepted_extensions": (
+                    [".pdf", ".txt", ".md", ".docx", ".mp4"]
+                    if slug in VIDEO_INGEST_KEYS
+                    else [".pdf", ".txt", ".md", ".docx"]
+                ),
             }
         )
     return entries
@@ -232,6 +245,12 @@ def is_special_genre_key(style_key: str | None) -> bool:
 def is_cinematic_technique_key(style_key: str | None) -> bool:
     resolved = normalize_style_key(style_key)
     return bool(resolved and resolved in TECHNIQUE_KEYS)
+
+
+def is_video_ingest_key(style_key: str | None) -> bool:
+    """True when this training card accepts raw ``.mp4`` multimodal ingestion."""
+    resolved = normalize_style_key(style_key)
+    return bool(resolved and resolved in VIDEO_INGEST_KEYS)
 
 
 def get_cinematic_technique_targets() -> list[dict[str, Any]]:

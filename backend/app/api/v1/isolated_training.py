@@ -21,6 +21,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Response,
     UploadFile,
     status,
 )
@@ -30,11 +31,18 @@ from backend.app.core.config import get_settings
 from backend.app.domain.isolated_training_catalog import (
     CATEGORIES,
     get_isolated_training_target,
+    is_video_ingest_key,
 )
 from backend.app.services.isolated_training_store import (
     InvalidYouTubeURLError,
     IsolatedTrainingStore,
     build_style_chunks,
+    is_video_file_name,
+    validate_upload,
+)
+from backend.app.services.video_multimodal import (
+    analyze_video_file,
+    cleanup_video,
 )
 
 logger = logging.getLogger("polia.isolated_training")
@@ -77,6 +85,13 @@ class TrainRequest(BaseModel):
     item_ids: Optional[list[str]] = Field(
         default=None,
         description="Optional explicit items as 'url:12', 'file:3', 'note:7'",
+    )
+    target_agents: Optional[list[str]] = Field(
+        default=None,
+        description=(
+            "Optional override of the per-item target agent selection "
+            "('screenwriter', 'director', or both). Omit to honour each item's own selection."
+        ),
     )
 
 
@@ -218,24 +233,103 @@ async def add_isolated_training_url(style_key: str, req: AddURLRequest):
 
 
 # ----------------------------------------------------------------------
-# File ingestion (multipart/form-data)
+# File ingestion (multipart/form-data) — documents + .mp4 clips
 # ----------------------------------------------------------------------
+_MAX_DOCUMENT_BYTES = 25 * 1024 * 1024
+
+
+async def _read_upload_capped(file: UploadFile, limit_bytes: int) -> bytes:
+    """Stream the multipart body with a hard cap so a 150 MB clip cannot flood RAM."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                detail=f"Ukuran file melebihi batas {limit_bytes // (1024 * 1024)} MB.",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post("/{style_key}/files", status_code=status.HTTP_201_CREATED)
 async def add_isolated_training_file(
     style_key: str,
+    response: Response,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     target_agents: str = Form(default="screenwriter,director"),
 ):
-    """Upload a .pdf/.txt/.md/.docx reference into the style-isolated dataset."""
+    """Upload a reference document (.pdf/.txt/.md/.docx) or a training clip (.mp4).
+
+    ``.mp4`` is only accepted by the Cold Open and Continuous Flow cards, where
+    it is staged, analysed by the Muse multimodal pipeline, and converted into a
+    dual-track dataset entry (Screenwriter + Director) before any training runs.
+    """
     target = _require_target(style_key)
-    payload = await file.read()
+    filename = file.filename or "reference.txt"
+    agents = _parse_agent_form(target_agents)
+    is_video = is_video_file_name(filename)
+
+    if is_video and not is_video_ingest_key(target["style_key"]):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Upload .mp4 hanya tersedia untuk kartu Cold Open dan Continuous Flow. "
+                "Kartu ini menerima PDF/TXT/MD/DOCX."
+            ),
+        )
+
+    limit = settings.video_upload_max_bytes if is_video else _MAX_DOCUMENT_BYTES
+    payload = await _read_upload_capped(file, limit)
+    try:
+        validate_upload(filename, len(payload), max_video_bytes=settings.video_upload_max_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     store = _store()
+
+    if is_video:
+        try:
+            result = store.add_video_file(
+                target["style_key"],
+                filename,
+                payload,
+                target_agents=agents,
+                max_bytes=settings.video_upload_max_bytes,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Failed to stage isolated training video")
+            raise HTTPException(status_code=500, detail=f"Gagal menyimpan video: {exc}") from exc
+
+        background_tasks.add_task(_process_video_item, target["style_key"], int(result["id"]))
+        response.status_code = status.HTTP_202_ACCEPTED
+        return {
+            "status": "ANALYZING",
+            "message": (
+                "Video diterima. Analisis multimodal Muse sedang berjalan "
+                "(ekstraksi keyframe + audio cues) sebelum masuk Dataset Terpadu."
+            ),
+            "multimodal_model": settings.muse_video_model,
+            **{
+                key: value
+                for key, value in result.items()
+                if key not in ("stored_path", "status")
+            },
+        }
+
     try:
         result = store.add_file(
             target["style_key"],
-            file.filename or "reference.txt",
+            filename,
             payload,
-            target_agents=_parse_agent_form(target_agents),
+            target_agents=agents,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -243,6 +337,67 @@ async def add_isolated_training_file(
         logger.exception("Failed to store isolated training file")
         raise HTTPException(status_code=500, detail=f"Gagal menyimpan file: {exc}") from exc
     return {"status": "QUEUED", **result}
+
+
+def _process_video_item(style_key: str, item_id: int) -> None:
+    """Background task: Muse multimodal analysis -> trainable dataset entry -> cleanup."""
+    target = get_isolated_training_target(style_key)
+    if target is None:
+        return
+    store = _store()
+    row = store.get_item(target["style_key"], "file", item_id)
+    if not row:
+        return
+    video_path = store.video_tmp_path(row)
+    if not video_path:
+        store.update_item(
+            "file",
+            item_id,
+            status="failed",
+            error_message=(
+                "File video sementara tidak ditemukan. Unggah ulang klip untuk analisis multimodal."
+            ),
+        )
+        return
+
+    try:
+        result = analyze_video_file(
+            video_path,
+            clip_name=str(row.get("file_name") or f"clip-{item_id}.mp4"),
+            style_name=target["name"],
+        )
+    except Exception as exc:
+        logger.exception("9router/geminis multimodal analysis failed for %s", video_path)
+        value = str(exc)[:400]
+        if "billing" in value.lower() or "402" in value or "503" in value:
+            value += " — kuota provider habis; periksa saldo/API key 9router."
+        store.update_item(
+            "file",
+            item_id,
+            status="failed",
+            error_message=f"Analisis multimodal gagal: {value}",
+        )
+        cleanup_video(video_path)
+        return
+
+    probe = result.get("probe") or {}
+    frames = result.get("frames") or []
+    store.attach_video_analysis(
+        item_id,
+        markdown=str(result["markdown"]),
+        analysis=result.get("analysis") or {},
+        duration_sec=float(probe.get("duration_sec") or 0.0),
+        frame_count=len(frames),
+    )
+    # Ingestion succeeded -> the staged clip is no longer needed on the VPS.
+    cleanup_video(video_path)
+    logger.info(
+        "Video %s ingested into %s (%s frames, %ss)",
+        row.get("file_name"),
+        target["style_key"],
+        len(frames),
+        probe.get("duration_sec"),
+    )
 
 
 # ----------------------------------------------------------------------
@@ -358,26 +513,50 @@ async def train_isolated_style(
         )
 
     refs = [[item["item_type"], int(item["id"])] for item in items]
-    background_tasks.add_task(_run_dual_agent_training, key, refs)
+    agent_override = _agents(req.target_agents) if req.target_agents else None
+    background_tasks.add_task(_run_dual_agent_training, key, refs, agent_override)
     return {
         "status": "STARTED",
         "style_key": key,
         "name": target["name"],
         "url_count": sum(1 for item in items if item["item_type"] == "url"),
         "file_count": sum(1 for item in items if item["item_type"] == "file"),
+        "video_count": sum(
+            1
+            for item in items
+            if item["item_type"] == "file" and item.get("media_type") == "video/mp4"
+        ),
         "notes_count": sum(1 for item in items if item["item_type"] == "note"),
-        "agents": ["screenwriter", "director"],
+        "agents": agent_override or ["screenwriter", "director"],
     }
 
 
-def _index_text_item(store: IsolatedTrainingStore, target: dict[str, Any], item: dict[str, Any]) -> None:
+def _index_text_item(
+    store: IsolatedTrainingStore,
+    target: dict[str, Any],
+    item: dict[str, Any],
+    agents_override: list[str] | None = None,
+) -> None:
     """Chunk a file/note into both agent tracks and index into strict namespaces."""
     item_type = str(item["item_type"])
     item_id = int(item["id"])
     text = str(item.get("content") or item.get("extracted_text") or "")
     title = str(item.get("title") or f"{item_type}:{item_id}")
-    agents = _agents(item.get("target_agents"))
+    agents = agents_override or _agents(item.get("target_agents"))
     priority = 10 if item_type == "note" else 5
+
+    if not text.strip():
+        store.update_item(
+            item_type,
+            item_id,
+            status="failed",
+            error_message=(
+                "Dataset kosong: tidak ada teks hasil ekstraksi/analisis. "
+                "Unggah ulang atau jalankan analisis multimodal."
+            ),
+        )
+        return
+
     store.update_item(item_type, item_id, status="processing", error_message=None)
 
     chunks = build_style_chunks(
@@ -486,13 +665,65 @@ def _ingest_screenwriter(row: dict[str, Any], target: dict[str, Any]) -> tuple[b
         return False, None, f"Screenwriter bridge error: {exc}"
 
 
+def _ensure_video_analysis(
+    store: IsolatedTrainingStore, target: dict[str, Any], row: dict[str, Any]
+) -> dict[str, Any] | None:
+    """Re-run Muse analysis when a queued video item has no trainable text yet."""
+    if row.get("item_type") != "file" or row.get("media_type") != "video/mp4":
+        return row
+    if str(row.get("extracted_text") or "").strip():
+        return row
+
+    video_path = store.video_tmp_path(row)
+    item_id = int(row["id"])
+    if not video_path:
+        store.update_item(
+            "file",
+            item_id,
+            status="failed",
+            error_message=(
+                "Klip .mp4 sudah dibersihkan dari server tanpa hasil analisis. "
+                "Unggah ulang klip untuk membangun dataset multimodal."
+            ),
+        )
+        return None
+
+    store.update_item("file", item_id, status="processing", error_message=None)
+    try:
+        result = analyze_video_file(
+            video_path,
+            clip_name=str(row.get("file_name") or f"clip-{item_id}.mp4"),
+            style_name=target["name"],
+        )
+    except Exception as exc:
+        logger.exception("9router/geminis multimodal analysis failed during training for %s", video_path)
+        store.update_item(
+            "file",
+            item_id,
+            status="failed",
+            error_message=f"Analisis multimodal gagal: {str(exc)[:400]}",
+        )
+        return None
+
+    probe = result.get("probe") or {}
+    store.attach_video_analysis(
+        item_id,
+        markdown=str(result["markdown"]),
+        analysis=result.get("analysis") or {},
+        duration_sec=float(probe.get("duration_sec") or 0.0),
+        frame_count=len(result.get("frames") or []),
+    )
+    cleanup_video(video_path)
+    return store.get_item(target["style_key"], "file", item_id)
+
+
 def _run_dual_agent_training(
-    style_key: str, item_refs: list[list[Any]]
+    style_key: str, item_refs: list[list[Any]], agent_override: list[str] | None = None
 ) -> None:
     target = get_isolated_training_target(style_key)
     if target is None:
         return
-    store = IsolatedTrainingStore()
+    store = _store()
     summary = {"url": {"trained": 0, "failed": 0}, "file": {"trained": 0, "failed": 0}, "note": {"trained": 0, "failed": 0}}
     run_id = store.record_run(target["style_key"], summary)
 
@@ -502,13 +733,17 @@ def _run_dual_agent_training(
         if not row:
             continue
         if item_type in ("file", "note"):
-            _index_text_item(store, target, row)
+            row = _ensure_video_analysis(store, target, row)
+            if row is None:
+                summary[item_type]["failed"] += 1
+                continue
+            _index_text_item(store, target, row, agent_override)
             updated = store.get_item(target["style_key"], item_type, item_id) or {}
             bucket = "trained" if updated.get("status") == "trained" else "failed"
             summary[item_type][bucket] += 1
             continue
 
-        agents = _agents(row.get("target_agents"))
+        agents = agent_override or _agents(row.get("target_agents"))
         store.update_item("url", item_id, status="processing", error_message=None)
 
         errors: list[str] = []
@@ -580,8 +815,43 @@ def _run_dual_agent_training(
     )
 
 
+_VIDEO_ANALYSIS_STALE_SECONDS = 1800.0  # 30 min — a 3-minute clip needs minutes, not half an hour
+
+
+def _reap_stale_video_items(store: IsolatedTrainingStore, style_key: str) -> None:
+    """Fail video rows whose staged clip vanished or whose analysis stalled."""
+    now = time.time()
+    for row in store.list_datasets(style_key):
+        if row.get("item_type") != "file" or row.get("media_type") != "video/mp4":
+            continue
+        if row.get("status") != "processing":
+            continue
+        item_id = int(row["id"])
+        if not row.get("tmp_clip_pending"):
+            store.update_item(
+                "file",
+                item_id,
+                status="failed",
+                error_message=(
+                    "Klip sementara hilang sebelum analisis selesai. Unggah ulang klip .mp4."
+                ),
+            )
+            continue
+        updated_at = float(row.get("updated_at") or 0)
+        if updated_at and (now - updated_at) > _VIDEO_ANALYSIS_STALE_SECONDS:
+            store.update_item(
+                "file",
+                item_id,
+                status="failed",
+                error_message=(
+                    "Analisis multimodal timeout (>30 menit). Coba unggah ulang atau potong klip lebih pendek."
+                ),
+            )
+
+
 def _refresh_processing_rows(store: IsolatedTrainingStore, style_key: str, max_rows: int = 5) -> None:
     """Poll the Director trainer for queued URL jobs and finalize completed rows."""
+    _reap_stale_video_items(store, style_key)
     rows = [
         row
         for row in store.list_datasets(style_key)

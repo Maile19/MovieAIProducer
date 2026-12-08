@@ -35,6 +35,8 @@ interface IsolatedStyle {
   style_family: string;
   kind?: string;
   stackable?: boolean;
+  video_ingest?: boolean;
+  accepted_extensions?: string[];
   url_count: number;
   file_count: number;
   notes_count: number;
@@ -58,6 +60,10 @@ interface DatasetItem {
   video_id?: string | null;
   content?: string | null;
   status: string;
+  media_type?: string | null;
+  duration_sec?: number | null;
+  frame_count?: number | null;
+  has_analysis?: boolean;
   director_status?: string | null;
   screenwriter_status?: string | null;
   error_message?: string | null;
@@ -111,6 +117,28 @@ const TARGET_LABEL: Record<AgentTarget, string[]> = {
   director: ["director"],
 };
 
+const DOCUMENT_EXTENSIONS = [".pdf", ".txt", ".md", ".docx"];
+const VIDEO_EXTENSIONS = [".mp4"];
+const MAX_DOCUMENT_MB = 25;
+const MAX_VIDEO_MB = 150;
+const VIDEO_INGEST_KEYS = ["cold_open", "continuous_flow"];
+
+function isVideoStyle(style: Pick<IsolatedStyle, "style_key" | "video_ingest">) {
+  return Boolean(style.video_ingest) || VIDEO_INGEST_KEYS.includes(style.style_key);
+}
+
+function isVideoName(name: string | null | undefined) {
+  const lower = (name || "").toLowerCase();
+  return VIDEO_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+function formatClipDuration(seconds?: number | null) {
+  if (!seconds || seconds <= 0) return null;
+  const minutes = Math.floor(seconds / 60);
+  const rest = Math.round(seconds % 60);
+  return `${minutes}:${String(rest).padStart(2, "0")}`;
+}
+
 function statusClass(status: string) {
   const value = status.toLowerCase();
   if (["trained", "completed", "success"].includes(value)) {
@@ -135,9 +163,12 @@ function StatusIcon({ status }: { status: string }) {
   return <Clock className="w-3.5 h-3.5" />;
 }
 
-function ItemIcon({ type }: { type: ItemType }) {
+function ItemIcon({ type, fileName }: { type: ItemType; fileName?: string | null }) {
   if (type === "url") return <Link2 className="w-3.5 h-3.5 text-sky-400" />;
-  if (type === "file") return <FileText className="w-3.5 h-3.5 text-violet-400" />;
+  if (type === "file") {
+    if (isVideoName(fileName)) return <Clapperboard className="w-3.5 h-3.5 text-amber-400" />;
+    return <FileText className="w-3.5 h-3.5 text-violet-400" />;
+  }
   return <StickyNote className="w-3.5 h-3.5 text-amber-400" />;
 }
 
@@ -270,8 +301,30 @@ export default function SpecialGenreSettings() {
     }
   };
 
-  const handleUpload = async (styleKey: string, file: File | null) => {
+  const handleUpload = async (styleKey: string, file: File | null, videoIngest = false) => {
     if (!file) return;
+    const lowerName = file.name.toLowerCase();
+    const isVideo = isVideoName(file.name);
+    if (isVideo && !videoIngest) {
+      setError(
+        "Upload .mp4 hanya tersedia untuk kartu Cold Open dan Continuous Flow.",
+      );
+      return;
+    }
+    const allowed = isVideo ? VIDEO_EXTENSIONS : DOCUMENT_EXTENSIONS;
+    if (!allowed.some((ext) => lowerName.endsWith(ext))) {
+      setError(
+        isVideo
+          ? "Format video tidak didukung. Gunakan .mp4."
+          : "Format tidak didukung. Gunakan .pdf, .txt, .md, atau .docx.",
+      );
+      return;
+    }
+    const limitMb = isVideo ? MAX_VIDEO_MB : MAX_DOCUMENT_MB;
+    if (file.size > limitMb * 1024 * 1024) {
+      setError(`Ukuran ${isVideo ? "video" : "file"} melebihi batas ${limitMb} MB.`);
+      return;
+    }
     const target = getInput(styleKey).fileTarget;
     const formData = new FormData();
     formData.append("file", file);
@@ -306,7 +359,11 @@ export default function SpecialGenreSettings() {
         xhr.onerror = () => reject(new Error("Gagal mengunggah file"));
         xhr.send(formData);
       });
-      setNotice(`File ${file.name} berhasil disimpan ke dataset style ini.`);
+      setNotice(
+        isVideo
+          ? `Video ${file.name} diterima. Analisis multimodal Muse berjalan; dataset masuk otomatis ke Dataset Terpadu setelah selesai.`
+          : `File ${file.name} berhasil disimpan ke dataset style ini.`,
+      );
       await refresh(styleKey);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Gagal mengunggah file");
@@ -424,8 +481,9 @@ export default function SpecialGenreSettings() {
           Visual Style &amp; Genre Isolated Training
         </h2>
         <p className="text-sm text-zinc-400">
-          Kelola URL YouTube, file naskah/PDF referensi, dan catatan manual untuk melatih Polya AI
-          Screenwriter &amp; Director secara terisolasi per Visual Style dan Genre.
+          Kelola URL YouTube, file naskah/PDF referensi, catatan manual, dan klip video .mp4
+          (Cold Open &amp; Continuous Flow) untuk melatih Polya AI Screenwriter &amp; Director
+          secara terisolasi per Visual Style dan Genre.
         </p>
       </div>
 
@@ -482,6 +540,7 @@ export default function SpecialGenreSettings() {
             const queue = datasets[style.style_key] || [];
             const isBusy = Boolean(busy[style.style_key]);
             const progress = uploading[style.style_key];
+            const videoIngest = isVideoStyle(style);
             const statusLabel =
               style.training_status === "training"
                 ? "Training"
@@ -490,8 +549,9 @@ export default function SpecialGenreSettings() {
                   : style.training_status === "failed"
                     ? "Failed"
                     : "Idle";
-            const readyCount =
-              (style.url_count || 0) + (style.file_count || 0) + (style.notes_count || 0);
+            const readyCount = queue.filter((item) =>
+              ["queued", "failed"].includes((item.status || "").toLowerCase()),
+            ).length;
 
             return (
               <div
@@ -633,16 +693,36 @@ export default function SpecialGenreSettings() {
                         <label className="flex flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-zinc-700 bg-zinc-950/60 px-3 py-5 text-center cursor-pointer hover:border-amber-600">
                           <Upload className="w-5 h-5 text-amber-400" />
                           <span className="text-xs text-zinc-300">
-                            Pilih file .pdf / .txt / .md / .docx
+                            {videoIngest
+                              ? "Pilih .pdf / .txt / .md / .docx — atau klip video .mp4"
+                              : "Pilih file .pdf / .txt / .md / .docx"}
                           </span>
-                          <span className="text-[10px] text-zinc-500">Maksimal 25 MB per file</span>
+                          <span className="text-[10px] text-zinc-500">
+                            {videoIngest
+                              ? "Dokumen maks. 25 MB · Video .mp4 maks. 150 MB (1–3 menit)"
+                              : "Maksimal 25 MB per file"}
+                          </span>
+                          {videoIngest && (
+                            <span className="text-[10px] text-amber-500/80">
+                              Video .mp4 dianalisis Muse (keyframe + audio) menjadi dataset
+                              Screenwriter &amp; Director
+                            </span>
+                          )}
                           <input
                             type="file"
-                            accept=".pdf,.txt,.md,.docx"
+                            accept={
+                              videoIngest
+                                ? ".pdf,.txt,.md,.docx,.mp4,video/mp4"
+                                : ".pdf,.txt,.md,.docx"
+                            }
                             className="hidden"
                             disabled={isBusy}
                             onChange={(e) => {
-                              void handleUpload(style.style_key, e.target.files?.[0] || null);
+                              void handleUpload(
+                                style.style_key,
+                                e.target.files?.[0] || null,
+                                videoIngest,
+                              );
                               e.target.value = "";
                             }}
                           />
@@ -756,9 +836,14 @@ export default function SpecialGenreSettings() {
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <span className="flex items-center gap-1.5 text-xs text-zinc-300 truncate max-w-[70%]">
-                                  <ItemIcon type={item.item_type} />
+                                  <ItemIcon type={item.item_type} fileName={item.file_name} />
                                   {item.file_name || item.title || item.video_id || item.normalized_url ||
                                     `Item ${item.id}`}
+                                  {item.item_type === "file" && isVideoName(item.file_name) && (
+                                    <span className="rounded bg-amber-950 text-amber-400 border border-amber-800 px-1 py-0.5 text-[9px] uppercase">
+                                      mp4
+                                    </span>
+                                  )}
                                 </span>
                                 <span
                                   className={`flex items-center gap-1 text-[10px] px-1.5 py-0.5 rounded uppercase font-semibold ${statusClass(item.status)}`}
@@ -775,7 +860,22 @@ export default function SpecialGenreSettings() {
                                   {item.error_message ||
                                     (item.item_type === "url"
                                       ? `Director: ${item.director_status || "-"} · Writer: ${item.screenwriter_status || "-"}`
-                                      : `${item.chunk_count || 0} chunk terindeks`)}
+                                      : item.item_type === "file" && isVideoName(item.file_name)
+                                        ? [
+                                            formatClipDuration(item.duration_sec)
+                                              ? `⏱ ${formatClipDuration(item.duration_sec)}`
+                                              : null,
+                                            item.frame_count ? `${item.frame_count} frame` : null,
+                                            item.has_analysis
+                                              ? "analisis multimodal siap"
+                                              : item.status === "processing"
+                                                ? "Muse menganalisis…"
+                                                : null,
+                                            `${item.chunk_count || 0} chunk terindeks`,
+                                          ]
+                                            .filter(Boolean)
+                                            .join(" · ")
+                                        : `${item.chunk_count || 0} chunk terindeks`)}
                                 </span>
                                 <div className="flex items-center gap-1 shrink-0">
                                   {item.item_type === "note" && (

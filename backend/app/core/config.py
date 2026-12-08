@@ -74,6 +74,29 @@ class Settings(BaseSettings):
     meta_api_key: str = ""
     meta_default_model: str = "muse-image-1.0"
 
+    # Muse Multimodal — video clip analysis for isolated training (Cold Open / Continuous Flow)
+    # Frame-sampled video understanding goes through 9router combo `geminis`.
+    muse_video_model: str = "geminis"
+    muse_video_base_url: str = ""  # empty -> effective_llm_base_url (9Router)
+    muse_video_api_key: str = ""  # empty -> effective_llm_api_key
+    muse_video_timeout_seconds: float = 300.0
+    muse_video_max_frames: int = 8
+    muse_video_frame_long_edge: int = 640
+    video_upload_max_mb: int = 150
+    video_max_duration_seconds: float = 360.0
+
+    @property
+    def effective_muse_video_base_url(self) -> str:
+        return (self.muse_video_base_url or self.effective_llm_base_url).rstrip("/")
+
+    @property
+    def effective_muse_video_api_key(self) -> str:
+        return self.muse_video_api_key or self.effective_llm_api_key
+
+    @property
+    def video_upload_max_bytes(self) -> int:
+        return max(1, int(self.video_upload_max_mb)) * 1024 * 1024
+
     @property
     def effective_preview_storage_path(self) -> Path:
         if self.preview_storage_path.is_absolute():

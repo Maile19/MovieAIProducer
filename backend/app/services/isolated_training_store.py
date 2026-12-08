@@ -16,6 +16,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -60,8 +61,12 @@ _SCREENWRITER_TERMS = (
 )
 
 _YT_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
-_ALLOWED_FILE_EXTENSIONS = {".pdf", ".txt", ".md", ".docx"}
-_MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB
+DOCUMENT_EXTENSIONS = frozenset({".pdf", ".txt", ".md", ".docx"})
+VIDEO_EXTENSIONS = frozenset({".mp4"})
+_ALLOWED_FILE_EXTENSIONS = DOCUMENT_EXTENSIONS | VIDEO_EXTENSIONS
+_MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25 MB — dokumen teks
+_MAX_VIDEO_FILE_SIZE_BYTES = 150 * 1024 * 1024  # 150 MB — klip 1-3 menit
+VIDEO_TMP_DIR = PROJECT_ROOT / "data" / "isolated_training_video_tmp"
 _CHUNK_MAX_CHARS = 1200
 _CHUNK_OVERLAP_CHARS = 200
 _SINGLE_PATTERNS = (
@@ -143,6 +148,28 @@ def normalize_youtube_url(url: str) -> str:
     return base
 
 
+def is_video_file_name(filename: str) -> bool:
+    return Path(str(filename or "")).suffix.lower() in VIDEO_EXTENSIONS
+
+
+def validate_upload(file_name: str, size_bytes: int, *, max_video_bytes: int | None = None) -> str:
+    """Validate extension + size; returns the media kind (``document`` | ``video``)."""
+    suffix = Path(str(file_name or "")).suffix.lower()
+    if suffix not in _ALLOWED_FILE_EXTENSIONS:
+        raise ValueError(
+            f"Ekstensi {suffix or '(kosong)'} tidak didukung. "
+            "Gunakan PDF, TXT, MD, DOCX, atau MP4 (video untuk Cold Open / Continuous Flow)."
+        )
+    if suffix in VIDEO_EXTENSIONS:
+        limit = int(max_video_bytes or _MAX_VIDEO_FILE_SIZE_BYTES)
+        if size_bytes > limit:
+            raise ValueError(f"Ukuran video melebihi batas {limit // (1024 * 1024)} MB.")
+        return "video"
+    if size_bytes > _MAX_FILE_SIZE_BYTES:
+        raise ValueError("Ukuran file melebihi batas 25 MB.")
+    return "document"
+
+
 def extract_text_from_bytes(
     filename: str,
     payload: bytes,
@@ -151,7 +178,11 @@ def extract_text_from_bytes(
 ) -> str:
     """Cleanly extract text from .txt/.md/.pdf/.docx uploads."""
     suffix = Path(filename).suffix.lower()
-    if suffix not in _ALLOWED_FILE_EXTENSIONS:
+    if suffix in VIDEO_EXTENSIONS:
+        raise ValueError(
+            "File .mp4 dianalisis lewat pipeline multimodal (video_multimodal), bukan ekstraksi teks."
+        )
+    if suffix not in DOCUMENT_EXTENSIONS:
         raise ValueError(f"Ekstensi {suffix} tidak didukung. Gunakan PDF, TXT, MD, atau DOCX.")
     if len(payload) > _MAX_FILE_SIZE_BYTES:
         raise ValueError("Ukuran file melebihi batas 25 MB.")
@@ -330,6 +361,21 @@ class IsolatedTrainingStore:
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
+    @staticmethod
+    def _ensure_video_columns(conn: sqlite3.Connection) -> None:
+        """Additive migration for multimodal .mp4 ingestion metadata."""
+        table = "isolated_training_files"
+        existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        additions = (
+            ("media_type", "TEXT"),
+            ("duration_sec", "REAL"),
+            ("frame_count", "INTEGER"),
+            ("analysis_json", "TEXT"),
+        )
+        for column, sql_type in additions:
+            if column not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {sql_type}")
+
     def _init_db(self) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -389,6 +435,7 @@ class IsolatedTrainingStore:
                 """
             )
             self._ensure_item_agent_columns(conn, "isolated_training_files")
+            self._ensure_video_columns(conn)
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_iso_files_style_status "
                 "ON isolated_training_files(style_key, status)"
@@ -951,6 +998,102 @@ class IsolatedTrainingStore:
             "status": "queued",
         }
 
+    def add_video_file(
+        self,
+        style_key: str,
+        file_name: str,
+        payload: bytes,
+        target_agents: Iterable[str] | None = None,
+        *,
+        max_bytes: int | None = None,
+    ) -> dict[str, Any]:
+        """Stage a ``.mp4`` clip for multimodal analysis.
+
+        The clip is written to a scratch folder (never the permanent dataset
+        folder) and announced as ``processing`` so the training button cannot
+        index an empty document while Muse is still reading the frames.
+        """
+        key = self.require_style_key(style_key)
+        kind = validate_upload(file_name, len(payload), max_video_bytes=max_bytes)
+        if kind != "video":
+            raise ValueError("add_video_file hanya menerima file .mp4.")
+
+        now = time.time()
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(file_name).name).strip("_") or "clip.mp4"
+        VIDEO_TMP_DIR.mkdir(parents=True, exist_ok=True)
+        staged_path = VIDEO_TMP_DIR / f"{int(now)}_{uuid.uuid4().hex[:8]}_{safe_name}"
+        staged_path.write_bytes(payload)
+
+        with self._connect() as conn:
+            cursor = conn.execute(
+                """
+                INSERT INTO isolated_training_files (
+                    style_key, file_name, stored_path, extension, title, extracted_text,
+                    target_agents, status, media_type, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, '', ?, 'processing', 'video/mp4', ?, ?)
+                """,
+                (
+                    key,
+                    Path(file_name).name,
+                    str(staged_path),
+                    Path(file_name).suffix.lower(),
+                    Path(file_name).name,
+                    self._agents_to_str(target_agents),
+                    now,
+                    now,
+                ),
+            )
+            item_id = int(cursor.lastrowid or 0)
+            conn.commit()
+
+        return {
+            "id": item_id,
+            "style_key": key,
+            "item_type": "file",
+            "file_name": Path(file_name).name,
+            "stored_path": str(staged_path),
+            "size_bytes": len(payload),
+            "media_type": "video/mp4",
+            "status": "processing",
+            "target_agents": sorted(self._agents_to_str(target_agents).split(",")),
+        }
+
+    def attach_video_analysis(
+        self,
+        item_id: int,
+        *,
+        markdown: str,
+        analysis: dict[str, Any],
+        duration_sec: float,
+        frame_count: int,
+    ) -> None:
+        """Persist the Muse analysis as trainable text and drop the staged clip."""
+        self.update_item(
+            "file",
+            item_id,
+            extracted_text=markdown,
+            analysis_json=json.dumps(analysis, ensure_ascii=False),
+            duration_sec=float(duration_sec),
+            frame_count=int(frame_count),
+            status="queued",
+            error_message=None,
+            stored_path="",
+        )
+
+    @staticmethod
+    def video_tmp_path(item: dict[str, Any]) -> str | None:
+        """Return the staged clip path only while it lives inside the scratch dir."""
+        raw = str(item.get("stored_path") or "").strip()
+        if not raw:
+            return None
+        path = Path(raw)
+        try:
+            if path.is_file() and VIDEO_TMP_DIR in path.parents:
+                return str(path)
+        except OSError:
+            return None
+        return None
+
     def add_note(
         self,
         style_key: str,
@@ -1040,6 +1183,12 @@ class IsolatedTrainingStore:
                     data = self._row_to_dict(row)
                     data["item_type"] = item_type
                     data.pop("extracted_text", None)
+                    analysis_raw = data.pop("analysis_json", None)
+                    if item_type == "file":
+                        data["has_analysis"] = bool(analysis_raw)
+                    if data.get("stored_path"):
+                        data["tmp_clip_pending"] = True
+                    data.pop("stored_path", None)
                     items.append(data)
         items.sort(key=lambda row: (float(row.get("created_at") or 0), int(row["id"])), reverse=True)
         return items
@@ -1076,7 +1225,8 @@ class IsolatedTrainingStore:
         allowed = {
             "status", "error_message", "director_job_id", "screenwriter_job_id",
             "director_status", "screenwriter_status", "trained_at", "title",
-            "chunk_count", "extracted_text",
+            "chunk_count", "extracted_text", "stored_path", "media_type",
+            "duration_sec", "frame_count", "analysis_json",
         }
         updates = {key: value for key, value in fields.items() if key in allowed}
         if not updates:
@@ -1122,8 +1272,11 @@ class IsolatedTrainingStore:
             conn.commit()
         if item_type == "file" and data.get("stored_path"):
             path = Path(str(data["stored_path"]))
-            if path.is_file() and DATASETS_DIR in path.parents:
-                path.unlink(missing_ok=True)
+            try:
+                if path.is_file() and (DATASETS_DIR in path.parents or VIDEO_TMP_DIR in path.parents):
+                    path.unlink(missing_ok=True)
+            except OSError:
+                pass
         data["deleted_chunks"] = chunks
         return data
 
