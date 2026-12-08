@@ -91,6 +91,23 @@ export const AI_RENDER_PROVIDERS: AIProviderSpec[] = [
 
   // === 2. PRIORITY CLOUD MODELS ===
   {
+    id: 'meta-muse',
+    name: 'Meta Muse Image 1.0',
+    vendor: 'Meta Model API (dev.meta.ai)',
+    category: 'priority',
+    badge: 'Generate + Edit • Conversation',
+    supportsVisualAnchor: true,
+    defaultBaseUrl: 'https://api.meta.ai/v1',
+    defaultModelId: 'muse-image-1.0',
+    modelOptions: [
+      { id: 'muse-image-1.0', label: 'muse-image-1.0 (Generate & Edit)' },
+    ],
+    apiKeyPlaceholder: 'MODEL_API_KEY (dev.meta.ai dashboard)',
+    requiresApiKey: true,
+    portalUrl: 'https://dev.meta.ai/',
+    portalLabel: 'Meta Model API',
+  },
+  {
     id: 'qwen-image-3',
     name: 'Qwen Image 3.0',
     vendor: 'Alibaba Model Studio',

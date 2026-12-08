@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     ninerouter_timeout_seconds: float = 60.0
     ninerouter_max_retries: int = 2
 
+    # Meta Model API (dev.meta.ai) — Muse Image generation & editing
+    meta_api_base_url: str = "https://api.meta.ai/v1"
+    meta_api_key: str = ""
+    meta_default_model: str = "muse-image-1.0"
+
     @property
     def effective_preview_storage_path(self) -> Path:
         if self.preview_storage_path.is_absolute():

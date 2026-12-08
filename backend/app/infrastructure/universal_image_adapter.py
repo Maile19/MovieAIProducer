@@ -153,6 +153,16 @@ PROVIDER_2K_CAPABILITIES: dict[str, dict[str, Any]] = {
         "direct_http_api": True,
         "notes": "OpenAI /images/generations & /images/edits capped at 1K/1536px with multipart image reference.",
     },
+    "meta-muse": {
+        "native_2k": False,
+        "image_reference": True,
+        "separate_negative": False,
+        "direct_http_api": True,
+        "notes": (
+            "Meta Model API (dev.meta.ai) muse-image-1.0: /images/generations & JSON /images/edits "
+            "accept reference images; size only selects aspect ratio, generator owns resolution."
+        ),
+    },
 }
 
 AUTO_ROUTE_2K_PRIORITY: tuple[str, ...] = (
@@ -549,6 +559,19 @@ class UniversalImageAdapter:
                         return {"ok": False, "message": f"Adobe Auth error ({res.status_code}): Invalid token or client_id"}
                     return {"ok": True, "message": f"✓ Adobe Firefly 4: Gateway reachable ({res.status_code})"}
 
+                # 10b. Meta Model API — Muse Image (dev.meta.ai)
+                elif provider_id in ("meta-muse", "meta-muse-image", "muse-image", "dev-meta", "meta-ai"):
+                    probe_url = f"{clean_url or 'https://api.meta.ai/v1'}/models"
+                    headers = {"Authorization": f"Bearer {clean_key}"} if clean_key else {}
+                    res = await client.get(probe_url, headers=headers)
+                    if res.status_code == 200:
+                        return {"ok": True, "message": "✓ Meta Muse Image: Model API key verified (200 OK)"}
+                    elif res.status_code in (401, 403):
+                        return {"ok": False, "message": f"Meta Auth error ({res.status_code}): Invalid MODEL_API_KEY"}
+                    elif res.status_code in (404, 405):
+                        return {"ok": True, "message": f"✓ Meta Muse Image: Endpoint reachable ({probe_url})"}
+                    return {"ok": False, "message": f"HTTP {res.status_code}: {res.text[:120]}"}
+
                 # 11. Standard OpenAI-compatible (GPT 2.6, Seedream BytePlus, Grok, etc.)
                 else:
                     if provider_id == "seedream-5-5" and "aliyuncs.com" in clean_url.lower() and (
@@ -617,6 +640,8 @@ class UniversalImageAdapter:
             provider_id = "google-flow"
         elif provider_id == "nano-banana-2.1":
             provider_id = "nano-banana-2-1"
+        elif provider_id in ("meta-muse-image", "muse-image", "muse-image-1.0", "dev-meta", "meta-ai"):
+            provider_id = "meta-muse"
 
         width, height = _resolve_dimensions(
             request.aspect_ratio, request.width, request.height, provider_id=provider_id
@@ -641,6 +666,8 @@ class UniversalImageAdapter:
                 return await self._generate_kling(request, width, height)
             elif provider_id == "adobe-firefly-4":
                 return await self._generate_adobe_firefly(request, width, height)
+            elif provider_id == "meta-muse":
+                return await self._generate_meta_muse(request, width, height)
             else:
                 # 9Router, seedream-5-5, gpt-2-6, grok-imagine-2-0, midjourney-v8-2, etc.
                 return await self._generate_openai_compatible(request, width, height)
@@ -1310,6 +1337,132 @@ class UniversalImageAdapter:
                 raise last_err
 
             raise last_err or RuntimeError(f"{req.provider_id} call failed for model {model_id}")
+
+    async def _generate_meta_muse(
+        self, req: UniversalImageRequest, width: int, height: int
+    ) -> UniversalImageResult:
+        """Generate (or reference-edit) stills with Meta Model API ``muse-image-1.0``.
+
+        Muse Image is OpenAI-compatible on ``/images/generations`` and ``/images/edits``.
+        Text-to-image goes to ``/images/generations``; when reference stills exist
+        (character DNA plate, costume, environment) the Meta-specific JSON ``images``
+        array is sent to ``/images/edits`` so identity/wardrobe anchors carry through.
+        ``size`` only selects the aspect ratio — the generator owns final resolution.
+        """
+        base_url = (
+            req.base_url_override
+            or getattr(self.settings, "meta_api_base_url", "")
+            or "https://api.meta.ai/v1"
+        ).rstrip("/")
+        api_key = (req.api_key_override or getattr(self.settings, "meta_api_key", "") or "").strip()
+        if not api_key:
+            raise ValueError("API Key is required for Meta Muse Image (dev.meta.ai).")
+        model_id = (
+            req.model_id
+            or getattr(self.settings, "meta_default_model", "")
+            or "muse-image-1.0"
+        ).strip()
+
+        effective_prompt = fold_negative_bans_into_positive(
+            req.prompt,
+            req.negative_prompt,
+            style_code=req.style_code,
+        )
+
+        ref_entries: list[dict[str, str]] = []
+        ref_max_dim = 1536 if req.filename_suffix else 1280
+        for ref_path in (req.reference_image_paths or [])[:3]:
+            prepared = _prepare_reference_bytes(ref_path, max_dim=ref_max_dim)
+            if not prepared:
+                continue
+            ref_raw, ref_mime, _ = prepared
+            ref_b64 = base64.b64encode(ref_raw).decode("utf-8")
+            ref_entries.append({"image_url": f"data:{ref_mime};base64,{ref_b64}"})
+
+        use_edit_endpoint = bool(ref_entries)
+        call_url = (
+            f"{base_url}/images/edits"
+            if use_edit_endpoint
+            else f"{base_url}/images/generations"
+        )
+
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "prompt": effective_prompt,
+            "n": 1,
+            "size": f"{max(width, 256)}x{max(height, 256)}",
+            "response_format": "b64_json",
+            "output_format": "png",
+        }
+        if use_edit_endpoint:
+            payload["images"] = ref_entries
+        if req.seed is not None:
+            payload["seed"] = req.seed
+
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_seconds)) as client:
+            res = await client.post(call_url, headers=headers, json=payload)
+
+            # Muse rejects unknown/unsupported knobs with HTTP 400 — retry once without them.
+            if res.status_code == 400:
+                err_low = res.text.lower()
+                retry_payload = dict(payload)
+                changed = False
+                if "size" in err_low or "aspect" in err_low:
+                    retry_payload["size"] = "auto"
+                    changed = True
+                if "output_format" in err_low:
+                    retry_payload.pop("output_format", None)
+                    changed = True
+                if "seed" in err_low or "unknown" in err_low:
+                    retry_payload.pop("seed", None)
+                    changed = True
+                if changed:
+                    res = await client.post(call_url, headers=headers, json=retry_payload)
+
+            if res.status_code in (401, 403):
+                raise RuntimeError(
+                    f"Meta Muse Image auth failed ({res.status_code}): {res.text[:180]}"
+                )
+            if (
+                res.status_code == 429
+                or "rate limit" in res.text.lower()
+                or "quota" in res.text.lower()
+            ):
+                raise RuntimeError(
+                    f"Rate limit / Quota exceeded on Meta Muse Image (HTTP {res.status_code}): {res.text[:180]}"
+                )
+            if res.status_code != 200:
+                raise RuntimeError(
+                    f"Meta Muse Image call failed ({res.status_code}): {res.text[:200]}"
+                )
+
+            raw_bytes = await self._extract_openai_image_bytes(client, res, req.provider_id)
+
+        local_path, local_url, mime_type, actual_w, actual_h = _save_raw_image(
+            raw_bytes,
+            req.provider_id,
+            self.storage_path,
+            self.public_url_prefix,
+            filename_suffix=req.filename_suffix,
+            fallback_width=width,
+            fallback_height=height,
+        )
+        return UniversalImageResult(
+            local_path=local_path,
+            local_url=local_url,
+            provider_id=req.provider_id,
+            model_id=model_id,
+            width=actual_w,
+            height=actual_h,
+            is_2k=max(actual_w, actual_h) >= 1920,
+            seed=req.seed,
+            mime_type=mime_type,
+        )
 
     async def _generate_openai_compatible(
         self, req: UniversalImageRequest, width: int, height: int
