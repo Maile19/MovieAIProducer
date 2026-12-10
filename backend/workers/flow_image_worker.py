@@ -2468,36 +2468,41 @@ def _dismiss_cookie_bars(page: Page) -> bool:
     return present
 
 
-def _click_generate_button(page: Page, gen_loc, card_label: str = "") -> bool:
-    """Click the Flow generate button with bounded interception recovery.
+def _safe_click(page: Page, loc, card_label: str = "", what: str = "click") -> bool:
+    """Click with bounded cookie-bar interception recovery.
 
-    Attempt 1: normal click. Attempt 2: dismiss cookie bars, normal click.
-    Attempt 3: force click (same pattern used for other overlay-prone
-    buttons in this worker). Returns False only when gen_loc is None;
-    a failing force click propagates so the job failover stays in charge.
+    Attempt 1: normal click (5s). Attempt 2: dismiss cookie bars, normal
+    click (5s). Attempt 3: force click (pattern used elsewhere in this
+    worker for overlay-prone buttons). Returns False only when loc is
+    None; a failing force click propagates to the caller.
     """
-    if gen_loc is None:
+    if loc is None:
         return False
     try:
-        gen_loc.click(timeout=5000)
+        loc.click(timeout=5000)
         return True
     except Exception as exc:
         first_line = str(exc).splitlines()[0] if str(exc) else "click failed"
         logger.warning(
-            f"[{card_label}] Generate click intercepted/timed out ({first_line}); "
+            f"[{card_label}] {what} intercepted/timed out ({first_line}); "
             "dismissing cookie bars and retrying once..."
         )
     _dismiss_cookie_bars(page)
     try:
-        gen_loc.click(timeout=5000)
+        loc.click(timeout=5000)
         return True
     except Exception as exc:
         first_line = str(exc).splitlines()[0] if str(exc) else "click failed"
         logger.warning(
-            f"[{card_label}] Generate retry failed ({first_line}); force-click fallback..."
+            f"[{card_label}] {what} retry failed ({first_line}); force-click fallback..."
         )
-    gen_loc.click(force=True)
+    loc.click(force=True)
     return True
+
+
+def _click_generate_button(page: Page, gen_loc, card_label: str = "") -> bool:
+    """Click the Flow generate button with bounded interception recovery."""
+    return _safe_click(page, gen_loc, card_label, "Generate click")
 
 
 def _is_locator_disabled(loc) -> bool:
@@ -2925,10 +2930,11 @@ def execute_flow_generation(
     ]), timeout_ms=3000)
 
     if settings_btn:
+        _dismiss_cookie_bars(page)
         try:
             btn_txt = settings_btn.inner_text().strip().replace("\n", " ")
             logger.info(f"[{card_label}] Pemicu setelan ditemukan ('{btn_txt}'). Target Aspect Ratio: '{aspect_ratio}'.")
-            settings_btn.click()
+            _safe_click(page, settings_btn, card_label, "Settings/aspect-ratio click")
             try:
                 page.wait_for_selector(".cdk-overlay-pane", timeout=2500)
             except Exception:

@@ -115,3 +115,33 @@ def test_click_generate_falls_back_to_force_after_bounded_retries():
 def test_click_generate_none_locator_returns_false():
     page = FakePage(bar_visible=False)
     assert fiw._click_generate_button(page, None, "Card X") is False
+
+
+def test_safe_click_retries_after_dismissal_without_force():
+    page = FakePage(bar_visible=False)
+    loc = FakeLocator(visible=True)
+    loc.fail_times = 1
+    assert fiw._safe_click(page, loc, "Card X", "Settings/aspect-ratio click") is True
+    assert len(loc.clicks) == 2
+    assert all(force is False for _, force in loc.clicks)
+
+
+def test_safe_click_falls_back_to_force_after_bounded_retries():
+    page = FakePage(bar_visible=False)
+    loc = FakeLocator(visible=True)
+    loc.fail_times = 2
+    assert fiw._safe_click(page, loc, "Card X", "Settings/aspect-ratio click") is True
+    assert len(loc.clicks) == 3
+    assert loc.clicks[-1][1] is True
+
+
+def test_safe_click_none_locator_returns_false():
+    page = FakePage(bar_visible=False)
+    assert fiw._safe_click(page, None, "Card X", "Settings/aspect-ratio click") is False
+
+
+def test_safe_click_first_try_success_never_dismisses():
+    page = FakePage(bar_visible=True)
+    loc = FakeLocator(visible=True)
+    assert fiw._safe_click(page, loc, "Card X", "Settings/aspect-ratio click") is True
+    assert loc.clicks == [(5000, False)]
