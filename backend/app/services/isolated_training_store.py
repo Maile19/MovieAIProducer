@@ -158,7 +158,7 @@ def validate_upload(file_name: str, size_bytes: int, *, max_video_bytes: int | N
     if suffix not in _ALLOWED_FILE_EXTENSIONS:
         raise ValueError(
             f"Ekstensi {suffix or '(kosong)'} tidak didukung. "
-            "Gunakan PDF, TXT, MD, DOCX, atau MP4 (video untuk Cold Open / Continuous Flow)."
+            "Gunakan PDF, TXT, MD, DOCX, atau MP4."
         )
     if suffix in VIDEO_EXTENSIONS:
         limit = int(max_video_bytes or _MAX_VIDEO_FILE_SIZE_BYTES)
@@ -344,6 +344,17 @@ class IsolatedTrainingStore:
         self._init_db()
         self.import_legacy_special_genre_jobs()
 
+    def reap_stuck_workers(self) -> None:
+        """Move PROCESSING items that have timed out (> 1h) to FAILED."""
+        timeout = time.time() - 3600
+        with self._connect() as conn:
+            for table in ("isolated_training_urls", "isolated_training_files"):
+                conn.execute(
+                    f"UPDATE {table} SET status = 'failed', error_message = 'Worker timeout' "
+                    f"WHERE status = 'processing' AND updated_at < ?",
+                    (timeout,),
+                )
+
     # ------------------------------------------------------------------
     # Connection / schema
     # ------------------------------------------------------------------
@@ -502,6 +513,16 @@ class IsolatedTrainingStore:
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_iso_runs_style "
                 "ON isolated_training_runs(style_key, started_at DESC)"
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS technique_usage (
+                    style_key TEXT PRIMARY KEY,
+                    enabled_train INTEGER NOT NULL DEFAULT 1,
+                    enabled_use INTEGER NOT NULL DEFAULT 1,
+                    updated_at REAL NOT NULL
+                )
+                """
             )
             conn.commit()
 
@@ -703,10 +724,12 @@ class IsolatedTrainingStore:
         local = self._local_counts()
         director_kb = self._director_kb_counts()
         screenwriter_kb = self._screenwriter_kb_counts()
+        usage_map = self._usage_map()
 
         result: list[dict[str, Any]] = []
         for entry in get_isolated_training_catalog():
             key = entry["style_key"]
+            usage = usage_map.get(key, {"enabled_train": True, "enabled_use": True})
             counts = local.get(key, {})
             queued = int(counts.get("queued_count", 0))
             processing = int(counts.get("processing_count", 0))
@@ -745,9 +768,71 @@ class IsolatedTrainingStore:
                     "trained_count": trained_items,
                     "training_status": training_status,
                     "last_trained_at": counts.get("last_trained_at"),
+                    "enabled_train": bool(usage["enabled_train"]),
+                    "enabled_use": bool(usage["enabled_use"]),
                 }
             )
         return result
+
+    def _usage_map(self) -> dict[str, dict[str, bool]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT style_key, enabled_train, enabled_use FROM technique_usage"
+            ).fetchall()
+        return {
+            str(row["style_key"]): {
+                "enabled_train": bool(row["enabled_train"]),
+                "enabled_use": bool(row["enabled_use"]),
+            }
+            for row in rows
+        }
+
+    def get_usage(self, style_key: str) -> dict[str, Any]:
+        key = self.require_style_key(style_key)
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT enabled_train, enabled_use FROM technique_usage WHERE style_key = ?",
+                (key,),
+            ).fetchone()
+        if row is None:
+            return {"style_key": key, "enabled_train": True, "enabled_use": True}
+        return {
+            "style_key": key,
+            "enabled_train": bool(row["enabled_train"]),
+            "enabled_use": bool(row["enabled_use"]),
+        }
+
+    def set_usage(
+        self,
+        style_key: str,
+        *,
+        enabled_train: bool | None = None,
+        enabled_use: bool | None = None,
+    ) -> dict[str, Any]:
+        current = self.get_usage(style_key)
+        merged = {
+            "enabled_train": current["enabled_train"] if enabled_train is None else bool(enabled_train),
+            "enabled_use": current["enabled_use"] if enabled_use is None else bool(enabled_use),
+        }
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO technique_usage (style_key, enabled_train, enabled_use, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(style_key) DO UPDATE SET
+                    enabled_train = excluded.enabled_train,
+                    enabled_use = excluded.enabled_use,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    current["style_key"],
+                    int(merged["enabled_train"]),
+                    int(merged["enabled_use"]),
+                    time.time(),
+                ),
+            )
+            conn.commit()
+        return {"style_key": current["style_key"], **merged}
 
     def add_url(
         self,
@@ -1321,6 +1406,13 @@ class IsolatedTrainingStore:
                 )
             conn.commit()
         return len(chunks)
+
+    def chunks_by_style_key(self, style_key: str, track: str | None = None) -> list[dict[str, Any]]:
+        """Resolve a style_key to its namespace, then read via ``chunks_by_namespace``."""
+        target = get_isolated_training_target(style_key)
+        if target is None:
+            return []
+        return self.chunks_by_namespace(str(target["director_namespace"]), track=track)
 
     def chunks_by_namespace(self, namespace: str, track: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:

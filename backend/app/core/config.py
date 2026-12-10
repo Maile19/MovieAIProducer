@@ -74,9 +74,9 @@ class Settings(BaseSettings):
     meta_api_key: str = ""
     meta_default_model: str = "muse-image-1.0"
 
-    # Muse Multimodal — video clip analysis for isolated training (Cold Open / Continuous Flow)
-    # Frame-sampled video understanding goes through 9router combo `geminis`.
-    muse_video_model: str = "geminis"
+    # Muse Multimodal — video clip analysis for isolated training (all 23 cards)
+    # Frame-sampled video understanding goes through 9router combo `muse`.
+    muse_video_model: str = "muse"
     muse_video_base_url: str = ""  # empty -> effective_llm_base_url (9Router)
     muse_video_api_key: str = ""  # empty -> effective_llm_api_key
     muse_video_timeout_seconds: float = 300.0

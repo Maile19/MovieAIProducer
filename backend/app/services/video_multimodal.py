@@ -1,16 +1,16 @@
 """Muse multimodal ingestion for ``.mp4`` isolated-training clips.
 
-Cold Open and Continuous Flow training cards accept raw video clips. Analysis is
-routed through 9router with the combo named ``geminis`` (an OpenAI-compatible
-chat route). ``geminis`` does not accept a ``video_url`` data part (that
-request stalls upstream), but it reads interleaved timestamped keyframes
-reliably. This module therefore:
+All isolated-training cards accept raw video clips. Analysis is
+routed through 9router with the combo named ``muse`` (an OpenAI-compatible
+chat route). The combo route reads interleaved timestamped keyframes
+reliably, so this module samples frames instead of sending a raw
+``video_url`` part. This module therefore:
 
 1. probes the clip with ``ffprobe`` (duration, resolution, fps, audio),
 2. samples evenly spaced keyframes and names each one with its timestamp,
 3. reads the audio envelope so pacing/silence cues are real, not invented,
 4. optionally transcribes dialogue when a local Whisper build is available,
-5. asks 9router combo ``geminis`` for one strict-JSON analysis split into a
+5. asks 9router combo ``muse`` for one strict-JSON analysis split into a
    Screenwriter dataset and a Director dataset,
 6. renders that analysis as a clean Markdown training document.
 
@@ -28,6 +28,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -363,15 +364,23 @@ def extract_audio_cues(video_path: str | Path) -> list[dict[str, Any]]:
     return cues[:40]
 
 
+_WHISPER_LOCK = threading.Lock()
+_WHISPER_MODEL: Any = None
+
+
 def transcribe_audio(video_path: str | Path) -> str | None:
     """Optional local Whisper pass; returns ``None`` when no backend is installed."""
+    global _WHISPER_MODEL
     try:  # pragma: no cover - depends on optional runtime packages
         from faster_whisper import WhisperModel  # type: ignore
     except Exception:
         WhisperModel = None  # type: ignore
     if WhisperModel is not None:  # pragma: no cover - optional runtime path
         try:
-            model = WhisperModel("base", device="cpu", compute_type="int8")
+            with _WHISPER_LOCK:
+                if _WHISPER_MODEL is None:
+                    _WHISPER_MODEL = WhisperModel("base", device="cpu", compute_type="int8")
+                model = _WHISPER_MODEL
             segments, _ = model.transcribe(str(video_path), vad_filter=True)
             text = " ".join(segment.text.strip() for segment in segments).strip()
             return text or None
@@ -426,7 +435,7 @@ def _build_content(frames: list[dict[str, Any]], cues: list[dict[str, Any]], tra
 
 
 def _extract_json(raw: str) -> dict[str, Any]:
-    """Extract strict JSON from a 9router/geminis response, tolerating fences."""
+    """Extract strict JSON from a 9router/muse response, tolerating fences."""
     text = (raw or "").strip()
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text)
@@ -461,7 +470,7 @@ def analyze_with_muse(
     settings = get_settings()
     base_url = settings.effective_muse_video_base_url
     api_key = settings.effective_muse_video_api_key
-    model = (settings.muse_video_model or "geminis").strip()
+    model = (settings.muse_video_model or "muse").strip()
     payload = {
         "model": model,
         "messages": [
@@ -490,7 +499,7 @@ def analyze_with_muse(
                     f"{base_url}/chat/completions", json=payload, headers=headers
                 )
             if response.status_code != 200:
-                last_error = f"9router/geminis HTTP {response.status_code}: {response.text[:240]}"
+                last_error = f"9router/{model} HTTP {response.status_code}: {response.text[:240]}"
                 if response.status_code in (401, 403):
                     last_error += (
                         " — periksa MUSE_VIDEO_API_KEY / LLM_API_KEY (kunci 9router yang aktif)."
@@ -512,7 +521,7 @@ def analyze_with_muse(
                 parsed.setdefault("director", {})
                 parsed["_meta"] = {
                     "provider": "9router",
-                    "combo": "geminis",
+                    "combo": model,
                     "model": model,
                     "attempt": attempt,
                     "usage": data.get("usage") or {},
@@ -522,8 +531,8 @@ def analyze_with_muse(
                 return parsed
         except Exception as exc:  # noqa: BLE001 - surface the real bridge error
             last_error = f"9router bridge error: {exc}"
-        logger.warning("9router/geminis video analysis attempt %s failed: %s", attempt, last_error)
-    raise ValueError(last_error or "Analisis multimodal 9router/geminis gagal.")
+        logger.warning("9router/%s video analysis attempt %s failed: %s", model, attempt, last_error)
+    raise ValueError(last_error or f"Analisis multimodal 9router/{model} gagal.")
 
 
 # ----------------------------------------------------------------------
@@ -557,7 +566,7 @@ def render_dataset_markdown(
         f"{probe.get('width', 0)}x{probe.get('height', 0)} · {probe.get('fps', 0)} fps",
         f"- Frame dianalisis: {len(frames)} · Audio: "
         f"{'ada (' + str(probe.get('audio_codec') or 'unknown') + ')' if probe.get('has_audio') else 'tidak ada'}",
-        f"- Mesin analisis: {(analysis.get('_meta') or {}).get('model') or 'geminis'}",
+        f"- Mesin analisis: {(analysis.get('_meta') or {}).get('model') or 'muse'}",
         f"- Judul usulan: {clip.get('title_suggestion') or '-'}",
         f"- Logline: {clip.get('logline') or '-'}",
         f"- Hook window: {clip.get('hook_window_sec') or '-'} detik",

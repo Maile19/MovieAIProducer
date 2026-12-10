@@ -1083,6 +1083,24 @@ export interface FlowProxyStatus {
   detail: string;
 }
 
+export interface IsolatedTrainingUsage {
+  style_key: string;
+  enabled_train: boolean;
+  enabled_use: boolean;
+}
+
+export interface IsolatedTrainingStyleSummary {
+  style_key: string;
+  code: string;
+  name: string;
+  category: string;
+  kind?: string;
+  enabled_train?: boolean;
+  enabled_use?: boolean;
+  dataset_count: number;
+  training_status: string;
+}
+
 export interface FlowJob {
   id: string;
   project_id?: string | null;
@@ -2807,6 +2825,38 @@ export const api = {
     },
     listJobs: async (limit: number = 30): Promise<{ jobs: FlowJob[] }> => {
       return apiRequest(`/api/flow/images/jobs?limit=${limit}`);
+    },
+  },
+
+  // Isolated Training (per-style RAG datasets + usage gates)
+  isolatedTraining: {
+    getStyles: async (): Promise<{
+      total: number;
+      categories: string[];
+      styles: IsolatedTrainingStyleSummary[];
+    }> => {
+      return apiRequest("/api/v1/isolated-training/styles");
+    },
+    getDatasets: async (styleKey: string): Promise<{ style_key: string; count: number; items: unknown[] }> => {
+      return apiRequest(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/datasets`);
+    },
+    train: async (styleKey: string): Promise<{ status: string; style_key: string }> => {
+      return apiRequest(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/train`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    },
+    getUsage: async (styleKey: string): Promise<IsolatedTrainingUsage> => {
+      return apiRequest(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/usage`);
+    },
+    updateUsage: async (
+      styleKey: string,
+      patch: { enabled_train?: boolean; enabled_use?: boolean }
+    ): Promise<IsolatedTrainingUsage> => {
+      return apiRequest(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/usage`, {
+        method: "PUT",
+        body: JSON.stringify(patch),
+      });
     },
   },
 

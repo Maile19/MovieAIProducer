@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.deps import get_session
+from backend.app.domain.isolated_training_catalog import normalize_style_key
 from backend.app.services.chain_orchestrator import ChainOrchestrator
 from backend.app.services.continuous_compiler import ContinuousCompiler
 from backend.app.services.ffmpeg_chainer import FFmpegChainer
@@ -32,6 +33,7 @@ class ChainCompileRequest(BaseModel):
     j_cut_offset_sec: float = 0.75
     l_cut_offset_sec: float = 0.75
     prompt_strategy: Literal["SEAMLESS_TEMPLATE", "ISOLATED_TRAINING_DB"] = "SEAMLESS_TEMPLATE"
+    technique_allowlist: List[str] = Field(default_factory=lambda: ["continuous_flow"])
 
 
 class WorkerUpsertRequest(BaseModel):
@@ -48,6 +50,18 @@ async def compile_chain(
 ) -> Dict[str, Any]:
     db_engine = request.app.state.db_engine
     compiler = ContinuousCompiler(db_engine)
+    allowlist: List[str] = []
+    for entry in payload.technique_allowlist or ["continuous_flow"]:
+        key = normalize_style_key(entry)
+        if key is None:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Unknown technique key '{entry}'.",
+            )
+        if key not in allowlist:
+            allowlist.append(key)
+    if not allowlist:
+        allowlist = ["continuous_flow"]
     try:
         return await compiler.compile_manifest(
             project_id=payload.project_id,
@@ -61,6 +75,7 @@ async def compile_chain(
             j_cut_offset_sec=payload.j_cut_offset_sec,
             l_cut_offset_sec=payload.l_cut_offset_sec,
             prompt_strategy=payload.prompt_strategy,
+            technique_allowlist=allowlist,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -85,22 +100,27 @@ async def get_strategy_status() -> Dict[str, Any]:
             pass
 
     iso_db_path = Path("/home/ubuntu/MovieAIProducer/data/isolated_training.db")
-    trained_count = 0
-    samples = []
+    by_namespace: Dict[str, Any] = {
+        key: {"count": 0, "samples": []} for key in ("continuous_flow", "cold_open")
+    }
     if iso_db_path.exists():
         try:
             conn = sqlite3.connect(f"file:{iso_db_path}?mode=ro", uri=True, timeout=2.0)
             cursor = conn.cursor()
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='isolated_training_chunks'")
             if cursor.fetchone():
-                rows = conn.execute(
-                    "SELECT title FROM isolated_training_chunks WHERE namespace = 'CONTINUOUS_FLOW' OR track = 'CONTINUOUS_FLOW' ORDER BY created_at DESC"
-                ).fetchall()
-                trained_count = len(rows)
-                samples = [r[0] for r in rows[:5]]
+                for key in by_namespace:
+                    rows = conn.execute(
+                        "SELECT title FROM isolated_training_chunks "
+                        "WHERE LOWER(namespace) = ? ORDER BY created_at DESC",
+                        (key,),
+                    ).fetchall()
+                    by_namespace[key] = {"count": len(rows), "samples": [r[0] for r in rows[:5]]}
             conn.close()
         except Exception:
             pass
+    trained_count = by_namespace["continuous_flow"]["count"]
+    samples = by_namespace["continuous_flow"]["samples"]
 
     return {
         "SEAMLESS_TEMPLATE": {
@@ -111,7 +131,8 @@ async def get_strategy_status() -> Dict[str, Any]:
         },
         "ISOLATED_TRAINING_DB": {
             "trained_records_count": trained_count,
-            "samples": samples
+            "samples": samples,
+            "by_namespace": by_namespace,
         }
     }
 

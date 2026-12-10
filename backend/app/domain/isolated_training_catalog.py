@@ -39,8 +39,17 @@ TECHNIQUE_KEYS: tuple[str, ...] = tuple(
     entry["slug"] for entry in TECHNIQUE_CATALOG
 )
 
-# Only these training cards ingest raw video (.mp4) through the Muse multimodal pipeline.
-VIDEO_INGEST_KEYS: tuple[str, ...] = ("cold_open", "continuous_flow")
+# Every training card (18 styles + 3 special genres + 2 techniques) ingests
+# raw video (.mp4) through the Muse multimodal pipeline, isolated by style_key.
+_VIDEO_EXTENSIONS: tuple[str, ...] = (".pdf", ".txt", ".md", ".docx", ".mp4")
+
+# Additive usage map: which consumer may read each technique namespace.
+# Unknown techniques default to both consumers (no restriction).
+_TECHNIQUE_CONSUMERS: dict[str, list[str]] = {
+    "cold_open": ["screenwriter"],
+    "continuous_flow": ["chain_compiler"],
+}
+_DEFAULT_TECHNIQUE_CONSUMERS: tuple[str, ...] = ("screenwriter", "chain_compiler")
 
 VISUAL_STYLE_KEYS: tuple[str, ...] = tuple(
     f"style_{idx:02d}" for idx in range(1, len(STYLE_CATALOG) + 1)
@@ -119,8 +128,8 @@ def _build_visual_style_entries() -> list[dict[str, Any]]:
                 "screenwriter_namespace": style["code"],
                 "target_agents": ["screenwriter", "director"],
                 "kind": "visual_style",
-                "video_ingest": False,
-                "accepted_extensions": [".pdf", ".txt", ".md", ".docx"],
+                "video_ingest": True,
+                "accepted_extensions": list(_VIDEO_EXTENSIONS),
             }
         )
     return entries
@@ -148,8 +157,8 @@ def _build_special_genre_entries() -> list[dict[str, Any]]:
                 "screenwriter_namespace": slug,
                 "target_agents": ["screenwriter", "director"],
                 "kind": "special_genre",
-                "video_ingest": False,
-                "accepted_extensions": [".pdf", ".txt", ".md", ".docx"],
+                "video_ingest": True,
+                "accepted_extensions": list(_VIDEO_EXTENSIONS),
             }
         )
     return entries
@@ -177,13 +186,10 @@ def _build_technique_entries() -> list[dict[str, Any]]:
                 "screenwriter_namespace": slug,
                 "target_agents": ["screenwriter", "director"],
                 "kind": "cinematic_technique",
+                "consumers": list(_TECHNIQUE_CONSUMERS.get(slug, _DEFAULT_TECHNIQUE_CONSUMERS)),
                 "stackable": bool(tech.get("stackable", True)),
-                "video_ingest": slug in VIDEO_INGEST_KEYS,
-                "accepted_extensions": (
-                    [".pdf", ".txt", ".md", ".docx", ".mp4"]
-                    if slug in VIDEO_INGEST_KEYS
-                    else [".pdf", ".txt", ".md", ".docx"]
-                ),
+                "video_ingest": True,
+                "accepted_extensions": list(_VIDEO_EXTENSIONS),
             }
         )
     return entries
@@ -248,9 +254,25 @@ def is_cinematic_technique_key(style_key: str | None) -> bool:
 
 
 def is_video_ingest_key(style_key: str | None) -> bool:
-    """True when this training card accepts raw ``.mp4`` multimodal ingestion."""
+    """True when this training card accepts raw ``.mp4`` multimodal ingestion.
+
+    All 23 isolated-training cards (styles, special genres, techniques) accept
+    ``.mp4``; isolation is enforced by ``style_key``, not by file type.
+    """
+    return get_isolated_training_target(style_key) is not None
+
+
+def is_technique_usable_for(style_key: str | None, consumer: str | None) -> bool:
+    """True when a technique namespace may be read by the given consumer."""
     resolved = normalize_style_key(style_key)
-    return bool(resolved and resolved in VIDEO_INGEST_KEYS)
+    if resolved is None:
+        return False
+    if not is_cinematic_technique_key(resolved):
+        return True
+    if not isinstance(consumer, str) or not consumer.strip():
+        return False
+    allowed = _TECHNIQUE_CONSUMERS.get(resolved, list(_DEFAULT_TECHNIQUE_CONSUMERS))
+    return consumer.strip().lower() in allowed
 
 
 def get_cinematic_technique_targets() -> list[dict[str, Any]]:

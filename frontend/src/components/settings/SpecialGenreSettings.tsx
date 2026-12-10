@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { api } from "@/lib/api";
 import {
   AlertCircle,
   Brain,
@@ -48,6 +49,8 @@ interface IsolatedStyle {
   trained_count: number;
   training_status: TrainingStatus;
   last_trained_at?: number | null;
+  training_enabled?: boolean;
+  use_enabled?: boolean;
 }
 
 interface DatasetItem {
@@ -121,10 +124,11 @@ const DOCUMENT_EXTENSIONS = [".pdf", ".txt", ".md", ".docx"];
 const VIDEO_EXTENSIONS = [".mp4"];
 const MAX_DOCUMENT_MB = 25;
 const MAX_VIDEO_MB = 150;
-const VIDEO_INGEST_KEYS = ["cold_open", "continuous_flow"];
 
 function isVideoStyle(style: Pick<IsolatedStyle, "style_key" | "video_ingest">) {
-  return Boolean(style.video_ingest) || VIDEO_INGEST_KEYS.includes(style.style_key);
+  // Backend is the source of truth: every card sets video_ingest=true.
+  // Default to true when the flag is absent so stale catalogs still accept .mp4.
+  return style.video_ingest !== false;
 }
 
 function isVideoName(name: string | null | undefined) {
@@ -189,6 +193,7 @@ export default function SpecialGenreSettings() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<(typeof FILTERS)[number]>("Semua");
   const [error, setError] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<{ styleKey: string; message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
@@ -197,7 +202,14 @@ export default function SpecialGenreSettings() {
       const res = await fetch("/api/v1/isolated-training/styles");
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
-      setStyles(data.styles || []);
+      // Map wire flags (enabled_train/enabled_use) to card state; missing = enabled.
+      setStyles(
+        (data.styles || []).map((entry: Record<string, unknown>) => ({
+          ...entry,
+          training_enabled: (entry.enabled_train as boolean | undefined) ?? true,
+          use_enabled: (entry.enabled_use as boolean | undefined) ?? true,
+        })),
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : "Gagal memuat katalog style");
     } finally {
@@ -303,26 +315,32 @@ export default function SpecialGenreSettings() {
 
   const handleUpload = async (styleKey: string, file: File | null, videoIngest = false) => {
     if (!file) return;
+    setUploadError(null);
     const lowerName = file.name.toLowerCase();
     const isVideo = isVideoName(file.name);
     if (isVideo && !videoIngest) {
-      setError(
-        "Upload .mp4 hanya tersedia untuk kartu Cold Open dan Continuous Flow.",
-      );
+      setUploadError({
+        styleKey,
+        message: "Upload .mp4 tidak tersedia untuk kartu ini.",
+      });
       return;
     }
     const allowed = isVideo ? VIDEO_EXTENSIONS : DOCUMENT_EXTENSIONS;
     if (!allowed.some((ext) => lowerName.endsWith(ext))) {
-      setError(
-        isVideo
+      setUploadError({
+        styleKey,
+        message: isVideo
           ? "Format video tidak didukung. Gunakan .mp4."
           : "Format tidak didukung. Gunakan .pdf, .txt, .md, atau .docx.",
-      );
+      });
       return;
     }
     const limitMb = isVideo ? MAX_VIDEO_MB : MAX_DOCUMENT_MB;
     if (file.size > limitMb * 1024 * 1024) {
-      setError(`Ukuran ${isVideo ? "video" : "file"} melebihi batas ${limitMb} MB.`);
+      setUploadError({
+        styleKey,
+        message: `Ukuran ${isVideo ? "video" : "file"} melebihi batas ${limitMb} MB.`,
+      });
       return;
     }
     const target = getInput(styleKey).fileTarget;
@@ -349,9 +367,16 @@ export default function SpecialGenreSettings() {
           else {
             let detail = `HTTP ${xhr.status}`;
             try {
-              detail = JSON.parse(xhr.responseText).detail || detail;
+              const parsed = JSON.parse(xhr.responseText);
+              detail = parsed.detail || detail;
             } catch {
-              // keep HTTP status
+              // nginx returns HTML for proxy-level errors (e.g. 413)
+              if (xhr.status === 413) {
+                detail =
+                  "File terlalu besar untuk server proxy. Maksimal 150 MB per klip video.";
+              } else if (xhr.status === 401 || xhr.status === 403) {
+                detail = "Sesi berakhir. Silakan login ulang lalu coba lagi.";
+              }
             }
             reject(new Error(detail));
           }
@@ -366,7 +391,10 @@ export default function SpecialGenreSettings() {
       );
       await refresh(styleKey);
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Gagal mengunggah file");
+      setUploadError({
+        styleKey,
+        message: e instanceof Error ? e.message : "Gagal mengunggah file",
+      });
     } finally {
       setUploading((prev) => ({ ...prev, [styleKey]: null }));
       setBusyKey(styleKey, false);
@@ -470,6 +498,26 @@ export default function SpecialGenreSettings() {
     }
   };
 
+  const handleUsageToggle = async (
+    styleKey: string,
+    patch: { training_enabled?: boolean; use_enabled?: boolean },
+  ) => {
+    setBusyKey(styleKey, true);
+    setError(null);
+    try {
+      await api.isolatedTraining.updateUsage(styleKey, {
+        ...(patch.training_enabled !== undefined ? { enabled_train: patch.training_enabled } : {}),
+        ...(patch.use_enabled !== undefined ? { enabled_use: patch.use_enabled } : {}),
+      });
+      setNotice("Status training/penggunaan diperbarui.");
+      await refresh(styleKey);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Gagal mengubah status training/penggunaan");
+    } finally {
+      setBusyKey(styleKey, false);
+    }
+  };
+
   if (loading) {
     return <div className="p-4 text-zinc-400">Loading isolated training catalog...</div>;
   }
@@ -482,7 +530,7 @@ export default function SpecialGenreSettings() {
         </h2>
         <p className="text-sm text-zinc-400">
           Kelola URL YouTube, file naskah/PDF referensi, catatan manual, dan klip video .mp4
-          (Cold Open &amp; Continuous Flow) untuk melatih Polya AI Screenwriter &amp; Director
+          untuk melatih Polya AI Screenwriter &amp; Director
           secara terisolasi per Visual Style dan Genre.
         </p>
       </div>
@@ -541,6 +589,9 @@ export default function SpecialGenreSettings() {
             const isBusy = Boolean(busy[style.style_key]);
             const progress = uploading[style.style_key];
             const videoIngest = isVideoStyle(style);
+            const isTechniqueCard = style.kind === "cinematic_technique";
+            const trainOn = style.training_enabled ?? true;
+            const useOn = style.use_enabled ?? true;
             const statusLabel =
               style.training_status === "training"
                 ? "Training"
@@ -581,6 +632,16 @@ export default function SpecialGenreSettings() {
                         <StatusIcon status={style.training_status} />
                         {statusLabel}
                       </span>
+                      {!trainOn && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded border border-rose-800 bg-rose-950/60 text-rose-300 uppercase font-semibold">
+                          Training OFF
+                        </span>
+                      )}
+                      {!useOn && (
+                        <span className="text-[10px] px-1.5 py-0.5 rounded border border-zinc-700 bg-zinc-950 text-zinc-400 uppercase font-semibold">
+                          Use OFF
+                        </span>
+                      )}
                     </div>
                     <h3 className="text-base font-semibold text-white mt-1 truncate">{style.name}</h3>
                     <p className="text-[11px] text-zinc-500 mt-0.5">
@@ -616,6 +677,38 @@ export default function SpecialGenreSettings() {
                       </span>
                     </div>
 
+                    {isTechniqueCard && (
+                      <div className="flex flex-wrap items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-950/60 px-3 py-2">
+                        <span className="text-[11px] text-zinc-500 font-medium">Isolasi:</span>
+                        <button
+                          onClick={() =>
+                            void handleUsageToggle(style.style_key, { training_enabled: !trainOn })
+                          }
+                          disabled={isBusy}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition disabled:opacity-50 ${
+                            trainOn
+                              ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
+                              : "border-rose-800 bg-rose-950/60 text-rose-300"
+                          }`}
+                        >
+                          Training {trainOn ? "ON" : "OFF"}
+                        </button>
+                        <button
+                          onClick={() =>
+                            void handleUsageToggle(style.style_key, { use_enabled: !useOn })
+                          }
+                          disabled={isBusy}
+                          className={`px-2.5 py-1 rounded-md text-[11px] font-semibold border transition disabled:opacity-50 ${
+                            useOn
+                              ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
+                              : "border-zinc-700 bg-zinc-900 text-zinc-400"
+                          }`}
+                        >
+                          Pakai {useOn ? "ON" : "OFF"}
+                        </button>
+                      </div>
+                    )}
+
                     <div className="flex gap-1 border-b border-zinc-800">
                       {(
                         [
@@ -643,9 +736,10 @@ export default function SpecialGenreSettings() {
                         <input
                           type="text"
                           value={input.url}
+                          disabled={!trainOn}
                           onChange={(e) => updateInput(style.style_key, { url: e.target.value })}
                           placeholder="URL Video, Playlist, atau Channel YouTube..."
-                          className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-amber-500"
+                          className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-amber-500 disabled:opacity-50"
                         />
                         <div className="flex flex-wrap gap-2">
                           <div className="flex items-center gap-1 bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1">
@@ -655,20 +749,22 @@ export default function SpecialGenreSettings() {
                               min={1}
                               max={50}
                               value={input.max}
+                              disabled={!trainOn}
                               onChange={(e) =>
                                 updateInput(style.style_key, {
                                   max: Math.min(50, Math.max(1, parseInt(e.target.value) || 10)),
                                 })
                               }
-                              className="w-14 bg-transparent text-sm text-zinc-200 focus:outline-none"
+                              className="w-14 bg-transparent text-sm text-zinc-200 focus:outline-none disabled:opacity-50"
                             />
                           </div>
                           <select
                             value={input.urlTarget}
+                            disabled={!trainOn}
                             onChange={(e) =>
                               updateInput(style.style_key, { urlTarget: e.target.value as AgentTarget })
                             }
-                            className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-zinc-300 focus:outline-none focus:border-amber-500"
+                            className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-zinc-300 focus:outline-none focus:border-amber-500 disabled:opacity-50"
                           >
                             {AGENT_TARGETS.map((item) => (
                               <option key={item.value} value={item.value}>
@@ -677,7 +773,7 @@ export default function SpecialGenreSettings() {
                             ))}
                           </select>
                           <button
-                            disabled={isBusy || !input.url.trim()}
+                            disabled={isBusy || !trainOn || !input.url.trim()}
                             onClick={() => void handleAddUrl(style.style_key)}
                             className="flex-1 min-w-[110px] flex justify-center items-center gap-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg px-3 py-2 text-sm font-medium transition"
                           >
@@ -699,7 +795,7 @@ export default function SpecialGenreSettings() {
                           </span>
                           <span className="text-[10px] text-zinc-500">
                             {videoIngest
-                              ? "Dokumen maks. 25 MB · Video .mp4 maks. 150 MB (1–3 menit)"
+                              ? "Dokumen maks. 25 MB · Video .mp4 maks. 150 MB"
                               : "Maksimal 25 MB per file"}
                           </span>
                           {videoIngest && (
@@ -712,11 +808,11 @@ export default function SpecialGenreSettings() {
                             type="file"
                             accept={
                               videoIngest
-                                ? ".pdf,.txt,.md,.docx,.mp4,video/mp4"
+                                ? ".pdf,.txt,.md,.docx,.mp4,video/*"
                                 : ".pdf,.txt,.md,.docx"
                             }
                             className="hidden"
-                            disabled={isBusy}
+                            disabled={isBusy || !trainOn}
                             onChange={(e) => {
                               void handleUpload(
                                 style.style_key,
@@ -739,14 +835,20 @@ export default function SpecialGenreSettings() {
                             </div>
                           </div>
                         )}
+                        {uploadError?.styleKey === style.style_key && (
+                          <div className="rounded-lg border border-rose-800 bg-rose-950/60 px-2 py-1.5 text-[11px] text-rose-300">
+                            {uploadError.message}
+                          </div>
+                        )}
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] text-zinc-500">Target agen:</span>
                           <select
                             value={input.fileTarget}
+                            disabled={!trainOn}
                             onChange={(e) =>
                               updateInput(style.style_key, { fileTarget: e.target.value as AgentTarget })
                             }
-                            className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-zinc-300 focus:outline-none focus:border-amber-500"
+                            className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1 text-xs text-zinc-300 focus:outline-none focus:border-amber-500 disabled:opacity-50"
                           >
                             {AGENT_TARGETS.map((item) => (
                               <option key={item.value} value={item.value}>
@@ -763,24 +865,27 @@ export default function SpecialGenreSettings() {
                         <input
                           type="text"
                           value={input.noteTitle}
+                          disabled={!trainOn}
                           onChange={(e) => updateInput(style.style_key, { noteTitle: e.target.value })}
                           placeholder="Judul catatan singkat..."
-                          className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-amber-500"
+                          className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-amber-500 disabled:opacity-50"
                         />
                         <textarea
                           value={input.noteContent}
+                          disabled={!trainOn}
                           onChange={(e) => updateInput(style.style_key, { noteContent: e.target.value })}
                           placeholder="Aturan dialog, larangan visual, pola hook, color grading, dll. (prioritas tinggi saat diinjeksikan)"
                           rows={3}
-                          className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-amber-500 resize-y"
+                          className="w-full bg-zinc-950 border border-zinc-700 rounded-lg px-3 py-2 text-sm text-zinc-200 placeholder-zinc-500 focus:outline-none focus:border-amber-500 resize-y disabled:opacity-50"
                         />
                         <div className="flex flex-wrap items-center gap-2">
                           <select
                             value={input.noteTarget}
+                            disabled={!trainOn}
                             onChange={(e) =>
                               updateInput(style.style_key, { noteTarget: e.target.value as AgentTarget })
                             }
-                            className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs text-zinc-300 focus:outline-none focus:border-amber-500"
+                            className="bg-zinc-950 border border-zinc-700 rounded-lg px-2 py-1.5 text-xs text-zinc-300 focus:outline-none focus:border-amber-500 disabled:opacity-50"
                           >
                             {AGENT_TARGETS.map((item) => (
                               <option key={item.value} value={item.value}>
@@ -789,7 +894,7 @@ export default function SpecialGenreSettings() {
                             ))}
                           </select>
                           <button
-                            disabled={isBusy || !input.noteContent.trim()}
+                            disabled={isBusy || !trainOn || !input.noteContent.trim()}
                             onClick={() => void handleSaveNote(style.style_key)}
                             className="flex-1 min-w-[120px] flex justify-center items-center gap-1.5 bg-amber-600 hover:bg-amber-500 disabled:opacity-50 text-white rounded-lg px-3 py-2 text-sm font-medium transition"
                           >
@@ -906,7 +1011,7 @@ export default function SpecialGenreSettings() {
 
                     <button
                       onClick={() => void handleTrain(style.style_key)}
-                      disabled={isBusy || readyCount === 0 || style.training_status === "training"}
+                      disabled={isBusy || !trainOn || readyCount === 0 || style.training_status === "training"}
                       className="w-full flex justify-center items-center gap-2 bg-zinc-800 hover:bg-zinc-700 disabled:opacity-50 text-zinc-100 rounded-lg px-3 py-2.5 text-sm font-medium transition"
                     >
                       {isBusy || style.training_status === "training" ? (
@@ -916,6 +1021,12 @@ export default function SpecialGenreSettings() {
                       )}
                       ▶ Jalankan Training Style Ini
                     </button>
+                    {!trainOn && (
+                      <p className="text-[11px] text-rose-400 text-center">
+                        Training dimatikan — aktifkan toggle Training untuk menambah dataset &amp;
+                        menjalankan training.
+                      </p>
+                    )}
                     {style.queued_count > 0 && (
                       <p className="text-[11px] text-amber-400 text-center">
                         {style.queued_count} item menunggu training

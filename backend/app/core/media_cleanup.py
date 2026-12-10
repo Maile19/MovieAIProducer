@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import logging
 import os
-from pathlib import Path
+import shutil
 import sqlite3
+import tempfile
+import time
+from pathlib import Path
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -29,6 +32,22 @@ def get_images_root() -> Path:
     """Return resolved root directory for Flow generated images."""
     raw = os.environ.get("FLOW_MEDIA_DIR", str(DEFAULT_IMAGES_ROOT)).strip() or str(DEFAULT_IMAGES_ROOT)
     return Path(raw).resolve()
+
+
+def cleanup_orphaned_temp_dirs(prefix: str = "polia_video_frames_", max_age_seconds: int = 3600):
+    """Menghapus dir sementara yang lebih tua dari 1 jam."""
+    temp_dir = Path(tempfile.gettempdir())
+    now = time.time()
+    for item in temp_dir.iterdir():
+        if item.is_dir() and item.name.startswith(prefix):
+            try:
+                # Cek file termuda di dalam folder
+                youngest_file_mtime = max((f.stat().st_mtime for f in item.iterdir() if f.is_file()), default=item.stat().st_mtime)
+                if now - youngest_file_mtime > max_age_seconds:
+                    logger.info("Cleaning up orphaned temp dir: %s", item)
+                    shutil.rmtree(item)
+            except OSError as exc:
+                logger.warning("Failed to clean up temp dir %s: %s", item, exc)
 
 
 def resolve_strict_media_image_path(url_or_path: str | None) -> Path | None:

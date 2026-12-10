@@ -77,6 +77,17 @@ class UpdateNoteRequest(BaseModel):
     target_agents: Optional[list[str]] = Field(default=None)
 
 
+class UsageUpdateRequest(BaseModel):
+    enabled_train: Optional[bool] = Field(
+        default=None,
+        description="Omit to keep the current training gate value",
+    )
+    enabled_use: Optional[bool] = Field(
+        default=None,
+        description="Omit to keep the current usage gate value",
+    )
+
+
 class TrainRequest(BaseModel):
     url_ids: Optional[list[int]] = Field(
         default=None,
@@ -200,6 +211,24 @@ async def get_isolated_training_queue(style_key: str):
     return {**data, "urls": data["items"]}
 
 
+@router.get("/{style_key}/usage")
+async def get_isolated_training_usage(style_key: str):
+    """Return the training/usage gates for one isolated namespace (default enabled)."""
+    target = _require_target(style_key)
+    return _store().get_usage(target["style_key"])
+
+
+@router.put("/{style_key}/usage")
+async def update_isolated_training_usage(style_key: str, req: UsageUpdateRequest):
+    """Update the training/usage gates for one isolated namespace."""
+    target = _require_target(style_key)
+    return _store().set_usage(
+        target["style_key"],
+        enabled_train=req.enabled_train,
+        enabled_use=req.enabled_use,
+    )
+
+
 # ----------------------------------------------------------------------
 # URL ingestion
 # ----------------------------------------------------------------------
@@ -266,7 +295,7 @@ async def add_isolated_training_file(
 ):
     """Upload a reference document (.pdf/.txt/.md/.docx) or a training clip (.mp4).
 
-    ``.mp4`` is only accepted by the Cold Open and Continuous Flow cards, where
+    ``.mp4`` is accepted by every isolated-training card (all 23), where
     it is staged, analysed by the Muse multimodal pipeline, and converted into a
     dual-track dataset entry (Screenwriter + Director) before any training runs.
     """
@@ -279,7 +308,7 @@ async def add_isolated_training_file(
         raise HTTPException(
             status_code=400,
             detail=(
-                "Upload .mp4 hanya tersedia untuk kartu Cold Open dan Continuous Flow. "
+                "Upload .mp4 tidak tersedia untuk kartu ini. "
                 "Kartu ini menerima PDF/TXT/MD/DOCX."
             ),
         )
@@ -367,7 +396,7 @@ def _process_video_item(style_key: str, item_id: int) -> None:
             style_name=target["name"],
         )
     except Exception as exc:
-        logger.exception("9router/geminis multimodal analysis failed for %s", video_path)
+        logger.exception("9router/muse multimodal analysis failed for %s", video_path)
         value = str(exc)[:400]
         if "billing" in value.lower() or "402" in value or "503" in value:
             value += " — kuota provider habis; periksa saldo/API key 9router."
@@ -497,6 +526,11 @@ async def train_isolated_style(
     target = _require_target(style_key)
     key = target["style_key"]
     store = _store()
+    if not store.get_usage(key)["enabled_train"]:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Training untuk '{key}' sedang dinonaktifkan via usage gate.",
+        )
     items = store.get_training_items(key)
 
     if req.url_ids:
@@ -570,7 +604,7 @@ def _index_text_item(
         priority=priority,
     )
     store.replace_chunks(target["style_key"], item_type, item_id, chunks)
-    errors = _clear_bridge_source(target, item_type, item_id)
+    errors: list[str] = []
     statuses: dict[str, str] = {}
     for agent in agents:
         bridge = SCREENWRITER_URL if agent == "screenwriter" else DIRECTOR_URL
@@ -603,7 +637,7 @@ def _index_text_item(
         store.update_item(
             item_type,
             item_id,
-            status="failed",
+            status="queued",
             error_message="; ".join(errors),
             **statuses,
         )
@@ -696,7 +730,7 @@ def _ensure_video_analysis(
             style_name=target["name"],
         )
     except Exception as exc:
-        logger.exception("9router/geminis multimodal analysis failed during training for %s", video_path)
+        logger.exception("9router/muse multimodal analysis failed during training for %s", video_path)
         store.update_item(
             "file",
             item_id,

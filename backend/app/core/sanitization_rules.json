@@ -1,0 +1,10 @@
+{
+  "forbidden_patterns": [
+    "previous shot",
+    "handoff",
+    "segment \\d+",
+    "previous scene",
+    "end-frame",
+    "seamless transition"
+  ]
+}

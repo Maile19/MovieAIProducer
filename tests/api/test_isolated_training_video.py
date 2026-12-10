@@ -1,4 +1,4 @@
-"""Tests for .mp4 multimodal ingestion into the Cold Open / Continuous Flow cards."""
+"""Tests for .mp4 multimodal ingestion across all 23 isolated-training cards."""
 
 from __future__ import annotations
 
@@ -220,15 +220,26 @@ def test_mp4_upload_becomes_trainable_dataset_and_clip_is_cleaned(media_env):
     assert "analysis_json" not in entry
 
 
-def test_mp4_rejected_on_cards_without_video_ingest(media_env):
-    clip = _make_clip(Path(media_env.clip_dir.parent) / "reject.mp4", seconds=2)
-    response = media_env.client.post(
-        "/isolated-training/epic_high_fantasy/files",
-        files={"file": ("clip.mp4", clip.read_bytes(), "video/mp4")},
-        data={"target_agents": "both"},
-    )
-    assert response.status_code == 400
-    assert "Cold Open" in response.json()["detail"]
+def test_mp4_accepted_on_style_and_special_genre_cards(media_env):
+    """Decision A: .mp4 opens on all 23 cards, isolated by style_key."""
+    clip = _make_clip(Path(media_env.clip_dir.parent) / "universal.mp4", seconds=2)
+    payload = clip.read_bytes()
+    for style_key in ("style_01", "gacha_life_movie", "roblox_movie", "minecraft_movie"):
+        response = media_env.client.post(
+            f"/isolated-training/{style_key}/files",
+            files={"file": ("clip.mp4", payload, "video/mp4")},
+            data={"target_agents": "screenwriter,director"},
+        )
+        assert response.status_code == 202, (style_key, response.text[:300])
+        item = media_env.store.get_item(style_key, "file", int(response.json()["id"]))
+        assert item is not None
+        assert item["style_key"] == style_key
+        assert item["status"] == "queued"
+        assert item["media_type"] == "video/mp4"
+    # Isolation: a dataset listed under style_01 must not leak into another card.
+    listed = media_env.client.get("/isolated-training/style_01/datasets").json()
+    assert listed["count"] == 1
+    assert listed["items"][0]["style_key"] == "style_01"
 
 
 def test_oversized_mp4_is_refused(media_env):

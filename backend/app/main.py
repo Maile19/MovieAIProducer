@@ -24,6 +24,7 @@ from backend.app.infrastructure.database import (
     dispose_database_engine,
 )
 from backend.app.infrastructure.database.base import Base
+from backend.app.services.isolated_training_store import IsolatedTrainingStore
 import backend.app.infrastructure.database.models  # noqa: F401  (register ORM metadata)
 
 
@@ -333,6 +334,9 @@ def create_app() -> FastAPI:
         if "sqlite" in settings.async_database_url:
             async with db_engine.begin() as connection:
                 await connection.run_sync(_ensure_sqlite_schema_sync)
+        
+        # Reap stuck workers
+        IsolatedTrainingStore().reap_stuck_workers()
 
         logger.info(
             "application_started",

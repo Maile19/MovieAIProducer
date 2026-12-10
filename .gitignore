@@ -31,6 +31,7 @@ htmlcov/
 # Node
 node_modules/
 .next/
+.next.prev_*/
 out/
 dist/
 .npm/

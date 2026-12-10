@@ -4,9 +4,11 @@ import json
 import sqlite3
 import uuid
 import httpx
+import re
+import structlog
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-import re
 
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
@@ -14,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from backend.app.services.audio_timeline import AudioTimelinePlanner
 from backend.app.services.seamless_template_loader import load_seamless_template, get_template_content
 from backend.app.core.config import get_settings
+from backend.app.core.sanitization import load_sanitization_rules
 
 class ContinuousCompiler:
     """Compiles deterministic multi-segment continuous flow chains from DNA Freeze + Dual-RAG."""
@@ -59,14 +62,10 @@ class ContinuousCompiler:
                     content = data["choices"][0]["message"]["content"].strip()
                     
                     # Enhanced Sanitization (Meta-Instruction Removal)
-                    forbidden = [
-                        r"#RAG", r"Rules:", r"clip N\+1", r"post-clip",
-                        r"Seg \d+", r"segment \d+", r"handoff", r"previous scene",
-                        r"previous shot", r"end-pose", r"end-frame",
-                        r"seamless transition", r"No new elements introduced"
-                    ]
-                    for f in forbidden:
-                        content = re.sub(f, "", content, flags=re.IGNORECASE)
+                    patterns = load_sanitization_rules()
+                    for p in patterns:
+                        content = re.sub(p, "", content, flags=re.IGNORECASE)
+                    content = re.sub(r"\s+", " ", content).strip()
                     
                     return content
                 else:
@@ -147,7 +146,12 @@ class ContinuousCompiler:
         finally:
             conn.close()
 
-    def _query_pure_isolated_training(self) -> List[Dict[str, Any]]:
+    def _query_pure_isolated_training(
+        self, allowlist: Optional[List[str]] = None
+    ) -> List[Dict[str, Any]]:
+        keys = [str(k).strip().lower() for k in (allowlist or ["continuous_flow"]) if str(k).strip()]
+        if not keys:
+            keys = ["continuous_flow"]
         if not self.isolated_training_db_path.exists():
             return []
         conn = sqlite3.connect(f"file:{self.isolated_training_db_path}?mode=ro", uri=True, timeout=2.0)
@@ -156,8 +160,14 @@ class ContinuousCompiler:
             cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='isolated_training_chunks'")
             if not cursor.fetchone():
                 return []
+            # Same predicate shape as IsolatedTrainingStore.chunks_by_namespace,
+            # parameterized per-namespace with case normalization. Read-only: the
+            # store constructor is intentionally not used here (it creates the DB).
+            placeholders = ",".join("?" for _ in keys)
             rows = conn.execute(
-                "SELECT title, content_hash FROM isolated_training_chunks WHERE namespace = 'CONTINUOUS_FLOW' OR track = 'CONTINUOUS_FLOW'"
+                "SELECT title, content_hash FROM isolated_training_chunks "
+                f"WHERE LOWER(namespace) IN ({placeholders})",
+                tuple(keys),
             ).fetchall()
             return [{"title": r[0], "content_hash": r[1]} for r in rows]
         except sqlite3.Error:
@@ -191,7 +201,13 @@ class ContinuousCompiler:
         j_cut_offset_sec: float = 0.75,
         l_cut_offset_sec: float = 0.75,
         prompt_strategy: str = "SEAMLESS_TEMPLATE",
+        technique_allowlist: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
+        chain_id = str(uuid.uuid4())
+        structlog.contextvars.bind_contextvars(correlation_id=chain_id)
+        log = structlog.get_logger("polia.continuous_compiler")
+        log.info("Starting compilation", project_id=project_id, chain_id=chain_id)
+        
         dna_ctx = await self.confirm_dna_freeze(project_id)
         proj = dna_ctx["project"]
         scene_beats = await self.get_scene_beats(project_id)
@@ -207,15 +223,35 @@ class ContinuousCompiler:
         invariance_str = ", ".join([f"{k}: {v}" for k, v in invariance_spec.items()])
 
         # Context setup for LLM & Metadata
+        allowlist = [str(k).strip().lower() for k in (technique_allowlist or ["continuous_flow"]) if str(k).strip()]
+        if not allowlist:
+            allowlist = ["continuous_flow"]
         source_metadata = {}
         if prompt_strategy == "ISOLATED_TRAINING_DB":
-            training_data = self._query_pure_isolated_training()
-            context = " ; ".join([d['title'] for d in training_data])
-            source_metadata = {
-                "trained_records_count": len(training_data),
-                "sources": [d['title'] for d in training_data],
-                "training_warning": None
-            }
+            training_data = self._query_pure_isolated_training(allowlist)
+            if training_data:
+                context = " ; ".join([d['title'] for d in training_data])
+                source_metadata = {
+                    "trained_records_count": len(training_data),
+                    "sources": [d['title'] for d in training_data],
+                    "techniques_used": allowlist,
+                    "training_warning": None
+                }
+            else:
+                context = get_template_content()
+                template = load_seamless_template()
+                source_metadata = {
+                    "template_name": template.get("template_name"),
+                    "version": template.get("version"),
+                    "source_repo": "https://github.com/Eric-Lautanen/seamless-ai-video-prompt-template",
+                    "trained_records_count": 0,
+                    "sources": [],
+                    "techniques_used": allowlist,
+                    "training_warning": (
+                        "Isolated training kosong untuk "
+                        f"{', '.join(allowlist)}; fallback eksplisit ke SEAMLESS_TEMPLATE."
+                    ),
+                }
         else:
             context = get_template_content()
             template = load_seamless_template()
@@ -234,7 +270,6 @@ class ContinuousCompiler:
             l_cut_offset_sec=l_cut_offset_sec,
         )
 
-        chain_id = str(uuid.uuid4())
         segments_out: List[Dict[str, Any]] = []
 
         async with self.db_engine.begin() as conn:
