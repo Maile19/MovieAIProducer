@@ -2430,6 +2430,76 @@ def _dismiss_cdk_overlays(page: Page) -> None:
             break
 
 
+def _dismiss_cookie_bars(page: Page) -> bool:
+    """Dismiss Glue cookie notification bars that intercept pointer events.
+
+    The bars (e.g. #glue-cookie-notification-bar-1) overlay the canvas and
+    make Playwright's actionability checks time out on unrelated clicks.
+    Click the bar's accept/close button when present; if the bar stays
+    visible afterwards, hide it via inline styles. Returns True when a
+    visible cookie bar was found (and acted on)."""
+    present = False
+    for sel in ("#glue-cookie-notification-bar-1", "[id^='glue-cookie-notification-bar']"):
+        try:
+            bar = page.locator(sel).first
+            if bar.count() == 0 or not bar.is_visible():
+                continue
+        except Exception:
+            continue
+        present = True
+        try:
+            btn = page.locator(f"{sel} button").first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=1500, force=True)
+                page.wait_for_timeout(300)
+        except Exception:
+            pass
+        try:
+            if bar.is_visible():
+                page.evaluate(
+                    """(s) => { document.querySelectorAll(s).forEach((el) => {
+                        el.style.setProperty('display', 'none', 'important');
+                        el.style.setProperty('pointer-events', 'none', 'important');
+                    }); }""",
+                    sel,
+                )
+        except Exception:
+            pass
+    return present
+
+
+def _click_generate_button(page: Page, gen_loc, card_label: str = "") -> bool:
+    """Click the Flow generate button with bounded interception recovery.
+
+    Attempt 1: normal click. Attempt 2: dismiss cookie bars, normal click.
+    Attempt 3: force click (same pattern used for other overlay-prone
+    buttons in this worker). Returns False only when gen_loc is None;
+    a failing force click propagates so the job failover stays in charge.
+    """
+    if gen_loc is None:
+        return False
+    try:
+        gen_loc.click(timeout=5000)
+        return True
+    except Exception as exc:
+        first_line = str(exc).splitlines()[0] if str(exc) else "click failed"
+        logger.warning(
+            f"[{card_label}] Generate click intercepted/timed out ({first_line}); "
+            "dismissing cookie bars and retrying once..."
+        )
+    _dismiss_cookie_bars(page)
+    try:
+        gen_loc.click(timeout=5000)
+        return True
+    except Exception as exc:
+        first_line = str(exc).splitlines()[0] if str(exc) else "click failed"
+        logger.warning(
+            f"[{card_label}] Generate retry failed ({first_line}); force-click fallback..."
+        )
+    gen_loc.click(force=True)
+    return True
+
+
 def _is_locator_disabled(loc) -> bool:
     """Check whether a menu item locator is disabled or locked."""
     try:
@@ -3114,6 +3184,7 @@ def execute_flow_generation(
         pass
 
     # 8. Klik Generate
+    _dismiss_cookie_bars(page)
     gen_loc = find_matching_locator(page, selectors.get("generate_button", []), timeout_ms=5000)
     if gen_loc:
         try:
@@ -3124,8 +3195,8 @@ def execute_flow_generation(
                 page.wait_for_timeout(600)
         except Exception:
             pass
-        gen_loc.click()
-        logger.info(f"[{card_label}] Tombol Generate berhasil diklik. Menunggu hasil gambar final...")
+        if _click_generate_button(page, gen_loc, card_label):
+            logger.info(f"[{card_label}] Tombol Generate berhasil diklik. Menunggu hasil gambar final...")
 
     page.wait_for_timeout(2000)
 

@@ -129,6 +129,12 @@ if $DO_BUILD; then
   if [[ -f "$FRONTEND_DIR/.next/BUILD_ID" ]]; then
     NEW_BUILD_ID=$(cat "$FRONTEND_DIR/.next/BUILD_ID")
   fi
+  # Fail-fast guardrail: a production build without BUILD_ID is corrupt
+  # (e.g. .next overwritten by a dev server) and must never be deployed.
+  if ! $DRY_RUN && [[ ! -s "$FRONTEND_DIR/.next/BUILD_ID" ]]; then
+    error "BUILD_ID missing or empty after build — aborting deploy."
+    exit 1
+  fi
   ok "Build selesai dalam ${BUILD_ELAPSED}s. Build ID baru: ${NEW_BUILD_ID:-unknown}"
 
   # Hapus backup lama jika build sukses
@@ -183,6 +189,10 @@ fi
 
 # ─── 6. Verifikasi BUILD_ID ────────────────────────────────────────────────────
 section "6. Verifikasi"
+if ! $DRY_RUN && [[ ! -s "$FRONTEND_DIR/.next/BUILD_ID" ]]; then
+  error "BUILD_ID missing or empty — refusing to mark deploy sukses."
+  exit 1
+fi
 if ! $DRY_RUN && [[ -f "$FRONTEND_DIR/.next/BUILD_ID" ]]; then
   DEPLOYED_BUILD_ID=$(cat "$FRONTEND_DIR/.next/BUILD_ID")
   LIVE_BUILD_ID=$(curl -s "$HEALTH_URL/login" --max-time 5 2>/dev/null \

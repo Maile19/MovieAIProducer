@@ -2319,7 +2319,13 @@ export default function SceneDetailDrawer({
                       key={mode.id}
                       type="button"
                       aria-pressed={compileMode === mode.id}
-                      onClick={() => setCompileMode(mode.id)}
+                      onClick={() => {
+                        setCompileMode(mode.id);
+                        // Drop stale metadata so a mode mismatch warning can
+                        // never flash from the previous mode's response.
+                        setCompiledMeta(null);
+                        setCopiedSegmentIndex(null);
+                      }}
                       className={cn(
                         "px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all",
                         compileMode === mode.id
@@ -2406,6 +2412,41 @@ export default function SceneDetailDrawer({
                     <span>{copyFeedback}</span>
                   </div>
                 )}
+                {compileMode === "timecoded" &&
+                  !isCompilingPrompt &&
+                  compiledMeta &&
+                  compiledMeta.compileMode !== "timecoded" && (
+                    <div
+                      role="alert"
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] flex items-start gap-1.5"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Time-coded mode was requested, but the backend returned{" "}
+                        {compiledMeta.compileMode
+                          ? `"${compiledMeta.compileMode}" mode`
+                          : "no compile_mode metadata"}
+                        . The prompt below is single-block — restart or update the backend
+                        service (port 8090) and compile again.
+                      </span>
+                    </div>
+                  )}
+                {compileMode === "timecoded" &&
+                  !isCompilingPrompt &&
+                  compiledMeta?.compileMode === "timecoded" &&
+                  !compiledMeta.timeSegments?.length && (
+                    <div
+                      role="alert"
+                      className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-300 text-[11px] flex items-start gap-1.5"
+                    >
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Backend returned time-coded mode without segment metadata. Showing the
+                        single-block prompt instead — check that this scene has shots with
+                        durations, then compile again.
+                      </span>
+                    </div>
+                  )}
                 {compileMode === "timecoded" &&
                 compiledMeta?.timeSegments &&
                 compiledMeta.timeSegments.length > 0 ? (
