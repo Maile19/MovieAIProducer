@@ -65,6 +65,133 @@ const LIGHT_MAP = new Map(DEFAULT_LIGHTING.map((l) => [l.code, l]));
 const ACTING_MAP = new Map(DEFAULT_ACTING.map((a) => [a.code, a]));
 const SPEED_MAP = new Map(DEFAULT_SPEEDS.map((s) => [s.code, s]));
 
+// --- Phase 3 time-segment drafts (auto-chained, last segment absorbs drift) ---
+
+export interface ShotSegmentDraft {
+  action: string;
+  duration: number;
+  camera_motion: string;
+  speed_code: string;
+  dialogue: string;
+  camera_code: string;
+  lens_code: string;
+  transition_type: string;
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+export function formatShotSegmentRange(start: number, end: number): string {
+  const fmt = (sec: number) => {
+    const total = Math.round(sec);
+    const mm = Math.floor(total / 60).toString().padStart(2, "0");
+    const ss = (total % 60).toString().padStart(2, "0");
+    return `${mm}:${ss}`;
+  };
+  return `[${fmt(start)}-${fmt(end)}]`;
+}
+
+export function shotIsOner(shot: Shot): boolean {
+  if (shot.is_oner) return true;
+  const layers = shot.fg_bg_layers || {};
+  if (layers.is_oner === true) return true;
+  return String(layers.coverage_style || "").trim().toLowerCase() === "visceral_oner";
+}
+
+export function storedShotSegments(shot: Shot): Array<Record<string, any>> {
+  if (Array.isArray(shot.time_segments) && shot.time_segments.length > 0) {
+    return shot.time_segments as Array<Record<string, any>>;
+  }
+  const fromLayers = shot.fg_bg_layers?.time_segments;
+  return Array.isArray(fromLayers) ? (fromLayers as Array<Record<string, any>>) : [];
+}
+
+export function draftSegmentsFromShot(shot: Shot, fallbackAction: string): ShotSegmentDraft[] {
+  const total = Number(shot.duration_seconds) || 5.0;
+  const stored = storedShotSegments(shot);
+  if (stored.length === 0) {
+    return [
+      {
+        action: fallbackAction,
+        duration: total,
+        camera_motion: "",
+        speed_code: shot.speed_code || "#Speed 01",
+        dialogue: shot.dialogue || "",
+        camera_code: shot.camera_code || "#Cam 01",
+        lens_code: shot.lens_code || "#Lens 01",
+        transition_type: shot.transition_type || "NONE",
+      },
+    ];
+  }
+  return stored.map((seg, idx) => ({
+    action: String(seg.action || ""),
+    duration: round2(
+      Number(seg.end_sec ?? total) - Number(seg.start_sec ?? 0) || (idx === stored.length - 1 ? total : 1)
+    ),
+    camera_motion: String(seg.camera_motion || ""),
+    speed_code: String(seg.speed_code || shot.speed_code || "#Speed 01"),
+    dialogue: String(seg.dialogue || ""),
+    camera_code: String(seg.camera_code || shot.camera_code || "#Cam 01"),
+    lens_code: String(seg.lens_code || shot.lens_code || "#Lens 01"),
+    transition_type: String(seg.transition_type || "NONE"),
+  }));
+}
+
+export interface ChainedSegments {
+  segments: Array<Record<string, any>>;
+  ranges: Array<{ start: number; end: number }>;
+  error: string | null;
+}
+
+export function chainSegmentDrafts(
+  drafts: ShotSegmentDraft[],
+  totalDuration: number,
+  isOner: boolean
+): ChainedSegments {
+  const total = round2(Math.min(10, Math.max(1, totalDuration || 5.0)));
+  if (!drafts || drafts.length === 0) {
+    return { segments: [], ranges: [], error: "Add at least one time segment." };
+  }
+  let cursor = 0;
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (let i = 0; i < drafts.length - 1; i += 1) {
+    const dur = Number(drafts[i].duration);
+    if (!Number.isFinite(dur) || dur < 1.0) {
+      return { segments: [], ranges: [], error: `Segment ${i + 1} must be at least 1.0s.` };
+    }
+    ranges.push({ start: round2(cursor), end: round2(cursor + dur) });
+    cursor = round2(cursor + dur);
+  }
+  const lastDuration = round2(total - cursor);
+  if (lastDuration < 1.0) {
+    return {
+      segments: [],
+      ranges: [],
+      error: `Last segment would be ${lastDuration.toFixed(1)}s; shorten earlier segments so the last segment keeps at least 1.0s.`,
+    };
+  }
+  ranges.push({ start: round2(cursor), end: total });
+
+  const segments = drafts.map((draft, i) => {
+    const seg: Record<string, any> = {
+      start_sec: ranges[i].start,
+      end_sec: ranges[i].end,
+      action: draft.action.trim(),
+      camera_motion: draft.camera_motion.trim() || null,
+      speed_code: draft.speed_code || null,
+      dialogue: draft.dialogue.trim() || null,
+      transition_type: draft.transition_type || "NONE",
+    };
+    if (isOner) {
+      seg.camera_code = draft.camera_code || null;
+      seg.lens_code = draft.lens_code || null;
+    }
+    return seg;
+  });
+  return { segments, ranges, error: null };
+}
+
 function getShotStatusBadgeClass(status?: string): string {
   const norm = (status || "PLANNED").trim().toUpperCase();
   if (norm === "APPROVED" || norm === "COMPLETED") {
@@ -147,6 +274,8 @@ export default function ShotListManager({
     transition_type: string;
     dialogue: string;
     prompt_override: string;
+    is_oner: boolean;
+    segments: ShotSegmentDraft[];
   } | null>(null);
   const [isSavingEdit, setIsSavingEdit] = useState(false);
 
@@ -238,6 +367,8 @@ export default function ShotListManager({
   const handleStartEditShot = (shot: Shot) => {
     setEditingShotId(shot.id);
     setShotErrors((prev) => ({ ...prev, [shot.id]: "" }));
+    const promptOverride =
+      shot.prompt_override || (shot.fg_bg_layers?.prompt_override as string) || "";
     setEditForm({
       camera_code: shot.camera_code || "#Cam 01",
       lens_code: shot.lens_code || "#Lens 01",
@@ -248,8 +379,72 @@ export default function ShotListManager({
       duration_seconds: String(shot.duration_seconds || 5.0),
       transition_type: shot.transition_type || "NONE",
       dialogue: shot.dialogue || "",
-      prompt_override:
-        shot.prompt_override || (shot.fg_bg_layers?.prompt_override as string) || "",
+      prompt_override: promptOverride,
+      is_oner: shotIsOner(shot),
+      segments: draftSegmentsFromShot(shot, promptOverride || shot.dialogue || ""),
+    });
+  };
+
+  const updateSegmentDraft = (index: number, patch: Partial<ShotSegmentDraft>) => {
+    setEditForm((prev) => {
+      if (!prev) return prev;
+      const segments = prev.segments.map((seg, i) => (i === index ? { ...seg, ...patch } : seg));
+      return { ...prev, segments };
+    });
+    // A stale save-error banner must not contradict the now-valid editor
+    // state; the inline chain error remains visible while input is invalid.
+    if (editingShotId) {
+      setShotErrors((prev) => (prev[editingShotId] ? { ...prev, [editingShotId]: "" } : prev));
+    }
+  };
+
+  const handleAddSegment = () => {
+    if (!editForm || !editingShotId) return;
+    const parsed = parseFloat(editForm.duration_seconds);
+    const total = Number.isFinite(parsed) ? Math.min(10, Math.max(1, parsed)) : 5.0;
+    const chained = chainSegmentDrafts(editForm.segments, total, editForm.is_oner);
+    if (chained.error || chained.ranges.length === 0) {
+      setShotErrors((prev) => ({ ...prev, [editingShotId]: chained.error || "Cannot add segment." }));
+      return;
+    }
+    const lastRange = chained.ranges[chained.ranges.length - 1];
+    const lastDuration = round2(lastRange.end - lastRange.start);
+    if (lastDuration < 2.0) {
+      setShotErrors((prev) => ({
+        ...prev,
+        [editingShotId]: "Last segment is too short to split (needs at least 2.0s).",
+      }));
+      return;
+    }
+    const half = round2(lastDuration / 2);
+    setEditForm((prev) => {
+      if (!prev) return prev;
+      const segments = prev.segments.map((seg, i) =>
+        i === prev.segments.length - 1 ? { ...seg, duration: half } : seg
+      );
+      const source = segments[segments.length - 1];
+      segments.push({ ...source, action: "", duration: round2(lastDuration - half) });
+      return { ...prev, segments };
+    });
+    setShotErrors((prev) => ({ ...prev, [editingShotId]: "" }));
+  };
+
+  const handleRemoveSegment = (index: number) => {
+    if (editingShotId) {
+      setShotErrors((prev) => (prev[editingShotId] ? { ...prev, [editingShotId]: "" } : prev));
+    }
+    setEditForm((prev) => {
+      if (!prev || prev.segments.length <= 1) return prev;
+      const removedDuration = prev.segments[index].duration;
+      const segments = prev.segments
+        .filter((_, i) => i !== index)
+        .map((seg, i) => {
+          // Deposit the removed beat into the previous segment (or the next
+          // one when removing the first) so the chain keeps covering the shot.
+          const target = index === 0 ? 0 : index - 1;
+          return i === target ? { ...seg, duration: round2(seg.duration + removedDuration) } : seg;
+        });
+      return { ...prev, segments };
     });
   };
 
@@ -259,6 +454,11 @@ export default function ShotListManager({
     const clampedDuration = Number.isFinite(parsedDuration)
       ? Math.min(10, Math.max(1, parsedDuration))
       : 5.0;
+    const chained = chainSegmentDrafts(editForm.segments, clampedDuration, editForm.is_oner);
+    if (chained.error) {
+      setShotErrors((prev) => ({ ...prev, [shotId]: chained.error as string }));
+      return;
+    }
     try {
       setIsSavingEdit(true);
       setShotErrors((prev) => ({ ...prev, [shotId]: "" }));
@@ -273,6 +473,8 @@ export default function ShotListManager({
         transition_type: editForm.transition_type,
         dialogue: editForm.dialogue,
         prompt_override: editForm.prompt_override,
+        time_segments: chained.segments,
+        is_oner: editForm.is_oner,
       });
       setEditingShotId(null);
       setEditForm(null);
@@ -733,6 +935,19 @@ export default function ShotListManager({
 
             const shotErrorMsg = shotErrors[shot.id] || batchShotErrors?.[shot.id];
             const normalizedShotStatus = (shot.status || "PLANNED").trim().toUpperCase();
+            const shotSegments = storedShotSegments(shot);
+            const shotOner = shotIsOner(shot);
+            const editChained =
+              editingShotId === shot.id && editForm
+                ? chainSegmentDrafts(
+                    editForm.segments,
+                    Math.min(
+                      10,
+                      Math.max(1, parseFloat(editForm.duration_seconds) || shot.duration_seconds || 5.0)
+                    ),
+                    editForm.is_oner
+                  )
+                : null;
             const isNotesExpanded = Boolean(expandedNotesShots[shot.id]);
             const hasLongNote =
               (shot.dialogue?.length || 0) > 110 || promptOverride.length > 110;
@@ -793,6 +1008,16 @@ export default function ShotListManager({
                         {shot.transition_type && shot.transition_type !== "NONE" && (
                           <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-blue-300 text-[9px] font-bold uppercase shrink-0 leading-none">
                             {shot.transition_type}
+                          </span>
+                        )}
+                        {shotOner && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 text-[9px] font-bold uppercase shrink-0 leading-none">
+                            Oner
+                          </span>
+                        )}
+                        {shotSegments.length > 0 && (
+                          <span className="px-1.5 py-0.5 rounded bg-canvas border border-border text-[9px] font-bold text-obsidian-secondary shrink-0 leading-none tabular-nums">
+                            {shotSegments.length} seg
                           </span>
                         )}
                       </div>
@@ -947,6 +1172,26 @@ export default function ShotListManager({
                       </div>
                     )}
                   </div>
+
+                  {/* Stored Time Segments Summary */}
+                  {shotSegments.length > 0 && (
+                    <div className="space-y-1">
+                      {shotSegments.map((seg, segIdx) => (
+                        <div
+                          key={`${shot.id}-seg-${segIdx}`}
+                          className="flex items-center gap-2 px-2 py-1 rounded bg-panel border border-border/70 text-[10px] min-w-0"
+                          title={String(seg.action || "")}
+                        >
+                          <span className="px-1 py-0.5 rounded bg-amber-500/10 text-amber-300 font-bold tabular-nums shrink-0 leading-none">
+                            {formatShotSegmentRange(Number(seg.start_sec || 0), Number(seg.end_sec || 0))}
+                          </span>
+                          <span className="text-obsidian-secondary truncate min-w-0 flex-1">
+                            {String(seg.action || "(no action)")}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
 
                   {/* Background Inheritance & Override Footer */}
                   <div className="pt-2.5 border-t border-border/60 space-y-2 text-[10px]">
@@ -1187,6 +1432,171 @@ export default function ShotListManager({
                             className="w-full px-2.5 py-1.5 rounded bg-canvas border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none"
                           />
                         </label>
+                      </div>
+
+                      {/* Time Segments Editor (auto-chained; last segment absorbs drift) */}
+                      <div className="space-y-2 pt-2 border-t border-border/60">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[9px] uppercase text-obsidian-muted font-bold">
+                            Time Segments
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <label className="flex items-center gap-1.5 text-[10px] text-obsidian-secondary cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={editForm.is_oner}
+                                onChange={(e) =>
+                                  setEditForm({ ...editForm, is_oner: e.target.checked })
+                                }
+                                className="accent-amber-500"
+                              />
+                              <span>Oner shot</span>
+                            </label>
+                            <button
+                              type="button"
+                              onClick={handleAddSegment}
+                              className="px-2 py-1 rounded bg-canvas border border-border text-amber-400 text-[10px] font-bold flex items-center gap-1 hover:border-amber-500/40"
+                              title="Split the last segment into two beats"
+                            >
+                              <Plus className="w-3 h-3" />
+                              <span>Add Segment</span>
+                            </button>
+                          </div>
+                        </div>
+                        <p className="text-[9px] text-obsidian-muted leading-snug">
+                          Ranges chain automatically and always end at the shot duration; the last
+                          segment absorbs rounding drift. Each segment must stay at least 1.0s.
+                          {editForm.is_oner
+                            ? " Oner: segment camera/lens overrides are saved."
+                            : " Camera/lens are locked to this shot unless the shot is marked Oner."}
+                        </p>
+                        {editChained?.error && (
+                          <div className="px-2 py-1 rounded bg-rose-500/10 border border-rose-500/30 text-rose-400 text-[10px]">
+                            {editChained.error}
+                          </div>
+                        )}
+                        {editForm.segments.map((seg, segIdx) => {
+                          const range = editChained?.ranges[segIdx];
+                          const isLastSeg = segIdx === editForm.segments.length - 1;
+                          const shownDuration = range
+                            ? round2(range.end - range.start)
+                            : seg.duration;
+                          return (
+                            <div
+                              key={segIdx}
+                              className="p-2 rounded-lg bg-canvas border border-border space-y-1.5"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="px-1.5 py-0.5 rounded bg-amber-500/10 border border-amber-500/30 text-amber-300 font-bold tabular-nums shrink-0 leading-none">
+                                  {range ? formatShotSegmentRange(range.start, range.end) : "—"}
+                                </span>
+                                <label className="flex items-center gap-1 text-[9px] uppercase text-obsidian-muted">
+                                  <span>Dur (s)</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={10}
+                                    step={0.1}
+                                    value={shownDuration}
+                                    disabled={isLastSeg}
+                                    title={
+                                      isLastSeg
+                                        ? "Last segment duration is automatic (absorbs drift)"
+                                        : undefined
+                                    }
+                                    onChange={(e) =>
+                                      updateSegmentDraft(segIdx, {
+                                        duration: parseFloat(e.target.value) || 0,
+                                      })
+                                    }
+                                    className="w-16 px-1.5 py-1 rounded bg-panel border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none disabled:opacity-60 tabular-nums"
+                                  />
+                                </label>
+                                {isLastSeg && (
+                                  <span className="text-[9px] text-obsidian-muted">auto drift</span>
+                                )}
+                                <span className="flex-1" />
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveSegment(segIdx)}
+                                  disabled={editForm.segments.length <= 1}
+                                  className="p-1 rounded bg-panel border border-border text-obsidian-muted hover:text-rose-400 disabled:opacity-40 shrink-0"
+                                  title="Remove segment (its duration moves to the previous segment)"
+                                  aria-label={`Remove segment ${segIdx + 1}`}
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              </div>
+                              <input
+                                type="text"
+                                value={seg.action}
+                                onChange={(e) => updateSegmentDraft(segIdx, { action: e.target.value })}
+                                placeholder="Segment action / beat..."
+                                className="w-full px-2 py-1 rounded bg-panel border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none"
+                              />
+                              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5">
+                                <input
+                                  type="text"
+                                  value={seg.camera_motion}
+                                  onChange={(e) =>
+                                    updateSegmentDraft(segIdx, { camera_motion: e.target.value })
+                                  }
+                                  placeholder="Camera motion..."
+                                  className="w-full min-w-0 px-2 py-1 rounded bg-panel border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none"
+                                />
+                                <select
+                                  value={seg.speed_code}
+                                  onChange={(e) =>
+                                    updateSegmentDraft(segIdx, { speed_code: e.target.value })
+                                  }
+                                  className="w-full min-w-0 px-2 py-1 rounded bg-panel border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none truncate"
+                                  title="Segment speed"
+                                >
+                                  {DEFAULT_SPEEDS.map((sp) => (
+                                    <option key={sp.code} value={sp.code}>{sp.code}: {sp.name}</option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="text"
+                                  value={seg.dialogue}
+                                  onChange={(e) =>
+                                    updateSegmentDraft(segIdx, { dialogue: e.target.value })
+                                  }
+                                  placeholder="Segment dialogue..."
+                                  className="w-full min-w-0 px-2 py-1 rounded bg-panel border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none"
+                                />
+                              </div>
+                              {editForm.is_oner && (
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  <select
+                                    value={seg.camera_code}
+                                    onChange={(e) =>
+                                      updateSegmentDraft(segIdx, { camera_code: e.target.value })
+                                    }
+                                    className="w-full min-w-0 px-2 py-1 rounded bg-panel border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none truncate"
+                                    title="Segment camera (Oner only)"
+                                  >
+                                    {DEFAULT_CAMERAS.map((c) => (
+                                      <option key={c.code} value={c.code}>{c.code}: {c.name}</option>
+                                    ))}
+                                  </select>
+                                  <select
+                                    value={seg.lens_code}
+                                    onChange={(e) =>
+                                      updateSegmentDraft(segIdx, { lens_code: e.target.value })
+                                    }
+                                    className="w-full min-w-0 px-2 py-1 rounded bg-panel border border-border text-obsidian-primary focus:border-amber-500 focus:outline-none truncate"
+                                    title="Segment lens (Oner only)"
+                                  >
+                                    {DEFAULT_LENSES.map((l) => (
+                                      <option key={l.code} value={l.code}>{l.code}: {l.name}</option>
+                                    ))}
+                                  </select>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
 
                       <div className="flex justify-end gap-2 pt-1">

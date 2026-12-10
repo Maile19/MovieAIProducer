@@ -87,6 +87,46 @@ function getHeaderStatusPillClass(status: string): string {
   }
 }
 
+export type CompileMode = "single_block" | "timecoded";
+
+export interface CompiledTimeSegment {
+  start_sec: number;
+  end_sec: number;
+  action?: string;
+  camera_motion?: string | null;
+  speed_code?: string | null;
+  camera_code?: string | null;
+  lens_code?: string | null;
+  dialogue?: string | null;
+  transition_type?: string | null;
+  shot_number?: number | null;
+}
+
+function formatSegmentTimestamp(sec: number): string {
+  const total = Math.round(Number(sec) || 0);
+  const mm = Math.floor(total / 60).toString().padStart(2, "0");
+  const ss = (total % 60).toString().padStart(2, "0");
+  return `${mm}:${ss}`;
+}
+
+function formatSegmentRange(seg: CompiledTimeSegment): string {
+  return `[${formatSegmentTimestamp(seg.start_sec)}-${formatSegmentTimestamp(seg.end_sec)}]`;
+}
+
+function segmentCopyText(seg: CompiledTimeSegment): string {
+  const bits: string[] = [];
+  if (seg.action?.trim()) bits.push(seg.action.trim());
+  if (seg.camera_motion?.trim()) bits.push(`camera motion: ${seg.camera_motion.trim()}`);
+  if (seg.camera_code) bits.push(`camera: ${seg.camera_code}`);
+  if (seg.lens_code) bits.push(`lens: ${seg.lens_code}`);
+  if (seg.speed_code) bits.push(`speed: ${seg.speed_code}`);
+  if (seg.dialogue?.trim()) bits.push(`dialogue: ${seg.dialogue.trim()}`);
+  if (seg.transition_type && seg.transition_type !== "NONE") {
+    bits.push(`transition: ${seg.transition_type}`);
+  }
+  return `${formatSegmentRange(seg)} ${bits.join("; ")}`.trim();
+}
+
 interface SceneDetailDrawerProps {
   scene: Scene | null;
   onClose: () => void;
@@ -259,8 +299,13 @@ export default function SceneDetailDrawer({
     stateCode?: string;
     dirHits?: number;
     swHits?: number;
+    compileMode?: string;
+    segmentCount?: number;
+    timeSegments?: CompiledTimeSegment[];
   } | null>(null);
   const [compileTrigger, setCompileTrigger] = useState<number>(0);
+  const [compileMode, setCompileMode] = useState<CompileMode>("single_block");
+  const [copiedSegmentIndex, setCopiedSegmentIndex] = useState<number | null>(null);
 
   useEffect(() => {
     isGeneratingPreviewRef.current = isGeneratingPreview;
@@ -315,6 +360,7 @@ export default function SceneDetailDrawer({
     setAdvisorShotId("");
     setCopiedPrompt(false);
     setCopyFeedback(null);
+    setCopiedSegmentIndex(null);
 
     api.scenes
       .listShots(scene.id)
@@ -372,10 +418,15 @@ export default function SceneDetailDrawer({
     const timer = setTimeout(async () => {
       try {
         setIsCompilingPrompt(true);
+        const targetShot =
+          sceneShots.find((s) => s.id === advisorShotId) || sceneShots[0];
         const res = await api.transpile.transpilePrompt({
           provider_target: compilerEngine,
           project_id: scene.project_id,
           scene_id: scene.id,
+          ...(targetShot?.id ? { shot_id: targetShot.id } : {}),
+          duration_seconds: targetShot?.duration_seconds ?? durationTarget,
+          compile_mode: compileMode,
           style_code: styleCode,
           camera_code: cameraCode,
           light_code: lightingCode,
@@ -396,6 +447,11 @@ export default function SceneDetailDrawer({
             stateCode: d.metadata?.continuity_sources?.state_code,
             dirHits: d.metadata?.continuity_sources?.director_rag_hits,
             swHits: d.metadata?.continuity_sources?.screenwriter_rag_hits,
+            compileMode: d.metadata?.compile_mode,
+            segmentCount: d.metadata?.segment_count,
+            timeSegments: Array.isArray(d.metadata?.time_segments)
+              ? d.metadata.time_segments
+              : undefined,
           });
         }
       } catch {
@@ -428,6 +484,10 @@ export default function SceneDetailDrawer({
     audioLeadSeconds,
     isNonVerbal,
     compileTrigger,
+    sceneShots,
+    advisorShotId,
+    durationTarget,
+    compileMode,
   ]);
 
   const statusDropdownOptions = React.useMemo<ObsidianDropdownOption[]>(() => {
@@ -1197,6 +1257,16 @@ export default function SceneDetailDrawer({
       compiledPromptText ||
       `${slugline}. ${narrativeGoal}. ${styleCode}, ${cameraCode}, ${lightingCode}.`
     );
+  };
+
+  const handleCopySegment = async (seg: CompiledTimeSegment, index: number) => {
+    try {
+      await copyTextToClipboard(segmentCopyText(seg));
+    } catch (err) {
+      console.error("Clipboard copy failed:", err);
+    }
+    setCopiedSegmentIndex(index);
+    window.setTimeout(() => setCopiedSegmentIndex(null), 1600);
   };
 
   const handleCopyPrompt = async () => {
@@ -2233,6 +2303,36 @@ export default function SceneDetailDrawer({
                 </button>
               </div>
 
+              {/* Compile Mode Toggle: single block vs time-coded segments */}
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[9px] uppercase font-bold text-obsidian-muted tracking-wide">
+                  Compile Mode
+                </span>
+                <div className="flex items-center p-0.5 bg-canvas rounded-lg border border-border" role="group" aria-label="Compile mode">
+                  {(
+                    [
+                      { id: "single_block", label: "Single Block" },
+                      { id: "timecoded", label: "Time-Coded" },
+                    ] as Array<{ id: CompileMode; label: string }>
+                  ).map((mode) => (
+                    <button
+                      key={mode.id}
+                      type="button"
+                      aria-pressed={compileMode === mode.id}
+                      onClick={() => setCompileMode(mode.id)}
+                      className={cn(
+                        "px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all",
+                        compileMode === mode.id
+                          ? "bg-amber-500 text-canvas font-bold"
+                          : "text-obsidian-muted hover:text-obsidian-primary"
+                      )}
+                    >
+                      {mode.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
               {compiledMeta && (
                 <div className="flex flex-wrap items-center gap-1.5 text-[9px] text-obsidian-muted">
                   {compiledMeta.characterName && (
@@ -2246,6 +2346,11 @@ export default function SceneDetailDrawer({
                   {compiledMeta.tokens !== undefined && (
                     <span className="px-1.5 py-0.5 rounded bg-canvas border border-border text-emerald-400">
                       {compiledMeta.tokens} tokens
+                    </span>
+                  )}
+                  {compiledMeta.segmentCount !== undefined && compiledMeta.segmentCount > 0 && (
+                    <span className="px-1.5 py-0.5 rounded bg-canvas border border-border text-amber-300">
+                      {compiledMeta.segmentCount} segments
                     </span>
                   )}
                 </div>
@@ -2301,9 +2406,53 @@ export default function SceneDetailDrawer({
                     <span>{copyFeedback}</span>
                   </div>
                 )}
-                <div className="p-3 rounded-lg bg-canvas border border-border text-[11px] text-obsidian-primary leading-relaxed selection:bg-amber-500/30 max-h-36 overflow-y-auto">
-                  {getEngineCompiledPrompt()}
-                </div>
+                {compileMode === "timecoded" &&
+                compiledMeta?.timeSegments &&
+                compiledMeta.timeSegments.length > 0 ? (
+                  <div className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                    {compiledMeta.timeSegments.map((seg, segIdx) => (
+                      <div
+                        key={`${seg.start_sec}-${seg.end_sec}-${segIdx}`}
+                        className="flex items-start gap-2 p-2 rounded-lg bg-canvas border border-border text-[11px] leading-relaxed"
+                      >
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-mono text-[10px] font-bold tabular-nums shrink-0 leading-none mt-0.5">
+                          {formatSegmentRange(seg)}
+                        </span>
+                        <span className="flex-1 min-w-0 text-obsidian-primary">
+                          <span className="break-words">{seg.action || "(no action)"}</span>
+                          {(seg.camera_motion || seg.speed_code || seg.dialogue) && (
+                            <span className="block text-[10px] text-obsidian-muted mt-0.5">
+                              {[
+                                seg.camera_motion ? `motion: ${seg.camera_motion}` : null,
+                                seg.speed_code ? `speed: ${seg.speed_code}` : null,
+                                seg.dialogue ? `dialogue: ${seg.dialogue}` : null,
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </span>
+                          )}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => handleCopySegment(seg, segIdx)}
+                          className="p-1 rounded bg-panel border border-border text-obsidian-muted hover:text-amber-400 shrink-0"
+                          title="Copy this segment"
+                          aria-label={`Copy segment ${formatSegmentRange(seg)}`}
+                        >
+                          {copiedSegmentIndex === segIdx ? (
+                            <Check className="w-3 h-3 text-emerald-400" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-lg bg-canvas border border-border text-[11px] text-obsidian-primary leading-relaxed selection:bg-amber-500/30 max-h-36 overflow-y-auto">
+                    {getEngineCompiledPrompt()}
+                  </div>
+                )}
               </div>
             </div>
           )}

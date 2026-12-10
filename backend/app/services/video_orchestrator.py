@@ -131,17 +131,47 @@ def get_adapter(engine_key: str, provider_key: str) -> BaseVideoAdapter:
     return adapter_class(credential)
 
 
+def _table_columns(connection: sqlite3.Connection, table: str) -> set:
+    try:
+        rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
+    except sqlite3.Error:
+        return set()
+    return {row[1] for row in rows}
+
+
 def _load_scene_context(project_id: str, scene_id: str) -> Dict[str, Any]:
     connection = sqlite3.connect(MAIN_DB_PATH)
     connection.row_factory = sqlite3.Row
     try:
+        # Resilient column selection: older/minimal schemas may lack
+        # duration_seconds or fg_bg_layers; fall back to derived defaults
+        # instead of failing the whole context load.
+        scene_cols = _table_columns(connection, "scenes")
+        scene_select = "narrative_goal"
+        if "duration_target" in scene_cols:
+            scene_select += ", duration_target"
         scene = connection.execute(
-            "SELECT narrative_goal FROM scenes WHERE id = ? AND project_id = ?",
+            f"SELECT {scene_select} FROM scenes WHERE id = ? AND project_id = ?",
             (scene_id, project_id),
         ).fetchone()
+        shot_cols = _table_columns(connection, "shots")
+        wanted = [
+            "id",
+            "shot_number",
+            "camera_code",
+            "lens_code",
+            "comp_code",
+            "light_code",
+            "act_code",
+            "speed_code",
+            "dialogue",
+            "duration_seconds",
+            "transition_type",
+            "fg_bg_layers",
+        ]
+        shot_select = ", ".join(c for c in wanted if c in shot_cols) or "id, shot_number"
         shots = connection.execute(
-            "SELECT id, shot_number, camera_code, lens_code, comp_code, light_code, "
-            "speed_code, dialogue FROM shots WHERE scene_id = ? ORDER BY shot_number ASC",
+            f"SELECT {shot_select} FROM shots WHERE scene_id = ? ORDER BY shot_number ASC",
             (scene_id,),
         ).fetchall()
         images = connection.execute(
@@ -159,29 +189,91 @@ def _load_scene_context(project_id: str, scene_id: str) -> Dict[str, Any]:
     for row in images:
         image_by_shot.setdefault(row["shot_id"], row["image_url"])
 
+    def _col(row, name, default=None):
+        try:
+            value = row[name]
+        except (IndexError, KeyError):
+            return default
+        return default if value is None else value
+
+    def _layers(row) -> Dict[str, Any]:
+        raw = _col(row, "fg_bg_layers", None)
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+        return {}
+
+    # When duration_seconds is unavailable (minimal schemas), derive an
+    # equal split of the scene target so cumulative ranges still sum right.
+    scene_duration = _col(scene, "duration_target", None) if scene else None
+    try:
+        scene_duration = float(scene_duration) if scene_duration else 10.0
+    except (TypeError, ValueError):
+        scene_duration = 10.0
+    derived_duration = round(scene_duration / len(shots), 4) if shots else 0.0
+
     actions: Dict[int, str] = {}
     frame_urls: Dict[int, str] = {}
     dialogues: list[str] = []
-    for shot in shots[:3]:
-        index = int(shot["shot_number"])
-        if index < 1 or index > 3:
-            continue
+    shots_out: list[Dict[str, Any]] = []
+    for position, shot in enumerate(shots):
+        index = int(_col(shot, "shot_number", position + 1) or (position + 1))
+        layers = _layers(shot)
         parts = [
-            str(shot[field]).strip()
+            str(_col(shot, field, "")).strip()
             for field in ("camera_code", "lens_code", "comp_code", "light_code", "speed_code")
-            if shot[field]
+            if _col(shot, field, "")
         ]
-        if shot["dialogue"]:
-            parts.append(str(shot["dialogue"]).strip())
-            dialogues.append(str(shot["dialogue"]).strip())
-        actions[index] = " ".join(part for part in parts if part)
-        image_url = image_by_shot.get(shot["id"])
+        dialogue = str(_col(shot, "dialogue", "") or "").strip()
+        if dialogue:
+            parts.append(dialogue)
+            dialogues.append(dialogue)
+        action_text = str(layers.get("prompt_override") or "").strip() or " ".join(
+            part for part in parts if part
+        )
+        actions[index] = action_text
+        image_url = image_by_shot.get(_col(shot, "id"))
         if image_url:
             frame_urls[index] = image_url
+        raw_duration = _col(shot, "duration_seconds", None)
+        try:
+            duration = float(raw_duration) if raw_duration is not None else derived_duration
+        except (TypeError, ValueError):
+            duration = derived_duration
+        if duration <= 0:
+            duration = derived_duration or 5.0
+        # Last shot absorbs equal-split rounding when durations were derived.
+        if position == len(shots) - 1 and _col(shot, "duration_seconds", None) is None and shots:
+            duration = round(scene_duration - derived_duration * (len(shots) - 1), 4)
+        shots_out.append(
+            {
+                "shot_number": index,
+                "duration_seconds": duration,
+                "action": action_text,
+                "dialogue": dialogue or None,
+                "transition_type": _col(shot, "transition_type", "NONE"),
+                "camera_code": _col(shot, "camera_code"),
+                "lens_code": _col(shot, "lens_code"),
+                "comp_code": _col(shot, "comp_code"),
+                "light_code": _col(shot, "light_code"),
+                "act_code": _col(shot, "act_code"),
+                "speed_code": _col(shot, "speed_code"),
+                "image_url": image_url,
+                "fg_bg_layers": layers,
+                "prompt_override": layers.get("prompt_override"),
+            }
+        )
 
     return {
         "actions": actions,
         "frame_urls": frame_urls,
+        "shots": shots_out,
+        "duration_seconds": scene_duration,
         "dialogue": "\n".join(dialogues) or (scene["narrative_goal"] if scene else ""),
         "narrative_goal": scene["narrative_goal"] if scene else "",
     }
@@ -281,14 +373,25 @@ def start_render_job(project_id: str, scene_id: str, payload: Dict[str, Any]) ->
     prepared = dict(payload)
     prepared["engine"] = engine_key
     prepared["provider_key"] = provider_key
+    # Full shot list (any count) drives cumulative ranges in the compiler;
+    # legacy shot{N}_action keys are still filled for older consumers.
+    if not prepared.get("shots"):
+        prepared["shots"] = context.get("shots") or []
+    if not prepared.get("duration_seconds"):
+        prepared["duration_seconds"] = context.get("duration_seconds")
+    for shot in prepared.get("shots") or []:
+        index = shot.get("shot_number")
+        if index and not prepared.get(f"shot{index}_action"):
+            prepared[f"shot{index}_action"] = shot.get("action") or context["actions"].get(index, "")
     for index in (1, 2, 3):
         if not prepared.get(f"shot{index}_action"):
             prepared[f"shot{index}_action"] = context["actions"].get(index, "")
 
     flow_images = dict(prepared.get("flow_images") or {})
-    for index, key in ((1, "shot1_image_url"), (2, "shot2_image_url"), (3, "shot3_image_url")):
-        if not flow_images.get(key) and context["frame_urls"].get(index):
-            flow_images[key] = context["frame_urls"][index]
+    for index, url in (context.get("frame_urls") or {}).items():
+        key = f"shot{index}_image_url"
+        if not flow_images.get(key):
+            flow_images[key] = url
     prepared["flow_images"] = flow_images
 
     if not prepared.get("prompt") and context["dialogue"]:

@@ -28,6 +28,12 @@ from backend.app.domain.catalog import (
     validate_matrix_code,
 )
 from backend.app.domain.director_rag import DirectorRAGClient
+from backend.app.domain.time_segments import (
+    LOCKED_SEGMENT_FIELDS,
+    TimeSegment,
+    is_oner_marker,
+    normalize_time_segments,
+)
 
 logger = logging.getLogger("polya.director_blueprint")
 
@@ -46,7 +52,9 @@ Rules:
 2. Honor the Act's target shot density (auto-split shot count & duration sum matching scene.duration_target exactly).
 3. Enforce editorial continuity: apply J_CUT (negative audio_lead_seconds), L_CUT (positive audio_lead_seconds), MATCH_CUT (visual geometry/motif continuity), or HARD_CUT per transition_rules.
 4. If spoken_dialogue_allowed is false (Non-Verbal mode), emit ZERO spoken words; write expressive [SFX: ...] or [VOCALIZATION: ...] cues only.
-5. Output STRICT valid JSON only. No markdown prose outside JSON."""
+5. Output STRICT valid JSON only. No markdown prose outside JSON.
+6. Every shot MUST include time_segments: contiguous beats covering duration_seconds exactly (first start_sec=0.0, last end_sec=duration_seconds, no gaps/overlaps, each segment >= 1.0s). Segment fields: start_sec, end_sec, action, camera_motion, speed_code, dialogue, transition_type.
+7. Standard-shot camera lock: segments must NOT override camera_code/lens_code/comp_code/light_code/act_code; only action, camera_motion, speed_code, dialogue, and transition_type may vary per beat. ONER scenes (is_oner / visceral_oner) MAY override camera_code and lens_code per segment."""
 
 
 def _count_spoken_words(text: str | None) -> int:
@@ -55,6 +63,55 @@ def _count_spoken_words(text: str | None) -> int:
     spoken_only = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", str(text)).strip()
     words = re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", spoken_only)
     return len(words)
+
+
+def _source_is_oner(source: dict[str, Any] | None) -> bool:
+    """Oner marker from a scene/shot dict: flag, coverage style, or layers."""
+    if not isinstance(source, dict):
+        return False
+    if source.get("is_oner") is True:
+        return True
+    if str(source.get("coverage_style") or "").strip().lower() == "visceral_oner":
+        return True
+    layers = source.get("fg_bg_layers")
+    return is_oner_marker(layers if isinstance(layers, dict) else {})
+
+
+def _raw_time_segments(source: dict[str, Any]) -> Any:
+    if isinstance(source.get("time_segments"), list):
+        return source.get("time_segments")
+    layers = source.get("fg_bg_layers")
+    if isinstance(layers, dict):
+        return layers.get("time_segments")
+    return None
+
+
+def repair_shot_time_segments(
+    raw_segments: Any,
+    duration_seconds: float,
+    *,
+    is_oner: bool = False,
+    fallback_action: str = "",
+    fallback_dialogue: str | None = None,
+) -> list[dict[str, Any]]:
+    """Normalize LLM segments, else deterministic single full-shot segment."""
+    duration = round(float(duration_seconds), 4)
+    if isinstance(raw_segments, list) and raw_segments:
+        try:
+            normalized = normalize_time_segments(
+                raw_segments, duration, is_oner=is_oner
+            )
+            return [seg.model_dump() for seg in normalized]
+        except (ValueError, TypeError):
+            pass
+    return [
+        TimeSegment(
+            start_sec=0.0,
+            end_sec=duration,
+            action=str(fallback_action or "").strip(),
+            dialogue=fallback_dialogue,
+        ).model_dump()
+    ]
 
 
 class ForensicBlueprintLinter:
@@ -143,6 +200,72 @@ class ForensicBlueprintLinter:
                     critical_errors.append(
                         f"Scene {s_num} Shot {idx}: spoken words ({wc}w) violate non-verbal preset lock."
                     )
+
+                # Phase 2: time-coded segment validation (when present).
+                raw_segs = _raw_time_segments(sh)
+                if raw_segs is not None:
+                    shot_is_oner = _source_is_oner(sc) or _source_is_oner(sh)
+                    if not isinstance(raw_segs, list) or not raw_segs:
+                        critical_errors.append(
+                            f"Scene {s_num} Shot {idx}: invalid time_segments (must be a non-empty list)."
+                        )
+                    else:
+                        starts: list[float] = []
+                        parse_ok = True
+                        for seg in raw_segs:
+                            if not isinstance(seg, dict):
+                                parse_ok = False
+                                break
+                            try:
+                                starts.append(float(seg.get("start_sec")))
+                            except (TypeError, ValueError):
+                                parse_ok = False
+                                break
+                        if not parse_ok:
+                            critical_errors.append(
+                                f"Scene {s_num} Shot {idx}: invalid time_segments (each segment needs numeric start_sec/end_sec)."
+                            )
+                        elif starts != sorted(starts):
+                            critical_errors.append(
+                                f"Scene {s_num} Shot {idx}: time_segments out of order (start_sec must increase monotonically)."
+                            )
+                        elif not shot_is_oner and any(
+                            isinstance(seg, dict) and seg.get(field)
+                            for seg in raw_segs
+                            for field in LOCKED_SEGMENT_FIELDS
+                        ):
+                            critical_errors.append(
+                                f"Scene {s_num} Shot {idx}: segment camera/lens override violates camera lock on a standard shot (only action, camera_motion, and speed_code may vary; Oner shots exempt)."
+                            )
+                        else:
+                            try:
+                                normalized_segs = normalize_time_segments(
+                                    raw_segs,
+                                    float(sh.get("duration_seconds") or 0.0),
+                                    is_oner=shot_is_oner,
+                                )
+                            except (ValueError, TypeError) as exc:
+                                critical_errors.append(
+                                    f"Scene {s_num} Shot {idx}: invalid time_segments: {exc}"
+                                )
+                            else:
+                                for seg_idx, seg in enumerate(normalized_segs, start=1):
+                                    seg_words = _count_spoken_words(seg.dialogue)
+                                    if seg_words == 0:
+                                        continue
+                                    if not dlg_cfg.spoken_dialogue_allowed:
+                                        critical_errors.append(
+                                            f"Scene {s_num} Shot {idx} segment {seg_idx}: spoken words ({seg_words}w) violate non-verbal preset lock."
+                                        )
+                                    else:
+                                        seg_allowed = max(
+                                            2,
+                                            int(math.ceil(seg.duration_sec * dlg_cfg.wps_max)),
+                                        )
+                                        if seg_words > seg_allowed:
+                                            soft_warnings.append(
+                                                f"Scene {s_num} Shot {idx} segment {seg_idx}: spoken words ({seg_words}w) exceed {dlg_cfg.wps_max:.1f} WPS envelope for {seg.duration_sec:.1f}s range ({seg_allowed}w)."
+                                            )
 
             if dlg_cfg.spoken_dialogue_allowed and scene_spoken_words > 0:
                 max_allowed = max(4, int(math.ceil(dur_target * dlg_cfg.wps_max)) + 2)
@@ -377,6 +500,20 @@ class PolyaDirectorBlueprintEngine:
                 if cand.get("visual_motif_cue") or sc.get("visual_motif_cue"):
                     layers["visual_motif_cue"] = str(cand.get("visual_motif_cue") or sc.get("visual_motif_cue"))
 
+                repair_is_oner = _source_is_oner(sc) or _source_is_oner(cand)
+                repaired_segments = repair_shot_time_segments(
+                    _raw_time_segments(cand),
+                    dur_sec,
+                    is_oner=repair_is_oner,
+                    fallback_action=str(
+                        cand.get("action") or shot_dlg or sc.get("narrative_goal") or ""
+                    ).strip(),
+                    fallback_dialogue=str(shot_dlg) if shot_dlg else None,
+                )
+                layers["time_segments"] = repaired_segments
+                if repair_is_oner:
+                    layers["is_oner"] = True
+
                 built_shots.append({
                     "shot_number": idx + 1,
                     "duration_seconds": dur_sec,
@@ -389,6 +526,7 @@ class PolyaDirectorBlueprintEngine:
                     "dialogue": shot_dlg,
                     "transition_type": raw_trans,
                     "fg_bg_layers": layers,
+                    "time_segments": repaired_segments,
                 })
 
             repaired[s_num] = cls._apply_reference_hooks(built_shots, hooks_by_scene.get(s_num))
@@ -455,10 +593,15 @@ class PolyaDirectorBlueprintEngine:
                 )
                 hook = hooks_by_scene.get(s_num)
                 hook_str = f" | REF_HOOK: {hook.model_dump(mode='json')}" if hook else ""
+                oner_str = (
+                    " | ONER: true (segments MAY override camera_code/lens_code)"
+                    if _source_is_oner(sc)
+                    else " | ONER: false (standard camera lock on segments)"
+                )
                 scene_specs_lines.append(
                     f"- Scene {s_num} (duration={sc.get('duration_target', 10.0)}s, required_shots={len(shot_durs)} {shot_durs}): "
                     f"{sc.get('slugline')} | Goal: {sc.get('narrative_goal')} | Dialogue: {sc.get('dialogue', '')} "
-                    f"| Intent: {sc.get('transition_intent', '')}{hook_str}"
+                    f"| Intent: {sc.get('transition_intent', '')}{hook_str}{oner_str}"
                 )
 
             dir_cfg = eff_contract.director_matrix_defaults
@@ -491,7 +634,8 @@ class PolyaDirectorBlueprintEngine:
                 '          "camera_code": "#Cam 04", "lens_code": "#Lens 02", "comp_code": "#Comp 01",\n'
                 '          "light_code": "#Light 03", "act_code": "#Act 01", "speed_code": "#Speed 03",\n'
                 '          "dialogue": "...", "transition_type": "J_CUT|L_CUT|HARD_CUT|MATCH_CUT|NONE",\n'
-                '          "audio_lead_seconds": -1.2, "visual_motif_cue": "..."\n'
+                '          "audio_lead_seconds": -1.2, "visual_motif_cue": "...",\n'
+                '          "time_segments": [{"start_sec": 0.0, "end_sec": 5.0, "action": "...", "camera_motion": "...", "speed_code": "#Speed 03", "dialogue": "...", "transition_type": "NONE"}]\n'
                 "        }\n"
                 "      ]\n"
                 "    }\n"
@@ -582,9 +726,23 @@ class PolyaDirectorBlueprintEngine:
                         }
                         if sh.get("visual_motif_cue") or sc.get("visual_motif_cue"):
                             layers["visual_motif_cue"] = str(sh.get("visual_motif_cue") or sc.get("visual_motif_cue"))
+                        shot_duration = min(10.0, float(sh.get("duration_seconds") or 5.0))
+                        shot_is_oner = _source_is_oner(sc) or _source_is_oner(sh)
+                        shot_segments = repair_shot_time_segments(
+                            _raw_time_segments(sh),
+                            shot_duration,
+                            is_oner=shot_is_oner,
+                            fallback_action=str(
+                                sh.get("action") or sh.get("dialogue") or sc.get("narrative_goal") or ""
+                            ).strip(),
+                            fallback_dialogue=str(sh.get("dialogue")) if sh.get("dialogue") else None,
+                        )
+                        layers["time_segments"] = shot_segments
+                        if shot_is_oner:
+                            layers["is_oner"] = True
                         shots_norm.append({
                             "shot_number": idx,
-                            "duration_seconds": min(10.0, float(sh.get("duration_seconds") or 5.0)),
+                            "duration_seconds": shot_duration,
                             "camera_code": validate_matrix_code("cam", str(sh.get("camera_code"))) or dir_cfg.allowed_cams[0],
                             "lens_code": validate_matrix_code("lens", str(sh.get("lens_code"))) or dir_cfg.allowed_lenses[0],
                             "comp_code": validate_matrix_code("comp", str(sh.get("comp_code"))) or dir_cfg.allowed_comps[0],
@@ -594,6 +752,7 @@ class PolyaDirectorBlueprintEngine:
                             "dialogue": sh.get("dialogue"),
                             "transition_type": trans,
                             "fg_bg_layers": layers,
+                            "time_segments": shot_segments,
                         })
                     finalized_batch[s_num] = self._apply_reference_hooks(shots_norm, hooks_by_scene.get(s_num))
                 if batch_warn:

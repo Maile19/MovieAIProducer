@@ -281,6 +281,15 @@ async def _perform_auto_split(
     configured_shots: list[ShotModel] = []
 
     for i, plan in enumerate(planned):
+        # Phase 2: persist generated time_segments into fg_bg_layers,
+        # replacing any stale segments from a previous split of this shot.
+        plan_layers: dict[str, Any] = {}
+        if isinstance(plan.get("time_segments"), list) and plan["time_segments"]:
+            plan_layers["time_segments"] = plan["time_segments"]
+        if "is_oner" in plan:
+            plan_layers["is_oner"] = bool(plan.get("is_oner"))
+        if plan.get("coverage_style"):
+            plan_layers["coverage_style"] = plan["coverage_style"]
         if i < len(existing_shots):
             shot = existing_shots[i]
             shot.shot_number = plan["shot_number"]
@@ -294,6 +303,11 @@ async def _perform_auto_split(
             if not shot.dialogue and plan.get("dialogue"):
                 shot.dialogue = plan["dialogue"]
             shot.transition_type = plan.get("transition_type") or shot.transition_type
+            if plan_layers:
+                merged_layers = dict(shot.fg_bg_layers or {})
+                merged_layers.update(plan_layers)
+                shot.fg_bg_layers = merged_layers
+                flag_modified(shot, "fg_bg_layers")
             configured_shots.append(shot)
         else:
             new_shot = ShotModel(
@@ -307,6 +321,7 @@ async def _perform_auto_split(
                 light_code=plan["light_code"],
                 act_code=plan["act_code"],
                 speed_code=plan["speed_code"],
+                fg_bg_layers=dict(plan_layers),
                 dialogue=plan.get("dialogue"),
                 transition_type=plan.get("transition_type") or "NONE",
                 status="PLANNED",
@@ -1677,6 +1692,9 @@ async def auto_split_scene(
                     "dialogue": s.dialogue,
                     "transition_type": s.transition_type,
                     "status": s.status,
+                    "fg_bg_layers": s.fg_bg_layers or {},
+                    "time_segments": (s.fg_bg_layers or {}).get("time_segments") or [],
+                    "is_oner": bool((s.fg_bg_layers or {}).get("is_oner")),
                 }
                 for s in shots
             ],

@@ -1,7 +1,7 @@
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -13,6 +13,11 @@ from backend.app.domain.isolated_training_catalog import (
     effective_project_rag_techniques,
 )
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine
+from backend.app.domain.time_segments import (
+    cumulative_time_segments,
+    is_oner_marker,
+    normalize_time_segments,
+)
 from backend.app.domain.transpiler import LivePromptTranspiler
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
 from backend.app.infrastructure.database.models.project import MasterProductionBibleModel, ProjectModel
@@ -61,6 +66,12 @@ class TranspileRequest(BaseModel):
     model: str | None = Field(default=None, description="Model identifier e.g. ag/gemini-3.8-flash for 9Router")
     genre: str | None = Field(default=None, description="Optional cinematic genre for Director RAG")
     duration_seconds: float | None = Field(default=None, ge=1.0, le=10.0, description="Shot or scene duration in seconds (max 10.0)")
+    compile_mode: str = Field(default="single_block", description="single_block (default) | timecoded")
+    time_segments: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Explicit time-coded beats; shot-relative, or scene-cumulative when no shot_id is given",
+    )
+    is_oner: bool | None = Field(default=None, description="Treat target shot as Oner (segment camera/lens overrides kept)")
 
 
 def _safe_uuid(raw: str | None) -> uuid.UUID | None:
@@ -236,6 +247,96 @@ async def transpile_prompt(
         )
     )
 
+    # Phase 1 time-coded resolution. Single-block behaviour above is left
+    # untouched; segments only resolve when compile_mode="timecoded".
+    effective_compile_mode = (
+        "timecoded"
+        if str(payload.compile_mode or "").strip().lower()
+        in ("timecoded", "time_coded", "segmented")
+        else "single_block"
+    )
+    resolved_segments = None
+    resolved_is_oner = payload.is_oner
+    if effective_compile_mode == "timecoded":
+        def _shot_dict(s: ShotModel) -> dict[str, Any]:
+            return {
+                "shot_number": s.shot_number,
+                "duration_seconds": s.duration_seconds,
+                "fg_bg_layers": s.fg_bg_layers if isinstance(s.fg_bg_layers, dict) else {},
+                "dialogue": s.dialogue,
+                "transition_type": s.transition_type,
+            }
+
+        try:
+            if payload.time_segments:
+                if "duration_seconds" not in fields_set or payload.duration_seconds is None:
+                    resolved_duration = float(
+                        max(float(seg.get("end_sec") or 0.0) for seg in payload.time_segments)
+                    )
+                if resolved_is_oner is None:
+                    shot_layers = (
+                        shot.fg_bg_layers if shot and isinstance(shot.fg_bg_layers, dict) else {}
+                    )
+                    resolved_is_oner = is_oner_marker(shot_layers)
+                resolved_segments = normalize_time_segments(
+                    payload.time_segments,
+                    float(resolved_duration),
+                    is_oner=bool(resolved_is_oner),
+                )
+            else:
+                if scene and "shot_id" not in fields_set:
+                    segment_shots = list(
+                        (
+                            await session.execute(
+                                select(ShotModel)
+                                .where(ShotModel.scene_id == scene.id)
+                                .order_by(ShotModel.shot_number.asc())
+                            )
+                        ).scalars().all()
+                    )
+                elif shot:
+                    segment_shots = [shot]
+                else:
+                    segment_shots = []
+                if segment_shots:
+                    shot_dicts = [_shot_dict(s) for s in segment_shots]
+                    try:
+                        resolved_segments = cumulative_time_segments(shot_dicts)
+                    except ValueError:
+                        # Stale/invalid stored segments: synthesize whole-shot beats.
+                        stripped = [
+                            {
+                                **d,
+                                "fg_bg_layers": {
+                                    k: v
+                                    for k, v in (d.get("fg_bg_layers") or {}).items()
+                                    if k != "time_segments"
+                                },
+                            }
+                            for d in shot_dicts
+                        ]
+                        resolved_segments = cumulative_time_segments(stripped)
+                    if scene and "shot_id" not in fields_set and len(segment_shots) > 1:
+                        shots_total = round(
+                            sum(float(s.duration_seconds or 0.0) for s in segment_shots), 4
+                        )
+                        if shots_total > 0:
+                            resolved_duration = shots_total
+                    if resolved_is_oner is None:
+                        resolved_is_oner = any(
+                            is_oner_marker(s.fg_bg_layers if isinstance(s.fg_bg_layers, dict) else {})
+                            for s in segment_shots
+                        )
+                    resolved_segments = normalize_time_segments(
+                        resolved_segments,
+                        float(resolved_duration),
+                        is_oner=bool(resolved_is_oner),
+                    )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+            )
+
     result = await LivePromptTranspiler.transpile_with_rag(
         provider_target=payload.provider_target,
         style_code=style_code,
@@ -271,5 +372,8 @@ async def transpile_prompt(
         act_number=scene.act_number if scene else None,
         duration_seconds=resolved_duration,
         technique_slugs=technique_slugs,
+        time_segments=resolved_segments,
+        compile_mode=effective_compile_mode,
+        is_oner=bool(resolved_is_oner),
     )
     return {"data": result}

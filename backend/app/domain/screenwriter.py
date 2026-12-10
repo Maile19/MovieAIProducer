@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field, field_validator
 from backend.app.core.config import get_settings
 from backend.app.domain.catalog import LIGHTING_MATRIX, STYLE_CATALOG, validate_matrix_code
 from backend.app.domain.director_rag import DirectorRAGClient
+from backend.app.domain.time_segments import TimeSegment, normalize_time_segments
 from backend.app.domain.isolated_training_catalog import (
     effective_project_rag_style,
     effective_project_rag_techniques,
@@ -383,6 +384,39 @@ def get_act_bounds(total_scenes: int, structure_type: str = "4_act") -> list[tup
         bounds.append((prev_end + 1, end))
         prev_end = end
     return bounds
+
+
+def build_shot_time_segments(
+    raw_segments: Any,
+    duration_seconds: float,
+    *,
+    is_oner: bool = False,
+    fallback_action: str = "",
+    fallback_dialogue: str | None = None,
+) -> list[dict[str, Any]]:
+    """Validate LLM time_segments for one shot, else deterministic fallback.
+
+    Valid segments are normalized (contiguous, >=1.0s each, ending exactly
+    at the shot duration) with the Phase 1 camera lock applied. Any
+    malformed LLM output degrades to a single full-shot segment.
+    """
+    duration = round(float(duration_seconds), 4)
+    if isinstance(raw_segments, list) and raw_segments:
+        try:
+            normalized = normalize_time_segments(
+                raw_segments, duration, is_oner=is_oner
+            )
+            return [seg.model_dump() for seg in normalized]
+        except (ValueError, TypeError):
+            pass
+    return [
+        TimeSegment(
+            start_sec=0.0,
+            end_sec=duration,
+            action=str(fallback_action or "").strip(),
+            dialogue=fallback_dialogue,
+        ).model_dump()
+    ]
 
 
 def _determine_scene_duration(act: int, duration_mode: str = "flat_10s") -> float:
@@ -4774,12 +4808,23 @@ Return valid JSON in this exact structure:
             prompt += f"\n[SCREENWRITER CRAFT]\n{sw_block}\n"
         if dir_block:
             prompt += f"\n[DIRECTOR VISUAL GRAMMAR]\n{dir_block}\n"
+        is_oner_split = bool(preset.get("single_shot"))
         prompt += (
             f"\nReturn ONLY valid JSON with key 'shots' containing EXACTLY {needed_shots} objects. "
+            f"Shot durations MUST be exactly {shot_durations} seconds respectively. "
             "Each shot MUST include: shot_number (1..N), duration_seconds, camera_code (#Cam 01-#Cam 34), "
             "lens_code (#Lens 01-#Lens 06), comp_code (#Comp 01-#Comp 08), light_code (#Light 01-#Light 14), "
             "act_code (#Act 01-#Act 24), speed_code (#Speed 01-#Speed 05), dialogue (beat-split spoken fragment or atmospheric [SFX: ...]), "
-            "transition_type ('J_CUT' | 'L_CUT' | 'HARD_CUT' | 'NONE'). Ensure varied camera_codes across shots."
+            "transition_type ('J_CUT' | 'L_CUT' | 'HARD_CUT' | 'NONE'). Ensure varied camera_codes across shots.\n"
+            "Each shot MUST also include 'time_segments': a contiguous list of beats covering the shot "
+            "duration exactly (first start_sec=0.0, last end_sec=duration_seconds, no gaps/overlaps, each "
+            "segment >= 1.0s). Each segment: start_sec, end_sec, action, camera_motion, speed_code, dialogue, "
+            "transition_type. "
+            + (
+                "This is an ONER shot: segments MAY also override camera_code and lens_code per beat."
+                if is_oner_split
+                else "Standard shot camera lock: segments must NOT override camera_code/lens_code/comp_code/light_code/act_code; only action, camera_motion, speed_code, dialogue, and transition_type may vary per beat."
+            )
         )
 
         parsed_shots: list[dict[str, Any]] | None = None
@@ -4825,6 +4870,19 @@ Return valid JSON in this exact structure:
             cut = str(llm_shot.get("transition_type") or bp["transition_type"]).strip().upper()
             if cut not in valid_cuts:
                 cut = bp["transition_type"]
+            shot_dialogue = (
+                llm_shot.get("dialogue") if llm_shot.get("dialogue") is not None else fb_dlg
+            )
+            shot_is_oner = bool(preset.get("single_shot")) or preset_key == "visceral_oner"
+            shot_segments = build_shot_time_segments(
+                llm_shot.get("time_segments"),
+                shot_durations[idx],
+                is_oner=shot_is_oner,
+                fallback_action=str(
+                    llm_shot.get("action") or shot_dialogue or narrative_goal or ""
+                ).strip(),
+                fallback_dialogue=str(shot_dialogue) if shot_dialogue else None,
+            )
             planned.append({
                 "shot_number": idx + 1,
                 "duration_seconds": shot_durations[idx],
@@ -4834,9 +4892,11 @@ Return valid JSON in this exact structure:
                 "light_code": str(llm_shot.get("light_code") or family_optics["light_code"]),
                 "act_code": str(llm_shot.get("act_code") or family_optics["act_code"]),
                 "speed_code": str(llm_shot.get("speed_code") or family_optics["speed_code"]),
-                "dialogue": llm_shot.get("dialogue") if llm_shot.get("dialogue") is not None else fb_dlg,
+                "dialogue": shot_dialogue,
                 "transition_type": cut,
                 "coverage_style": preset_key,
+                "time_segments": shot_segments,
+                "is_oner": shot_is_oner,
             })
         return planned
 

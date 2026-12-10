@@ -22,7 +22,154 @@ from backend.app.domain.screenwriter import (
     get_style_family,
     sanitize_negative_prompts_for_style,
 )
+from backend.app.domain.time_segments import (
+    TimeSegment,
+    format_time_range,
+    normalize_time_segments,
+)
 from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
+
+# Providers whose prompt is a temporal sequence: only these receive explicit
+# [mm:ss-mm:ss] segment timestamps. Still-image engines (flux, sd35, comfyui)
+# keep a plain visual description built from the same segment actions.
+VIDEO_PROVIDER_TARGETS = frozenset(
+    {
+        "veo",
+        "google_veo",
+        "google_flow",
+        "flow",
+        "kling",
+        "kling_ai",
+        "kling_1.5",
+        "kling_2.0",
+        "seedance",
+        "seedance_1.0",
+        "bytedance_seedance",
+        "runway",
+        "runway_gen3",
+        "gen3",
+        "sora",
+        "openai_sora",
+        "9router",
+        "nine_router",
+        "9router_ai",
+        "gemini_image",
+        "multimodel",
+    }
+)
+
+COMPILE_MODES = ("single_block", "timecoded")
+
+# Phase 4 per-provider segment syntax profiles (tuning hooks).
+# Defaults intentionally preserve the Phase 1 bracket format for every
+# video engine. After real render tests against a provider, adjust ONLY
+# the entry for that provider (timestamp_style / joiner / intro) and pin
+# the new expectation in tests; no template code changes are needed.
+# timestamp_style: "bracket_mmss" | "paren_sec" | "none".
+SEGMENT_SYNTAX_PROFILES: dict[str, dict[str, str]] = {
+    "veo": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
+    "kling": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
+    "seedance": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
+    "runway": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
+    "sora": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
+    "9router": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
+}
+DEFAULT_SEGMENT_SYNTAX_PROFILE: dict[str, str] = {
+    "timestamp_style": "bracket_mmss",
+    "joiner": ". ",
+    "intro": "",
+}
+
+
+def _segment_profile_key(target: str) -> str:
+    t = target.lower().strip()
+    if t in ("veo", "google_veo", "google_flow", "flow"):
+        return "veo"
+    if t.startswith("kling"):
+        return "kling"
+    if t.startswith("seedance") or t == "bytedance_seedance":
+        return "seedance"
+    if t.startswith("runway") or t == "gen3":
+        return "runway"
+    if t.startswith("sora") or t == "openai_sora":
+        return "sora"
+    if t in ("9router", "nine_router", "9router_ai", "gemini_image", "multimodel"):
+        return "9router"
+    return "default"
+
+
+def _resolve_segment_syntax(
+    target: str, overrides: dict[str, dict[str, str]] | None
+) -> dict[str, str]:
+    profile = dict(
+        SEGMENT_SYNTAX_PROFILES.get(
+            _segment_profile_key(target), DEFAULT_SEGMENT_SYNTAX_PROFILE
+        )
+    )
+    if overrides:
+        merged = overrides.get(target) or overrides.get(_segment_profile_key(target))
+        if isinstance(merged, dict):
+            profile.update({k: str(v) for k, v in merged.items()})
+    if profile.get("timestamp_style") not in ("bracket_mmss", "paren_sec", "none"):
+        profile["timestamp_style"] = "bracket_mmss"
+    return profile
+
+
+def _fmt_sec(value: float) -> str:
+    text = f"{float(value):.1f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _segment_prefix(seg: TimeSegment, style: str) -> str:
+    if style == "paren_sec":
+        return f"({_fmt_sec(seg.start_sec)}-{_fmt_sec(seg.end_sec)}s)"
+    if style == "none":
+        return ""
+    return format_time_range(seg.start_sec, seg.end_sec)
+
+
+def _normalize_compile_mode(compile_mode: str | None) -> str:
+    mode = str(compile_mode or "single_block").strip().lower()
+    if mode in ("timecoded", "time_coded", "segmented"):
+        return "timecoded"
+    return "single_block"
+
+
+def _render_segment_lines(
+    segments: list[TimeSegment],
+    *,
+    timestamps: bool,
+    profile: dict[str, str] | None = None,
+) -> str:
+    profile = profile or DEFAULT_SEGMENT_SYNTAX_PROFILE
+    lines: list[str] = []
+    for seg in segments:
+        bits = [seg.action.strip()] if seg.action and seg.action.strip() else []
+        if seg.camera_motion:
+            bits.append(f"camera motion: {seg.camera_motion}")
+        if seg.camera_code:
+            bits.append(f"camera: {_lookup_name(CAMERA_MATRIX, seg.camera_code)} ({seg.camera_code})")
+        if seg.lens_code:
+            bits.append(f"lens: {_lookup_name(LENS_MATRIX, seg.lens_code)} ({seg.lens_code})")
+        if seg.speed_code:
+            bits.append(f"speed: {_lookup_name(SPEED_MATRIX, seg.speed_code)} ({seg.speed_code})")
+        if seg.dialogue:
+            bits.append(f"dialogue: {seg.dialogue}")
+        if seg.transition_type and seg.transition_type.upper() != "NONE":
+            bits.append(f"transition: {seg.transition_type.upper()}")
+        body = "; ".join(bits)
+        if timestamps:
+            prefix = _segment_prefix(seg, profile.get("timestamp_style", "bracket_mmss"))
+            lines.append(f"{prefix} {body}".strip())
+        elif body:
+            lines.append(body)
+    if not lines:
+        return ""
+    if timestamps:
+        rendered = profile.get("joiner", ". ").join(lines)
+        intro = profile.get("intro", "")
+        return f"{intro} {rendered}".strip() if intro else rendered
+    return ". ".join(lines)
 
 
 def _lookup_item(catalog: list[dict[str, str]], code: str) -> dict[str, str]:
@@ -118,8 +265,14 @@ class LivePromptTranspiler:
         slugline: str = "",
         narrative_goal: str = "",
         duration_seconds: float | None = None,
+        time_segments: list[TimeSegment | dict[str, Any]] | None = None,
+        compile_mode: str = "single_block",
+        is_oner: bool = False,
+        segment_syntax_overrides: dict[str, dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         target = provider_target.lower().strip()
+        effective_compile_mode = _normalize_compile_mode(compile_mode)
+        segment_profile = _resolve_segment_syntax(target, segment_syntax_overrides)
 
         preset_cfg = preset_rules or {}
         non_verbal = (
@@ -191,7 +344,35 @@ class LivePromptTranspiler:
         if act_item:
             char_part += f", somatic performance: {act_spec}"
 
-        beat_parts = [p.strip() for p in (slugline, narrative_goal, action_description) if p and p.strip()]
+        # Time-coded mode: segment actions replace the single action beat.
+        # Header (char_part/style/optics) and footer stay outside this block,
+        # so Character DNA and RAG cues are rendered exactly once per prompt.
+        normalized_segments: list[TimeSegment] = []
+        segment_action_part = ""
+        if effective_compile_mode == "timecoded" and time_segments:
+            seg_total = (
+                float(duration_seconds)
+                if duration_seconds is not None
+                else float(
+                    TimeSegment(**dict(time_segments[-1])).end_sec
+                    if isinstance(time_segments[-1], dict)
+                    else time_segments[-1].end_sec
+                )
+            )
+            normalized_segments = normalize_time_segments(
+                time_segments, seg_total, is_oner=is_oner
+            )
+            segment_action_part = _render_segment_lines(
+                normalized_segments,
+                timestamps=target in VIDEO_PROVIDER_TARGETS,
+                profile=segment_profile,
+            )
+
+        beat_parts = [p.strip() for p in (slugline, narrative_goal) if p and p.strip()]
+        if segment_action_part:
+            beat_parts.append(segment_action_part)
+        elif action_description and action_description.strip():
+            beat_parts.append(action_description.strip())
         action_part = "; ".join(beat_parts) if beat_parts else f"performing with {act_spec}"
         if non_verbal and "slapstick" not in action_part.lower():
             action_part += " (expressive non-verbal physical staging)"
@@ -421,11 +602,15 @@ class LivePromptTranspiler:
             j_offset = None
             l_offset = None
 
-        resolved_duration = (
-            round(min(10.0, max(1.0, float(duration_seconds))), 2)
-            if duration_seconds is not None
-            else 10.0
-        )
+        if duration_seconds is not None:
+            resolved_duration = round(min(10.0, max(1.0, float(duration_seconds))), 2)
+        elif normalized_segments:
+            # No explicit duration: the segment chain itself defines it.
+            resolved_duration = round(
+                min(10.0, max(1.0, float(normalized_segments[-1].end_sec))), 2
+            )
+        else:
+            resolved_duration = 10.0
 
         if target in ("comfyui", "sd35", "sd35_large", "huggingface", "sd35_large_hf"):
             engine_params = {"cfg_scale": 5.5 if "sd35" in target else 6.5, "steps": 28, "sampler": "dpmpp_2m"}
@@ -446,6 +631,11 @@ class LivePromptTranspiler:
             "selected_model": model,
             "prompt_tokens_est": prompt_tokens_est,
             "engine_params": engine_params,
+            "compile_mode": effective_compile_mode if normalized_segments else "single_block",
+            "segment_syntax": segment_profile,
+            "segment_count": len(normalized_segments),
+            "time_segments": [s.model_dump() for s in normalized_segments],
+            "is_oner": bool(is_oner),
             "codes": {
                 "style": style_code,
                 "camera": camera_code,
@@ -513,6 +703,10 @@ class LivePromptTranspiler:
         act_number: int | None = None,
         duration_seconds: float | None = None,
         technique_slugs: list[str] | tuple[str, ...] | None = None,
+        time_segments: list[TimeSegment | dict[str, Any]] | None = None,
+        compile_mode: str = "single_block",
+        is_oner: bool = False,
+        segment_syntax_overrides: dict[str, dict[str, str]] | None = None,
     ) -> dict[str, Any]:
         """Compile prompt deterministically then enrich with Dual-RAG (8765 Director + 8766 Screenwriter)."""
         base = LivePromptTranspiler.transpile(
@@ -546,6 +740,10 @@ class LivePromptTranspiler:
             slugline=slugline,
             narrative_goal=narrative_goal,
             duration_seconds=duration_seconds,
+            time_segments=time_segments,
+            compile_mode=compile_mode,
+            is_oner=is_oner,
+            segment_syntax_overrides=segment_syntax_overrides,
         )
 
         beat_parts = [p.strip() for p in (slugline, narrative_goal, action_description, env_dna) if p and p.strip()]
@@ -650,6 +848,10 @@ class LivePromptTranspiler:
                 slugline=slugline,
                 narrative_goal=narrative_goal,
                 duration_seconds=duration_seconds,
+                time_segments=time_segments,
+                compile_mode=compile_mode,
+                is_oner=is_oner,
+                segment_syntax_overrides=segment_syntax_overrides,
             )
             eng_pos = eng_res["positive_prompt"]
             if sw_cues_text:

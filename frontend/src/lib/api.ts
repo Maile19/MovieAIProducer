@@ -348,6 +348,8 @@ export interface Shot {
   duration_seconds: number;
   prompt_compiled?: string;
   prompt_override?: string;
+  time_segments?: Array<Record<string, any>>;
+  is_oner?: boolean;
   preview_url?: string | null;
   video_url?: string | null;
   preview_provider?: string | null;
@@ -985,6 +987,10 @@ export interface TranspileInput {
   is_non_verbal?: boolean;
   model?: string;
   genre?: string;
+  duration_seconds?: number;
+  compile_mode?: "single_block" | "timecoded" | string;
+  time_segments?: Array<Record<string, any>>;
+  is_oner?: boolean;
 }
 
 export interface TranspileResult {

@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.deps import get_current_user, get_session
 from backend.app.domain.catalog import validate_matrix_code
+from backend.app.domain.time_segments import is_oner_marker, normalize_time_segments
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
 
@@ -23,6 +24,53 @@ def _parse_uuid(raw_id: str, label: str) -> uuid.UUID:
         return uuid.UUID(raw_id)
     except ValueError:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid {label} UUID")
+
+
+def _resolve_is_oner(
+    layers: dict[str, Any],
+    payload_is_oner: bool | None,
+    payload_coverage_style: str | None,
+) -> bool:
+    if payload_is_oner is not None:
+        return bool(payload_is_oner)
+    if payload_coverage_style:
+        return str(payload_coverage_style).strip().lower() == "visceral_oner"
+    return is_oner_marker(layers)
+
+
+def _validated_time_segments(
+    segments: Any, duration_seconds: float, *, is_oner: bool
+) -> list[dict[str, Any]]:
+    """Normalize segments for storage in fg_bg_layers; raises HTTP 422."""
+    try:
+        normalized = normalize_time_segments(segments, duration_seconds, is_oner=is_oner)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
+    return [seg.model_dump() for seg in normalized]
+
+
+def _apply_time_segments(
+    layers: dict[str, Any],
+    segments: Any,
+    duration_seconds: float,
+    *,
+    is_oner: bool,
+) -> None:
+    if segments is None:
+        return
+    validated = _validated_time_segments(segments, duration_seconds, is_oner=is_oner)
+    if validated:
+        layers["time_segments"] = validated
+    else:
+        layers.pop("time_segments", None)
+
+
+def _segments_payload(layers: dict[str, Any]) -> dict[str, Any]:
+    stored = layers.get("time_segments") if isinstance(layers, dict) else None
+    return {
+        "time_segments": stored if isinstance(stored, list) else [],
+        "is_oner": is_oner_marker(layers if isinstance(layers, dict) else {}),
+    }
 
 
 def _normalize_shot_status(value: str | None) -> str | None:
@@ -53,6 +101,12 @@ class ShotCreateRequest(BaseModel):
     dialogue: str | None = Field(default=None, description="Calibrated dialogue string")
     transition_type: str = Field(default="NONE", description="NONE, J_CUT, L_CUT, HARD_CUT")
     status: str = Field(default="PLANNED", description="PLANNED, COMPILED, GENERATING, APPROVED")
+    time_segments: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Intra-shot time-coded beats relative to this shot; stored in fg_bg_layers['time_segments']",
+    )
+    is_oner: bool | None = Field(default=None, description="Oner shot: segment camera/lens overrides are kept")
+    coverage_style: str | None = Field(default=None, description="e.g. visceral_oner marks the shot as Oner")
 
     @field_validator(
         "camera_code",
@@ -92,6 +146,9 @@ class ShotUpdateRequest(BaseModel):
     dialogue: str | None = None
     transition_type: str | None = None
     status: str | None = None
+    time_segments: list[dict[str, Any]] | None = None
+    is_oner: bool | None = None
+    coverage_style: str | None = None
     custom_background: str | None = None
     reset_background_override: bool | None = None
 
@@ -163,6 +220,7 @@ async def list_scene_shots(
                 "act_code": s.act_code,
                 "speed_code": s.speed_code,
                 "fg_bg_layers": s.fg_bg_layers,
+                **_segments_payload(layers),
                 "prompt_override": layers.get("prompt_override"),
                 "preview_url": layers.get("preview_url"),
                 "custom_background": custom_bg if is_custom else None,
@@ -196,6 +254,17 @@ async def create_shot(
     layers = dict(payload.fg_bg_layers or {})
     if payload.prompt_override and payload.prompt_override.strip():
         layers["prompt_override"] = payload.prompt_override.strip()
+    shot_is_oner = _resolve_is_oner(layers, payload.is_oner, payload.coverage_style)
+    if payload.is_oner is not None:
+        layers["is_oner"] = bool(payload.is_oner)
+    if payload.coverage_style:
+        layers["coverage_style"] = payload.coverage_style
+    _apply_time_segments(
+        layers,
+        payload.time_segments if payload.time_segments is not None else layers.get("time_segments"),
+        payload.duration_seconds,
+        is_oner=shot_is_oner,
+    )
 
     shot = ShotModel(
         id=shot_id,
@@ -231,6 +300,7 @@ async def create_shot(
             "act_code": shot.act_code,
             "speed_code": shot.speed_code,
             "fg_bg_layers": shot.fg_bg_layers,
+            **_segments_payload(shot.fg_bg_layers or {}),
             "prompt_override": (shot.fg_bg_layers or {}).get("prompt_override"),
             "dialogue": shot.dialogue,
             "transition_type": shot.transition_type,
@@ -266,6 +336,7 @@ async def get_shot(
             "act_code": shot.act_code,
             "speed_code": shot.speed_code,
             "fg_bg_layers": shot.fg_bg_layers,
+            **_segments_payload(shot.fg_bg_layers if isinstance(shot.fg_bg_layers, dict) else {}),
             "preview_url": shot.fg_bg_layers.get("preview_url") if isinstance(shot.fg_bg_layers, dict) else None,
             "dialogue": shot.dialogue,
             "transition_type": shot.transition_type,
@@ -290,6 +361,10 @@ async def update_shot(
         raise HTTPException(status_code=404, detail="Shot not found")
 
     data_dict = payload.model_dump(exclude_unset=True)
+    time_segments_present = "time_segments" in payload.model_fields_set
+    seg_is_oner = data_dict.pop("is_oner", None)
+    seg_coverage_style = data_dict.pop("coverage_style", None)
+    seg_value = data_dict.pop("time_segments", None)
     custom_bg = data_dict.pop("custom_background", None)
     reset_bg = data_dict.pop("reset_background_override", None)
     prompt_ovr = data_dict.pop("prompt_override", None)
@@ -313,6 +388,28 @@ async def update_shot(
             layers["prompt_override"] = prompt_ovr.strip()
         else:
             layers.pop("prompt_override", None)
+        layers_changed = True
+
+    if seg_is_oner is not None:
+        layers["is_oner"] = bool(seg_is_oner)
+        layers_changed = True
+    if seg_coverage_style:
+        layers["coverage_style"] = seg_coverage_style
+        layers_changed = True
+    effective_is_oner = _resolve_is_oner(
+        layers,
+        seg_is_oner,
+        seg_coverage_style,
+    )
+    if time_segments_present:
+        _apply_time_segments(
+            layers, seg_value, float(shot.duration_seconds or 5.0), is_oner=effective_is_oner
+        )
+        layers_changed = True
+    elif "fg_bg_layers" in payload.model_fields_set and isinstance(layers.get("time_segments"), list) and layers.get("time_segments"):
+        _apply_time_segments(
+            layers, layers.get("time_segments"), float(shot.duration_seconds or 5.0), is_oner=effective_is_oner
+        )
         layers_changed = True
 
     if reset_bg:
@@ -346,6 +443,7 @@ async def update_shot(
             "dialogue": shot.dialogue,
             "transition_type": shot.transition_type,
             "fg_bg_layers": shot.fg_bg_layers,
+            **_segments_payload(shot.fg_bg_layers if isinstance(shot.fg_bg_layers, dict) else {}),
             "prompt_override": (shot.fg_bg_layers or {}).get("prompt_override") if isinstance(shot.fg_bg_layers, dict) else None,
             "custom_background": (shot.fg_bg_layers or {}).get("custom_background") if isinstance(shot.fg_bg_layers, dict) else None,
             "status": shot.status,
