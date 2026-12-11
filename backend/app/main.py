@@ -1,11 +1,12 @@
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import os
 import sqlite3
 
 import structlog
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy import text
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -26,6 +27,9 @@ from backend.app.infrastructure.database import (
 from backend.app.infrastructure.database.base import Base
 from backend.app.services.isolated_training_store import IsolatedTrainingStore
 import backend.app.infrastructure.database.models  # noqa: F401  (register ORM metadata)
+
+
+FLOW_MEDIA_DIR = Path(os.environ.get("FLOW_MEDIA_DIR", "/var/www/producer-media/images"))
 
 
 def _has_google_flow_auth_cookies(profile_dir: Path) -> bool:
@@ -491,6 +495,18 @@ def create_app() -> FastAPI:
     app.include_router(health_router)
     app.include_router(v1_router)
     app.include_router(flow_router)
+
+    @app.get("/media/images/{filename}")
+    async def serve_flow_media_image(filename: str):
+        """Serve Google Flow worker output images by bare filename only."""
+        safe_name = Path(filename).name
+        if not safe_name or safe_name in (".", "..") or safe_name != filename:
+            raise HTTPException(status_code=404, detail="Media file not found.")
+        media_root = FLOW_MEDIA_DIR.resolve()
+        target = (media_root / safe_name).resolve()
+        if target.parent != media_root or not target.is_file():
+            raise HTTPException(status_code=404, detail="Media file not found.")
+        return FileResponse(target)
 
     return app
 

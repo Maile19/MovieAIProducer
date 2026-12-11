@@ -18,6 +18,7 @@ import {
   Film,
   Camera,
   Sparkles,
+  Loader2,
   Captions,
   Move,
   Repeat,
@@ -62,13 +63,29 @@ interface DualViewportPlayerProps {
   lightingCode?: string;
   previewUrl?: string | null;
   previewProvider?: string | null;
-  onGeneratePreview?: () => void;
+  onGeneratePreview?: (target?: { sceneId?: string | null; shotId?: string | null }) => void;
   isLoadingPreview?: boolean;
+  previewProgress?: {
+    status: string;
+    label: string;
+    elapsedSec: number;
+    jobId?: string;
+    accountId?: number | null;
+  } | null;
+  previewOverride?: { key: string; url: string; provider: string } | null;
+  liveStatus?: {
+    workerStatus: string;
+    workerHealthy: boolean;
+    socksHealthy: boolean;
+    socksLatencyMs?: number | null;
+    socksDetail?: string;
+  } | null;
   characterList?: Character[];
   activeCharacterId?: string | null;
   onSelectCharacter?: (characterId: string) => void;
   projectId?: string;
   previewError?: string | null;
+  previewNotice?: string | null;
   qcStatus?: string | null;
   qcScore?: number | null;
   // Hybrid Animatic & Video-Ready Timeline Props
@@ -85,6 +102,12 @@ interface DualViewportPlayerProps {
 function getProviderBadge(provider?: string | null): { label: string; className: string } | null {
   if (!provider) return null;
   const p = provider.toLowerCase();
+  if (p.includes("google_flow") || p.includes("google-flow") || p.includes("googleflow")) {
+    return {
+      label: "Google Flow",
+      className: "bg-sky-500/20 text-sky-300 border-sky-500/40",
+    };
+  }
   if (p.includes("muse_image") || p.includes("meta-muse") || p.includes("muse-image")) {
     return {
       label: "Muse Image",
@@ -451,6 +474,10 @@ export default function DualViewportPlayer({
   previewProvider,
   onGeneratePreview,
   isLoadingPreview = false,
+  previewProgress,
+  previewOverride,
+  liveStatus,
+  previewNotice,
   characterList,
   activeCharacterId,
   onSelectCharacter,
@@ -542,8 +569,14 @@ export default function DualViewportPlayer({
     return activeSegment.videoUrl;
   }, [activeSegment?.videoUrl, videoLoadError]);
 
-  const activePreviewUrl = activeSegment?.previewUrl ?? resolveMediaUrl(previewUrl);
-  const activeProvider = activeSegment?.previewProvider ?? previewProvider;
+  const segmentOverride =
+    previewOverride &&
+    activeSegment &&
+    (previewOverride.key === activeSegment.shotId || previewOverride.key === activeSegment.sceneId)
+      ? previewOverride
+      : null;
+  const activePreviewUrl = segmentOverride?.url ?? activeSegment?.previewUrl ?? resolveMediaUrl(previewUrl);
+  const activeProvider = segmentOverride?.provider ?? activeSegment?.previewProvider ?? previewProvider;
   const activeCameraCode = activeSegment?.cameraCode || cameraCode;
   const activeLightingCode = activeSegment?.lightingCode || lightingCode;
   const activeDialogue = activeSegment?.dialogue || null;
@@ -1028,6 +1061,7 @@ export default function DualViewportPlayer({
                         )}
                         {providerBadge && (
                           <span
+                            title="Provider asal gambar tersimpan (bukan status live worker/SOCKS5)"
                             className={cn(
                               "px-1.5 py-0.5 rounded border text-[9px] sm:text-[10px] font-bold shrink-0",
                               providerBadge.className
@@ -1039,14 +1073,54 @@ export default function DualViewportPlayer({
                         {hasActiveVisual && onGeneratePreview && (
                           <button
                             type="button"
-                            onClick={onGeneratePreview}
+                            onClick={() =>
+                              onGeneratePreview({
+                                sceneId: activeSegment?.sceneId ?? null,
+                                shotId: activeSegment?.shotId ?? null,
+                              })
+                            }
                             disabled={isLoadingPreview}
-                            className="px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 text-amber-400 border border-border flex items-center gap-1 transition-colors text-[9px] sm:text-[10px] shrink-0 disabled:opacity-50 cursor-pointer"
+                            aria-busy={isLoadingPreview}
+                            className="px-1.5 py-0.5 rounded bg-slate-800/80 hover:bg-slate-700 text-amber-400 border border-border flex items-center gap-1 transition-colors text-[9px] sm:text-[10px] shrink-0 disabled:opacity-70 cursor-pointer"
                             title="Regenerate 360p Preview"
                           >
-                            <Sparkles className="w-2.5 h-2.5" />
-                            <span>Regen</span>
+                            {isLoadingPreview ? (
+                              <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-2.5 h-2.5" />
+                            )}
+                            <span>{isLoadingPreview ? "Generating…" : "Regen"}</span>
                           </button>
+                        )}
+                        {liveStatus && (
+                          <div
+                            className="flex items-center gap-1.5 shrink-0"
+                            title={`Status live worker & proxy (terpisah dari badge asal gambar). Worker: ${liveStatus.workerStatus}. SOCKS5: ${liveStatus.socksDetail || ""}`}
+                          >
+                            <span
+                              className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] sm:text-[10px] font-mono font-bold ${
+                                liveStatus.workerHealthy
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              }`}
+                            >
+                              <span className={`h-1.5 w-1.5 rounded-full ${liveStatus.workerHealthy ? "bg-emerald-400" : "bg-rose-400"}`} />
+                              Worker {liveStatus.workerHealthy ? liveStatus.workerStatus.toUpperCase() : "OFFLINE"}
+                            </span>
+                            <span
+                              className={`flex items-center gap-1 rounded border px-1.5 py-0.5 text-[9px] sm:text-[10px] font-mono font-bold ${
+                                liveStatus.socksHealthy
+                                  ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                                  : "border-rose-500/40 bg-rose-500/15 text-rose-300"
+                              }`}
+                            >
+                              <span className={`h-1.5 w-1.5 rounded-full ${liveStatus.socksHealthy ? "bg-emerald-400" : "bg-rose-400"}`} />
+                              SOCKS5 {liveStatus.socksHealthy ? "ONLINE" : "OFFLINE"}
+                              {liveStatus.socksHealthy && liveStatus.socksLatencyMs != null
+                                ? ` ${liveStatus.socksLatencyMs}ms`
+                                : ""}
+                            </span>
+                          </div>
                         )}
                       </div>
                       <span className="px-1.5 py-0.5 rounded bg-black/60 text-obsidian-muted border border-border shrink-0 text-[9px] sm:text-[10px] flex items-center gap-1">
@@ -1062,10 +1136,12 @@ export default function DualViewportPlayer({
                   <div className="flex-1 flex flex-col items-center justify-center p-4 my-auto bg-black/65 backdrop-blur-[2px] rounded-lg mx-2 text-center space-y-2 z-20">
                     <div className="w-9 h-9 border-2 border-amber-500 border-t-transparent rounded-full animate-spin mx-auto shadow-glow" />
                     <div className="font-mono text-xs text-amber-400 font-bold uppercase tracking-wider">
-                      Regenerating 360p Preview...
+                      {previewProgress?.label || "Regenerating 360p Preview..."}
                     </div>
                     <div className="font-mono text-[10px] text-obsidian-muted">
-                      Polya AI Preview Engine &bull; {aspectRatio}
+                      {previewProgress
+                        ? `${aspectRatio} • ${previewProgress.elapsedSec}s${previewProgress.jobId ? ` • job ${previewProgress.jobId.slice(0, 8)}…` : ""}`
+                        : `Polya AI Preview Engine • ${aspectRatio}`}
                     </div>
                   </div>
                 ) : !hasActiveVisual ? (
@@ -1074,10 +1150,12 @@ export default function DualViewportPlayer({
                       <div className="space-y-2">
                         <div className="w-10 h-10 border-2 border-amber-500 border-t-transparent rounded-full animate-spin mx-auto shadow-glow" />
                         <div className="font-mono text-xs text-amber-400 font-bold uppercase tracking-wider">
-                          Rendering 360p Preview...
+                          {previewProgress?.label || "Rendering 360p Preview..."}
                         </div>
                         <div className="font-mono text-[10px] text-obsidian-muted">
-                          Polya AI Preview Engine &bull; {aspectRatio}
+                          {previewProgress
+                            ? `${aspectRatio} • ${previewProgress.elapsedSec}s${previewProgress.jobId ? ` • job ${previewProgress.jobId.slice(0, 8)}…` : ""}`
+                            : `Polya AI Preview Engine • ${aspectRatio}`}
                         </div>
                       </div>
                     ) : (
@@ -1098,6 +1176,11 @@ export default function DualViewportPlayer({
                           </div>
                         </div>
 
+                        {previewNotice && (
+                          <div className="px-3 py-1 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-mono text-[10px] max-w-xs">
+                            {previewNotice}
+                          </div>
+                        )}
                         {previewError && (
                           <div className="px-3 py-1 rounded bg-rose-500/15 border border-rose-500/30 text-rose-300 font-mono text-[10px] max-w-xs">
                             {previewError}
@@ -1107,12 +1190,22 @@ export default function DualViewportPlayer({
                         {onGeneratePreview && (
                           <button
                             type="button"
-                            onClick={onGeneratePreview}
+                            onClick={() =>
+                              onGeneratePreview({
+                                sceneId: activeSegment?.sceneId ?? activeSceneId ?? null,
+                                shotId: activeSegment?.shotId ?? null,
+                              })
+                            }
                             disabled={isLoadingPreview}
-                            className="mt-1 px-4 py-2 min-h-[38px] rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-mono font-bold text-xs flex items-center gap-1.5 shadow-glow transition-all active:scale-95 disabled:opacity-50 cursor-pointer"
+                            aria-busy={isLoadingPreview}
+                            className="mt-1 px-4 py-2 min-h-[38px] rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-mono font-bold text-xs flex items-center gap-1.5 shadow-glow transition-all active:scale-95 disabled:opacity-70 cursor-pointer"
                           >
-                            <Sparkles className="w-3.5 h-3.5" />
-                            <span>Generate 360p Preview</span>
+                            {isLoadingPreview ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isLoadingPreview ? "Generating…" : "Generate 360p Preview"}</span>
                           </button>
                         )}
                       </>
@@ -1120,6 +1213,19 @@ export default function DualViewportPlayer({
                   </div>
                 ) : (
                   <div className="flex-1 flex flex-col justify-end pb-1">
+                    {previewNotice && (
+                      <div className="mx-3 mb-2 px-3 py-2 rounded-md border border-amber-500/50 bg-amber-950/85 text-left text-[11px] font-medium text-amber-200 shadow-lg">
+                        {previewNotice}
+                      </div>
+                    )}
+                    {previewError && (
+                      <div
+                        role="alert"
+                        className="mx-3 mb-2 px-3 py-2 rounded-md border border-rose-500/50 bg-rose-950/85 text-left text-[11px] font-medium text-rose-200 shadow-lg"
+                      >
+                        {previewError}
+                      </div>
+                    )}
                     {showSubtitles && activeDialogue && (
                       <div
                         data-testid="a-roll-subtitle-overlay"

@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+import time
 import hashlib
 import os
 from pathlib import Path
@@ -20,12 +21,19 @@ from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_ne
 from backend.app.domain.transpiler import LivePromptTranspiler
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
-from backend.app.infrastructure.database.models.flow import FlowAccountModel, FlowImageJobModel
+from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, get_cached_socks5_health
+from backend.app.infrastructure.database.models.flow import FlowAccountModel, FlowImageJobModel, FlowSettingModel
 from backend.app.services.scene_batch_orchestrator import resolve_target_background_candidate
 from backend.app.infrastructure.database.models.pipeline import AssetModel
 from backend.app.infrastructure.database.models.project import MasterProductionBibleModel, ProjectModel
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
-from backend.app.infrastructure.reference_paths import validate_reference_image_paths
+from backend.app.domain.character_prompt_compiler import (
+    build_scene_character_description,
+    resolve_scene_cast,
+)
+from backend.app.infrastructure.reference_paths import (
+    build_cast_reference_paths,
+)
 from backend.app.infrastructure.sd35_client import (
     ImageGenerationError,
     ImageGenerationRequest,
@@ -47,6 +55,178 @@ from backend.app.infrastructure.universal_image_adapter import (
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(tags=["Visual Previews & Storyboard"])
+
+
+# Short-lived idempotency registry for project preview POSTs (Phase 3):
+# key -> monotonic timestamp of the last accepted generation request.
+_PROJECT_PREVIEW_INFLIGHT: dict[str, float] = {}
+
+
+async def _assert_socks5_healthy_for_flow(session: AsyncSession) -> None:
+    """Pre-flight check before enqueueing Google Flow jobs from previews.
+
+    Mirrors bible._assert_socks5_healthy_for_flow: fails fast with a
+    structured 503 instead of letting the job sit queued silently while
+    the worker loop is gated off by an unhealthy SOCKS5 tunnel.
+    """
+    stmt = select(FlowSettingModel).where(FlowSettingModel.key == "socks5_proxy")
+    res = await session.execute(stmt)
+    setting = res.scalar_one_or_none()
+    proxy_url = setting.value if setting and setting.value else DEFAULT_SOCKS5_URL
+    health = get_cached_socks5_health(proxy_url, ttl_seconds=3.0)
+    if not health["healthy"]:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "SOCKS5_PROXY_OFFLINE",
+                "message": f"Proxy SOCKS5 Android ({health['proxy_url']}) sedang offline. Pastikan aplikasi SOCKS5 / reverse tunnel di HP Android sudah aktif.",
+                "proxy_detail": health["detail"],
+            },
+        )
+
+    acc_stmt = select(FlowAccountModel).where(FlowAccountModel.status.in_(["active", "busy", "cooldown"]))
+    accounts = (await session.execute(acc_stmt)).scalars().all()
+    if not accounts:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "error_code": "FLOW_NO_ACTIVE_ACCOUNTS",
+                "message": "Belum ada akun Google Flow aktif/terdaftar di server. Tambahkan atau aktifkan akun Google Flow terlebih dahulu atau pilih muse_image di Render Provider.",
+            },
+        )
+
+
+def _cast_member_payload(entry: dict[str, Any]) -> dict[str, Any]:
+    ch = entry["character"]
+    st = entry["state"] or {}
+    return {
+        "name": ch.get("name") or "",
+        "character_dna": build_scene_character_description(ch.get("base_prompt")),
+        "state_code": st.get("state_code") or "",
+        "wardrobe": st.get("wardrobe") or "",
+        "physical_damage": st.get("injuries_and_wear") or "",
+        "emotional_anchor": st.get("expression_anchor") or "",
+    }
+
+
+def _character_match_payload(resolved: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "fallback_first_char": bool(resolved.get("fallback_first_char")),
+        "establishing": bool(resolved.get("establishing")),
+        "cast": [
+            {
+                "character_id": str(e["character"].get("id") or ""),
+                "name": e["character"].get("name"),
+                "match_source": e.get("match_source"),
+                "state_code": (e.get("state") or {}).get("state_code"),
+                "state_source": e.get("state_source"),
+            }
+            for e in (resolved.get("cast") or [])
+        ],
+    }
+
+
+async def _resolve_cast_for_scene(
+    session: AsyncSession,
+    *,
+    scene: SceneModel,
+    dialogues: list[Any],
+    shot_layers: dict[str, Any] | None,
+) -> dict[str, Any]:
+    chars = list(
+        (
+            await session.execute(
+                select(CharacterModel)
+                .where(CharacterModel.project_id == scene.project_id)
+                .order_by(CharacterModel.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    chars_dicts = [
+        {
+            "id": str(c.id),
+            "name": c.name,
+            "base_prompt": c.base_prompt,
+            "closeup_image_url": c.closeup_image_url,
+            "front_image_url": c.front_image_url,
+            "dna_seed": c.dna_seed,
+        }
+        for c in chars
+    ]
+    states_by_char: dict[str, list[dict[str, Any]]] = {}
+    all_states: list[CharacterStateModel] = []
+    if chars:
+        all_states = list(
+            (
+                await session.execute(
+                    select(CharacterStateModel)
+                    .where(CharacterStateModel.character_id.in_([c.id for c in chars]))
+                    .order_by(CharacterStateModel.state_code.asc())
+                )
+            ).scalars().all()
+        )
+        for st in all_states:
+            states_by_char.setdefault(str(st.character_id), []).append(
+                {
+                    "id": str(st.id),
+                    "scene_id": str(st.scene_id) if st.scene_id else None,
+                    "state_code": st.state_code,
+                    "wardrobe": st.wardrobe,
+                    "injuries_and_wear": st.injuries_and_wear,
+                    "expression_anchor": st.expression_anchor,
+                }
+            )
+    t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(scene.act_number, 4) or 1
+    resolved = resolve_scene_cast(
+        characters=chars_dicts,
+        states_by_char=states_by_char,
+        narrative_goal=scene.narrative_goal or "",
+        slugline=scene.slugline or "",
+        dialogues=dialogues,
+        shot_layers=shot_layers or {},
+        scene_id=str(scene.id),
+        preferred_state_code=f"#State 0{t_num}",
+    )
+    cast_entries = resolved["cast"]
+    lead_entry = cast_entries[0] if cast_entries else None
+    lead_char = None
+    lead_state = None
+    if lead_entry:
+        lead_id = str(lead_entry["character"].get("id") or "")
+        lead_char = next((c for c in chars if str(c.id) == lead_id), None)
+        if lead_entry.get("state") and lead_entry["state"].get("id"):
+            lead_state = next(
+                (s for s in all_states if str(s.id) == str(lead_entry["state"]["id"])), None
+            )
+    lead_member = _cast_member_payload(lead_entry) if lead_entry else None
+    return {
+        "resolved": resolved,
+        "lead_char": lead_char,
+        "lead_state": lead_state,
+        "lead_member": lead_member,
+        "cast_members": [_cast_member_payload(e) for e in cast_entries[1:]],
+        "cast_refs": [
+            {
+                "closeup": e["character"].get("closeup_image_url"),
+                "front": e["character"].get("front_image_url"),
+            }
+            for e in cast_entries
+        ],
+        "cast_bindings": [
+            {
+                "character_id": str(e["character"].get("id") or ""),
+                "name": e["character"].get("name"),
+                "state_id": str(e["state"]["id"]) if e.get("state") and e["state"].get("id") else None,
+                "state_code": (e.get("state") or {}).get("state_code"),
+                "match_source": e.get("match_source"),
+                "state_source": e.get("state_source"),
+            }
+            for e in cast_entries
+        ],
+        "subjectless": bool(resolved["establishing"]),
+        "character_match": _character_match_payload(resolved),
+        "seed": lead_entry["character"].get("dna_seed") if lead_entry else None,
+    }
 
 
 def _resolve_effective_negative_prompt(
@@ -213,28 +393,19 @@ async def generate_scene_preview(
     all_shots = (await session.execute(primary_shot_stmt)).scalars().all()
     primary_shot = all_shots[0] if all_shots else None
 
-    char_stmt = select(CharacterModel).where(CharacterModel.project_id == scene.project_id).order_by(CharacterModel.created_at.asc())
-    chars = list((await session.execute(char_stmt)).scalars().all())
-    lead_char = None
-    if chars:
-        goal_low = (scene.narrative_goal or "").lower()
-        lead_char = next((c for c in chars if c.name and c.name.lower() in goal_low), chars[0])
-
-    lead_state = None
-    if lead_char:
-        st_rows = list(
-            (
-                await session.execute(
-                    select(CharacterStateModel)
-                    .where(CharacterStateModel.character_id == lead_char.id)
-                    .order_by(CharacterStateModel.state_code.asc())
-                )
-            ).scalars().all()
-        )
-        if st_rows:
-            t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(scene.act_number, 4) or 1
-            t_code = f"#State 0{t_num}"
-            lead_state = next((s for s in st_rows if (s.state_code or "").upper() == t_code.upper()), st_rows[0])
+    cast_ctx = await _resolve_cast_for_scene(
+        session,
+        scene=scene,
+        dialogues=[primary_shot.dialogue if primary_shot else None],
+        shot_layers=primary_shot.fg_bg_layers if (primary_shot and isinstance(primary_shot.fg_bg_layers, dict)) else {},
+    )
+    lead_member = cast_ctx["lead_member"]
+    cast_members = cast_ctx["cast_members"]
+    cast_refs = cast_ctx["cast_refs"]
+    cast_bindings = cast_ctx["cast_bindings"]
+    subjectless = cast_ctx["subjectless"]
+    character_match = cast_ctx["character_match"]
+    cast_seed = cast_ctx["seed"]
 
     bible = (
         await session.execute(
@@ -263,12 +434,14 @@ async def generate_scene_preview(
             light_code=primary_shot.light_code if primary_shot else "#Light 01",
             act_code=primary_shot.act_code if primary_shot else "#Act 01",
             speed_code=primary_shot.speed_code if primary_shot else "#Speed 01",
-            character_dna=lead_char.base_prompt if lead_char else "",
-            character_name=lead_char.name if lead_char else "",
-            state_code=lead_state.state_code if lead_state else "#State 01",
-            wardrobe=lead_state.wardrobe if lead_state else "",
-            physical_damage=lead_state.injuries_and_wear if lead_state else "",
-            emotional_anchor=lead_state.expression_anchor if lead_state else "",
+            character_dna=lead_member["character_dna"] if lead_member else "",
+            character_name=lead_member["name"] if lead_member else "",
+            state_code=(lead_member["state_code"] if lead_member else "") or "#State 01",
+            wardrobe=lead_member["wardrobe"] if lead_member else "",
+            physical_damage=lead_member["physical_damage"] if lead_member else "",
+            emotional_anchor=lead_member["emotional_anchor"] if lead_member else "",
+            cast_members=cast_members,
+            subjectless=subjectless,
             slugline=scene.slugline,
             narrative_goal=scene.narrative_goal,
             action_description=str(shot_layers.get("prompt_override") or "").strip() or f"{scene.slugline}, {scene.narrative_goal}",
@@ -281,6 +454,13 @@ async def generate_scene_preview(
             duration_seconds=primary_shot.duration_seconds if primary_shot else scene.duration_target,
         )
         prompt = transpile_res["positive_prompt"]
+        if (
+            cast_seed is not None
+            and not subjectless
+            and normalize_provider_id(effective_provider) == "google-flow"
+            and "--seed:" not in prompt
+        ):
+            prompt = f"{prompt}\n--seed: {cast_seed}"
         transpiled_negative = transpile_res.get("negative_prompt")
     else:
         transpiled_negative = LivePromptTranspiler.transpile(
@@ -298,6 +478,7 @@ async def generate_scene_preview(
 
     width, height = _resolve_resolution(payload.aspect_ratio)
     steps = payload.steps or settings.sd35_default_steps
+    effective_seed = payload.seed if payload.seed not in (None, 0) else cast_seed
 
     # Validate reference image paths strictly in canonical order for Scene: [background_path, char_face_path, char_front_path]
     primary_layers = (
@@ -312,16 +493,10 @@ async def generate_scene_preview(
         ignore_existing_preview=payload.ignore_existing_preview,
     )
 
-    face_cand = lead_char.closeup_image_url if lead_char else None
-    front_cand = lead_char.front_image_url if lead_char else None
-
-    validated_refs = validate_reference_image_paths(
-        background_path=bg_cand,
-        char_face_path=face_cand,
-        char_front_path=front_cand,
-    )
+    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
             await session.execute(
                 select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
@@ -351,6 +526,7 @@ async def generate_scene_preview(
             "job_id": str(flow_job.id),
             "provider": "google_flow",
             "reference_image_paths": validated_refs,
+            "character_match": character_match,
             "message": "Scene preview generation job placed in Google Flow queue",
             "data": {
                 "scene_id": str(scene.id),
@@ -358,6 +534,7 @@ async def generate_scene_preview(
                 "provider": "google_flow",
                 "prompt": prompt,
                 "reference_image_paths": validated_refs,
+                "character_match": character_match,
                 "status": "queued",
             },
         }
@@ -372,7 +549,7 @@ async def generate_scene_preview(
             aspect_ratio=payload.aspect_ratio,
             width=width,
             height=height,
-            seed=payload.seed,
+            seed=effective_seed,
             reference_image_paths=validated_refs,
             base_url_override=base_url_to_use,
             api_key_override=api_key_to_use,
@@ -398,7 +575,7 @@ async def generate_scene_preview(
         req = ImageGenerationRequest(
             prompt=prompt,
             negative_prompt=effective_negative,
-            seed=payload.seed,
+            seed=effective_seed,
             randomize_seed=payload.randomize_seed,
             width=width,
             height=height,
@@ -462,6 +639,8 @@ async def generate_scene_preview(
         current_layers["preview_url"] = res_url
         current_layers["preview_provider"] = res_provider
         current_layers["preview_seed"] = res_seed
+        current_layers["cast_bindings"] = cast_bindings
+        current_layers["character_match"] = character_match
         primary_shot.fg_bg_layers = current_layers
         flag_modified(primary_shot, "fg_bg_layers")
     else:
@@ -528,6 +707,7 @@ async def generate_scene_preview(
             "model": res_model,
             "rate_limit_info": res_rate_limit,
             "created_at": res_created_at,
+            "character_match": character_match,
         }
     }
 
@@ -610,7 +790,60 @@ async def generate_project_concept_preview(
     width, height = _resolve_preview_resolution(payload.aspect_ratio)
     steps = payload.steps or settings.sd35_default_steps
 
+    # --- Idempotency (Phase 3): avoid duplicate project preview jobs -------
+    _idem_key = f"{project.id}:{payload.aspect_ratio or '16:9'}:{normalize_provider_id(effective_provider) or effective_provider}"
+    _now_mono = time.monotonic()
+    for _stale_key in [k for k, v in _PROJECT_PREVIEW_INFLIGHT.items() if _now_mono - v > 30]:
+        del _PROJECT_PREVIEW_INFLIGHT[_stale_key]
+
     if normalize_provider_id(effective_provider) == "google-flow":
+        _recent_job = (
+            await session.execute(
+                select(FlowImageJobModel)
+                .where(
+                    FlowImageJobModel.project_id == project.id,
+                    FlowImageJobModel.scene_id.is_(None),
+                    FlowImageJobModel.shot_id.is_(None),
+                    FlowImageJobModel.status.in_(["queued", "processing"]),
+                )
+                .order_by(FlowImageJobModel.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if _recent_job is not None and _recent_job.created_at is not None:
+            _created = _recent_job.created_at
+            if _created.tzinfo is None:
+                _created = _created.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - _created < timedelta(seconds=15):
+                return {
+                    "status": "queued",
+                    "job_id": str(_recent_job.id),
+                    "provider": "google_flow",
+                    "message": "Project preview generation job already queued (duplicate request deduplicated)",
+                    "data": {
+                        "project_id": str(project.id),
+                        "job_id": str(_recent_job.id),
+                        "provider": "google_flow",
+                        "prompt": prompt,
+                        "status": _recent_job.status,
+                    },
+                }
+
+    _last_seen = _PROJECT_PREVIEW_INFLIGHT.get(_idem_key)
+    if _last_seen is not None and _now_mono - _last_seen < 10:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error_code": "DUPLICATE_PREVIEW_REQUEST",
+                "message": "Permintaan generate preview proyek duplikat terdeteksi. Tunggu proses sebelumnya selesai lalu coba lagi.",
+                "project_id": str(project.id),
+                "aspect_ratio": payload.aspect_ratio or "16:9",
+            },
+        )
+    _PROJECT_PREVIEW_INFLIGHT[_idem_key] = _now_mono
+
+    if normalize_provider_id(effective_provider) == "google-flow":
+        await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
             await session.execute(
                 select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
@@ -821,28 +1054,32 @@ async def generate_shot_preview(
     ):
         effective_provider = settings.image_provider
 
-    # Load Character + act-mapped #State DNA before compiling shot prompt
-    lead_char = None
-    lead_state = None
+    # Resolve scene cast (DNA/state/anchors) before compiling shot prompt
+    cast_ctx: dict[str, Any] = {
+        "lead_char": None,
+        "lead_state": None,
+        "lead_member": None,
+        "cast_members": [],
+        "cast_refs": [],
+        "cast_bindings": [],
+        "subjectless": False,
+        "character_match": {"fallback_first_char": False, "establishing": False, "cast": []},
+        "seed": None,
+    }
     if scene:
-        char_stmt = select(CharacterModel).where(CharacterModel.project_id == scene.project_id).order_by(CharacterModel.created_at.asc())
-        chars = list((await session.execute(char_stmt)).scalars().all())
-        if chars:
-            goal_low = (narrative_goal or "").lower()
-            lead_char = next((c for c in chars if c.name and c.name.lower() in goal_low), chars[0])
-            st_rows = list(
-                (
-                    await session.execute(
-                        select(CharacterStateModel)
-                        .where(CharacterStateModel.character_id == lead_char.id)
-                        .order_by(CharacterStateModel.state_code.asc())
-                    )
-                ).scalars().all()
-            )
-            if st_rows:
-                t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(scene.act_number, 4) or 1
-                t_code = f"#State 0{t_num}"
-                lead_state = next((s for s in st_rows if (s.state_code or "").upper() == t_code.upper()), st_rows[0])
+        cast_ctx = await _resolve_cast_for_scene(
+            session,
+            scene=scene,
+            dialogues=[shot.dialogue],
+            shot_layers=shot.fg_bg_layers if isinstance(shot.fg_bg_layers, dict) else {},
+        )
+    lead_member = cast_ctx["lead_member"]
+    cast_members = cast_ctx["cast_members"]
+    cast_refs = cast_ctx["cast_refs"]
+    cast_bindings = cast_ctx["cast_bindings"]
+    subjectless = cast_ctx["subjectless"]
+    character_match = cast_ctx["character_match"]
+    cast_seed = cast_ctx["seed"]
 
     # Resolve active project/bible style for both positive transpilation and style-safe negative guidance
     project = None
@@ -877,12 +1114,14 @@ async def generate_shot_preview(
             light_code=shot.light_code or "#Light 01",
             act_code=shot.act_code or "#Act 01",
             speed_code=shot.speed_code or "#Speed 01",
-            character_dna=lead_char.base_prompt if lead_char else "",
-            character_name=lead_char.name if lead_char else "",
-            state_code=lead_state.state_code if lead_state else "#State 01",
-            wardrobe=lead_state.wardrobe if lead_state else "",
-            physical_damage=lead_state.injuries_and_wear if lead_state else "",
-            emotional_anchor=lead_state.expression_anchor if lead_state else "",
+            character_dna=lead_member["character_dna"] if lead_member else "",
+            character_name=lead_member["name"] if lead_member else "",
+            state_code=(lead_member["state_code"] if lead_member else "") or "#State 01",
+            wardrobe=lead_member["wardrobe"] if lead_member else "",
+            physical_damage=lead_member["physical_damage"] if lead_member else "",
+            emotional_anchor=lead_member["emotional_anchor"] if lead_member else "",
+            cast_members=cast_members,
+            subjectless=subjectless,
             slugline=slugline,
             narrative_goal=narrative_goal,
             action_description=str(shot_layers_in.get("prompt_override") or "").strip() or f"{slugline}, {narrative_goal}",
@@ -895,6 +1134,13 @@ async def generate_shot_preview(
             duration_seconds=shot.duration_seconds,
         )
         prompt = transpile_res["positive_prompt"]
+        if (
+            cast_seed is not None
+            and not subjectless
+            and normalize_provider_id(effective_provider) == "google-flow"
+            and "--seed:" not in prompt
+        ):
+            prompt = f"{prompt}\n--seed: {cast_seed}"
         transpiled_negative = transpile_res.get("negative_prompt")
     else:
         transpiled_negative = LivePromptTranspiler.transpile(
@@ -912,6 +1158,7 @@ async def generate_shot_preview(
 
     width, height = _resolve_resolution(payload.aspect_ratio)
     steps = payload.steps or settings.sd35_default_steps
+    effective_seed = payload.seed if payload.seed not in (None, 0) else cast_seed
 
     # Validate reference image paths strictly in canonical order for Shot: [background_path, char_face_path, char_front_path]
     shot_layers = dict(shot.fg_bg_layers or {}) if isinstance(shot.fg_bg_layers, dict) else {}
@@ -935,16 +1182,10 @@ async def generate_shot_preview(
         ignore_existing_preview=payload.ignore_existing_preview,
     )
 
-    face_cand = lead_char.closeup_image_url if lead_char else None
-    front_cand = lead_char.front_image_url if lead_char else None
-
-    validated_refs = validate_reference_image_paths(
-        background_path=bg_cand,
-        char_face_path=face_cand,
-        char_front_path=front_cand,
-    )
+    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
             await session.execute(
                 select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
@@ -974,6 +1215,7 @@ async def generate_shot_preview(
             "job_id": str(flow_job.id),
             "provider": "google_flow",
             "reference_image_paths": validated_refs,
+            "character_match": character_match,
             "message": "Shot visual keyframe generation job placed in Google Flow queue",
             "data": {
                 "shot_id": str(shot.id),
@@ -982,6 +1224,7 @@ async def generate_shot_preview(
                 "provider": "google_flow",
                 "prompt": prompt,
                 "reference_image_paths": validated_refs,
+                "character_match": character_match,
                 "status": "queued",
             },
         }
@@ -996,7 +1239,7 @@ async def generate_shot_preview(
             aspect_ratio=payload.aspect_ratio,
             width=width,
             height=height,
-            seed=payload.seed,
+            seed=effective_seed,
             reference_image_paths=validated_refs,
             base_url_override=base_url_to_use,
             api_key_override=api_key_to_use,
@@ -1022,7 +1265,7 @@ async def generate_shot_preview(
         req = ImageGenerationRequest(
             prompt=prompt,
             negative_prompt=effective_negative,
-            seed=payload.seed,
+            seed=effective_seed,
             randomize_seed=payload.randomize_seed,
             width=width,
             height=height,
@@ -1080,6 +1323,8 @@ async def generate_shot_preview(
     current_layers["preview_url"] = res_url
     current_layers["preview_provider"] = res_provider
     current_layers["preview_seed"] = res_seed
+    current_layers["cast_bindings"] = cast_bindings
+    current_layers["character_match"] = character_match
     shot.fg_bg_layers = current_layers
     flag_modified(shot, "fg_bg_layers")
 
@@ -1129,6 +1374,7 @@ async def generate_shot_preview(
             "model": res_model,
             "rate_limit_info": res_rate_limit,
             "created_at": res_created_at,
+            "character_match": character_match,
         }
     }
 

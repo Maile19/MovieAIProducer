@@ -11,7 +11,11 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+import logging
+
+logger = logging.getLogger(__name__)
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.services.scene_batch_orchestrator import stamp_shot_cast_bindings_async
 from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.blueprint_presets import (
     BlueprintRuntimeContract,
@@ -502,6 +506,11 @@ async def create_or_blueprint_scenes(
     session.add(scene)
     await session.commit()
     await session.refresh(scene)
+    try:
+        await stamp_shot_cast_bindings_async(session, scene=scene)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_stamp_failed", scene_id=str(scene.id), exc_info=True)
 
     return {
         "data": {
@@ -1202,6 +1211,13 @@ async def generate_blueprint_act(
     flag_modified(project, "settings")
     await session.commit()
 
+    for _created_scene in created_scenes:
+        try:
+            await stamp_shot_cast_bindings_async(session, scene=_created_scene)
+        except Exception:
+            await session.rollback()
+            logger.warning("cast_bindings_stamp_failed", scene_id=str(_created_scene.id), exc_info=True)
+
     count_stmt = select(func.count(SceneModel.id)).where(SceneModel.project_id == project.id)
     total_saved = (await session.execute(count_stmt)).scalar() or 0
 
@@ -1614,6 +1630,11 @@ async def update_scene(
 
     await session.commit()
     await session.refresh(scene)
+    try:
+        await stamp_shot_cast_bindings_async(session, scene=scene)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_stamp_failed", scene_id=str(scene.id), exc_info=True)
 
     shot_stmt_out = select(ShotModel).where(ShotModel.scene_id == s_uuid).order_by(ShotModel.shot_number.asc())
     shots_out = list((await session.execute(shot_stmt_out)).scalars().all())
@@ -1670,6 +1691,13 @@ async def auto_split_scene(
     scene.duration_target = target_duration
 
     shots = await _perform_auto_split(scene, target_duration, session, coverage_style=coverage_style)
+    try:
+        await stamp_shot_cast_bindings_async(session, scene=scene)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_stamp_failed", scene_id=str(scene.id), exc_info=True)
+    for _split_shot in shots:
+        await session.refresh(_split_shot)
     return {
         "data": {
             "scene_id": str(scene.id),

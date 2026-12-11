@@ -527,3 +527,48 @@ def test_put_muse_image_validation_and_legacy_rejection(client):
     )
     assert unsupported.status_code == 422, unsupported.text
     assert unsupported.json()["error"]["error_code"] == "UNSUPPORTED_IMAGE_PROVIDER"
+
+
+def test_resolve_mock_default_remapped_to_muse_image(client):
+    """A stored mock active provider must not leak into Regen: non-explicit mock resolves to muse_image."""
+    from backend.app.api.v1.render_settings import resolve_effective_render_provider
+
+    proj_id = "test-mock-guard-proj"
+    conn = get_db()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO project_render_settings
+        (project_id, active_provider_id, apply_to_all_scenes, provider_configs_json, free_portals_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        """,
+        (
+            proj_id,
+            "mock",
+            1,
+            json.dumps({
+                "mock": {"baseUrl": "", "apiKey": "", "modelId": ""},
+                "muse_image": {
+                    "baseUrl": "https://api.meta.ai/v1",
+                    "apiKey": encrypt_key("sk-muse-guard-secret"),
+                    "modelId": "muse-image-1.0",
+                },
+            }),
+            "[]",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    resolved = resolve_effective_render_provider(project_id=proj_id, requested_provider=None)
+    assert resolved["provider_id"] == "muse_image"
+    assert resolved["api_key"] == "sk-muse-guard-secret"
+    assert resolved["model_id"] == "muse-image-1.0"
+    assert resolved["use_universal_adapter"] is True
+
+    # Explicit mock requests stay mock (internal testing path only).
+    explicit = resolve_effective_render_provider(
+        project_id=proj_id,
+        requested_provider="mock",
+        respect_request_provider=True,
+    )
+    assert explicit["provider_id"] == "mock"

@@ -56,6 +56,8 @@ def test_update_project(client: TestClient, auth_headers: dict[str, str]):
 
 
 def test_advance_project_stage(client: TestClient, auth_headers: dict[str, str]):
+    """Advance is truthful: it signs off the current stage and only moves when artifacts allow."""
+    # Project without premise: S01 artifacts incomplete, advance must not move the pointer.
     create_resp = client.post("/api/v1/projects", json={"title": "Stage Advance Test"}, headers=auth_headers)
     project_id = create_resp.json()["data"]["id"]
     assert create_resp.json()["data"]["operational_stage"] == 1
@@ -63,15 +65,44 @@ def test_advance_project_stage(client: TestClient, auth_headers: dict[str, str])
     advance_resp = client.post(f"/api/v1/projects/{project_id}/advance-stage", headers=auth_headers)
     assert advance_resp.status_code == 200
     adv_data = advance_resp.json()["data"]
-    assert adv_data["operational_stage"] == 2
-    assert "Visual Style" in adv_data["stage_name"]
+    assert adv_data["operational_stage"] == 1
+    assert adv_data["approved_stage"] == 1
+    assert adv_data["stage_completed"] is False
 
+    # Project with premise: S01 completes on advance and the pointer persists after GET.
+    create2 = client.post(
+        "/api/v1/projects",
+        json={
+            "title": "Stage Advance With Premise",
+            "settings": {"logline": "A lighthouse keeper discovers the sea is remembering her."},
+        },
+        headers=auth_headers,
+    )
+    project2_id = create2.json()["data"]["id"]
+
+    advance2 = client.post(f"/api/v1/projects/{project2_id}/advance-stage", headers=auth_headers)
+    assert advance2.status_code == 200
+    adv2 = advance2.json()["data"]
+    assert adv2["operational_stage"] == 2
+    assert adv2["stage_completed"] is True
+    assert "Visual Style" in adv2["stage_name"]
+
+    get_resp = client.get(f"/api/v1/projects/{project2_id}", headers=auth_headers)
+    assert get_resp.status_code == 200
+    assert get_resp.json()["data"]["operational_stage"] == 2
 
 def test_stage_gate_actions(client: TestClient, auth_headers: dict[str, str]):
-    create_resp = client.post("/api/v1/projects", json={"title": "Gate Test Film"}, headers=auth_headers)
+    create_resp = client.post(
+        "/api/v1/projects",
+        json={
+            "title": "Gate Test Film",
+            "settings": {"logline": "A cartographer maps a coastline that moves at night."},
+        },
+        headers=auth_headers,
+    )
     project_id = create_resp.json()["data"]["id"]
 
-    # 1. Action: REVISE
+    # 1. Action: REVISE (decides the derived current stage S01)
     revise_resp = client.post(
         f"/api/v1/projects/{project_id}/gate",
         json={"action": "REVISE", "notes": "Fix script pacing in Act I"},
@@ -80,17 +111,43 @@ def test_stage_gate_actions(client: TestClient, auth_headers: dict[str, str]):
     assert revise_resp.status_code == 200
     assert revise_resp.json()["data"]["status"] == "REVISION"
 
-    # 2. Action: APPROVE
+    # 2. Action: APPROVE with explicit stage S01 -> completes S01, pointer derives to S02 and persists.
     approve_resp = client.post(
         f"/api/v1/projects/{project_id}/gate",
-        json={"action": "APPROVE", "notes": "Approved for 50 scene storyboard", "target_stage": 3},
+        json={"action": "APPROVE", "notes": "Approved for 50 scene storyboard", "stage": 1},
         headers=auth_headers,
     )
-    assert approve_resp.status_code == 200
-    assert approve_resp.json()["data"]["operational_stage"] == 3
-    assert approve_resp.json()["data"]["status"] == "IN_PRODUCTION"
+    assert approve_resp.status_code == 200, approve_resp.text
+    approve_data = approve_resp.json()["data"]
+    assert approve_data["approved_stage"] == 1
+    assert approve_data["stage_completed"] is True
+    assert approve_data["operational_stage"] == 2
+    assert approve_data["status"] == "IN_PRODUCTION"
 
-    # 3. Action: LOCK
+    # Signoff is keyed to S01 (not the next stage) and survives a fresh GET.
+    status_resp = client.get(f"/api/v1/projects/{project_id}/pipeline-status", headers=auth_headers)
+    assert status_resp.status_code == 200
+    stages = status_resp.json()["data"]["stages"]
+    assert stages["S01"]["status"] == "completed"
+    assert stages["S01"]["gate_signoff"]["action"] == "APPROVE"
+    assert status_resp.json()["data"]["header_metrics"]["current_working_stage"] == 2
+
+    get_resp = client.get(f"/api/v1/projects/{project_id}", headers=auth_headers)
+    assert get_resp.json()["data"]["operational_stage"] == 2
+
+    # 3. Legacy target_stage alias still works as the stage being decided.
+    approve2_resp = client.post(
+        f"/api/v1/projects/{project_id}/gate",
+        json={"action": "APPROVE", "notes": "Style approved", "target_stage": 2},
+        headers=auth_headers,
+    )
+    assert approve2_resp.status_code == 200, approve2_resp.text
+    approve2_data = approve2_resp.json()["data"]
+    assert approve2_data["approved_stage"] == 2
+    assert approve2_data["stage_completed"] is True
+    assert approve2_data["operational_stage"] == 3
+
+    # 4. Action: LOCK
     lock_resp = client.post(
         f"/api/v1/projects/{project_id}/gate",
         json={"action": "LOCK", "notes": "Lock milestone baseline"},
@@ -98,7 +155,6 @@ def test_stage_gate_actions(client: TestClient, auth_headers: dict[str, str]):
     )
     assert lock_resp.status_code == 200
     assert lock_resp.json()["data"]["status"] == "LOCKED"
-
 
 def test_delete_project(client: TestClient, auth_headers: dict[str, str]):
     create_resp = client.post("/api/v1/projects", json={"title": "To Delete"}, headers=auth_headers)

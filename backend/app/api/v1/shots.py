@@ -8,7 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import logging
+
+logger = logging.getLogger(__name__)
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.services.scene_batch_orchestrator import stamp_shot_cast_bindings_async
 from backend.app.domain.catalog import validate_matrix_code
 from backend.app.domain.time_segments import is_oner_marker, normalize_time_segments
 from backend.app.infrastructure.database.models.auth import UserModel
@@ -286,6 +290,12 @@ async def create_shot(
     session.add(shot)
     await session.commit()
     await session.refresh(shot)
+    try:
+        await stamp_shot_cast_bindings_async(session, scene=scene)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_stamp_failed", scene_id=str(scene.id), exc_info=True)
+    await session.refresh(shot)
 
     return {
         "data": {
@@ -428,6 +438,14 @@ async def update_shot(
 
     await session.commit()
     await session.refresh(shot)
+    _scene = await session.get(SceneModel, shot.scene_id)
+    if _scene is not None:
+        try:
+            await stamp_shot_cast_bindings_async(session, scene=_scene)
+        except Exception:
+            await session.rollback()
+            logger.warning("cast_bindings_stamp_failed", scene_id=str(_scene.id), exc_info=True)
+        await session.refresh(shot)
     return {
         "data": {
             "id": str(shot.id),

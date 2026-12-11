@@ -27,6 +27,7 @@ except Exception:
     pass
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.services.scene_batch_orchestrator import stamp_project_cast_bindings_async
 from backend.app.core.config import get_settings
 from backend.app.domain.catalog import STYLE_CATALOG
 from backend.app.domain.character_prompt_compiler import (
@@ -44,6 +45,10 @@ from backend.app.domain.character_prompt_compiler import (
     resolve_style_gate,
     resolve_upscale_2k_target_dimensions,
 )
+
+from backend.app.domain.character_prompt_compiler import sanitize_character_base_prompt
+
+_sanitize_character_base_prompt = sanitize_character_base_prompt
 from backend.app.domain.director_rag import DirectorRAGClient
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.character import (
@@ -1468,6 +1473,13 @@ async def generate_cast_endpoint(
             detail=f"Gagal menyimpan ensemble cast ke SQLite: {exc}",
         )
 
+    if created_chars:
+        try:
+            await stamp_project_cast_bindings_async(session, project_id=char_obj.project_id)
+        except Exception:
+            await session.rollback()
+            logger.warning("cast_bindings_project_stamp_failed", exc_info=True)
+
     return {
         "status": "success",
         "cast_rationale": ensemble_data.cast_rationale,
@@ -1585,6 +1597,12 @@ async def generate_one_character_endpoint(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Gagal menyimpan karakter baru ke SQLite: {exc}",
         )
+
+    try:
+        await stamp_project_cast_bindings_async(session, project_id=char_obj.project_id)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_project_stamp_failed", exc_info=True)
 
     return {
         "status": "success",
@@ -1748,6 +1766,12 @@ async def regenerate_character_endpoint(
             detail=f"Gagal mengupdate karakter di SQLite: {exc}",
         )
 
+    try:
+        await stamp_project_cast_bindings_async(session, project_id=char.project_id)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_project_stamp_failed", exc_info=True)
+
     return {
         "status": "success",
         "data": {
@@ -1884,7 +1908,13 @@ async def create_character_state(
     await session.commit()
     await session.refresh(state)
     await _safe_sync_character_to_bank(session, char.id)
+    try:
+        await stamp_project_cast_bindings_async(session, project_id=char.project_id)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_project_stamp_failed", exc_info=True)
 
+    await session.refresh(state)
     return {
         "data": {
             "id": str(state.id),
@@ -2666,34 +2696,6 @@ def _extract_biometric_and_collar(base_prompt: str, char_name: str | None = None
 
     biometric_profile = text or "an authentic human individual"
     return biometric_profile, wardrobe_collar
-
-
-def _sanitize_character_base_prompt(base_prompt: str) -> str:
-    """Sanitize base_prompt by stripping studio boilerplate, hex codes, and bracket headers."""
-    import re
-    text = (base_prompt or "").strip()
-    # Strip square brackets headers, bullets, and literal hex color codes (#D4D4D4, etc.)
-    text = re.sub(r"#[0-9a-fA-F]{3,6}", "", text)
-    text = re.sub(r"\[.*?\]", "", text)
-    text = text.replace("•", "").replace("–", "-").replace("—", "-")
-    text = re.sub(r"\s+", " ", text).strip(" ,.")
-
-    studio_boilerplate_patterns = [
-        r",?\s*isolated\s+(?:on|in|against)\s+a\s+flat\s+(?:seamless|neutral).*",
-        r",?\s*(?:even\s+)?softbox\s+lighting.*",
-        r",?\s*zero\s+environment\s+props.*",
-        r",?\s*(?:clean\s+)?studio\s+background.*",
-        r",?\s*uniform\s+(?:non-directional\s+)?illumination.*",
-        r",?\s*character\s+model\s+sheet\s+background.*",
-        r",?\s*captured\s+with\s+a\s+shallow\s+depth\s+of\s+field.*",
-        r"\b(?:standing|isolated)\s*(?:on|in|against)?\s*$",
-    ]
-    for sbp in studio_boilerplate_patterns:
-        text = re.sub(sbp, "", text, flags=re.IGNORECASE).strip(" ,.")
-
-    text = re.sub(r",\s*\.", ".", text)
-    text = re.sub(r",\s*,+", ",", text)
-    return re.sub(r"\s+", " ", text).strip(" ,.")
 
 
 def _extract_full_body_costume(base_prompt: str, wardrobe_collar: str, char_name: str | None = None) -> str:

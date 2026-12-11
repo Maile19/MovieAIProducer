@@ -20,6 +20,10 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
+from backend.app.domain.character_prompt_compiler import (
+    build_scene_character_description,
+    resolve_scene_cast,
+)
 from backend.app.domain.transpiler import LivePromptTranspiler
 from backend.app.infrastructure.database.engine import run_sqlite_immediate_tx
 from backend.app.infrastructure.database.models.character import (
@@ -35,7 +39,10 @@ from backend.app.infrastructure.database.models.project import (
     ProjectModel,
 )
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
-from backend.app.infrastructure.reference_paths import validate_reference_image_paths
+from backend.app.infrastructure.reference_paths import (
+    build_cast_reference_paths,
+    validate_reference_image_paths,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -189,6 +196,7 @@ async def _load_project_compile_context_async(
             "base_prompt": c.base_prompt,
             "closeup_image_url": c.closeup_image_url,
             "front_image_url": c.front_image_url,
+            "dna_seed": c.dna_seed,
         }
         for c in chars_orm
     ]
@@ -207,6 +215,8 @@ async def _load_project_compile_context_async(
         for st in st_rows:
             states_by_char.setdefault(str(st.character_id), []).append(
                 {
+                    "id": str(st.id),
+                    "scene_id": str(st.scene_id) if st.scene_id else None,
                     "state_code": st.state_code,
                     "wardrobe": st.wardrobe,
                     "injuries_and_wear": st.injuries_and_wear,
@@ -230,6 +240,23 @@ async def _load_project_compile_context_async(
     }
 
 
+def _character_match_payload(resolved: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "fallback_first_char": bool(resolved.get("fallback_first_char")),
+        "establishing": bool(resolved.get("establishing")),
+        "cast": [
+            {
+                "character_id": str(e["character"].get("id") or ""),
+                "name": e["character"].get("name"),
+                "match_source": e.get("match_source"),
+                "state_code": (e.get("state") or {}).get("state_code"),
+                "state_source": e.get("state_source"),
+            }
+            for e in (resolved.get("cast") or [])
+        ],
+    }
+
+
 def _build_compile_spec(
     *,
     ctx: dict[str, Any],
@@ -241,13 +268,6 @@ def _build_compile_spec(
     suppress_primary_preview_until_unlock: bool = False,
 ) -> dict[str, Any]:
     """Build pure-Python transpile kwargs and reference candidates from preloaded ORM objects."""
-    lead_char, lead_state = _select_lead_character_and_state(
-        ctx["chars_dicts"],
-        ctx["states_by_char"],
-        scene.narrative_goal or "",
-        scene.act_number,
-    )
-
     active_shot = shot or primary_shot
     shot_layers = _parse_json_dict(active_shot.fg_bg_layers if active_shot else None)
     primary_layers = (
@@ -255,6 +275,40 @@ def _build_compile_spec(
         if suppress_primary_preview_until_unlock
         else _parse_json_dict(primary_shot.fg_bg_layers if primary_shot else None)
     )
+
+    t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(scene.act_number, 4) or 1
+    resolved = resolve_scene_cast(
+        characters=ctx["chars_dicts"],
+        states_by_char=ctx["states_by_char"],
+        narrative_goal=scene.narrative_goal or "",
+        slugline=scene.slugline or "",
+        dialogues=[
+            active_shot.dialogue if active_shot else None,
+            primary_shot.dialogue if primary_shot else None,
+        ],
+        shot_layers=shot_layers,
+        scene_id=str(scene.id),
+        preferred_state_code=f"#State 0{t_num}",
+    )
+    cast_entries = resolved["cast"]
+    lead_entry = cast_entries[0] if cast_entries else None
+    lead_char = lead_entry["character"] if lead_entry else None
+
+    def _member_payload(entry: dict[str, Any]) -> dict[str, Any]:
+        ch = entry["character"]
+        st = entry["state"] or {}
+        return {
+            "name": ch.get("name") or "",
+            "character_dna": build_scene_character_description(ch.get("base_prompt")),
+            "state_code": st.get("state_code") or "",
+            "wardrobe": st.get("wardrobe") or "",
+            "physical_damage": st.get("injuries_and_wear") or "",
+            "emotional_anchor": st.get("expression_anchor") or "",
+        }
+
+    lead_member = _member_payload(lead_entry) if lead_entry else None
+    cast_members = [_member_payload(e) for e in cast_entries[1:]]
+    subjectless = bool(resolved["establishing"])
 
     transpile_kwargs = {
         "provider_target": provider_target,
@@ -265,12 +319,14 @@ def _build_compile_spec(
         "light_code": active_shot.light_code if active_shot else "#Light 01",
         "act_code": active_shot.act_code if active_shot else "#Act 01",
         "speed_code": active_shot.speed_code if active_shot else "#Speed 01",
-        "character_dna": lead_char["base_prompt"] if lead_char else "",
-        "character_name": lead_char["name"] if lead_char else "",
-        "state_code": lead_state["state_code"] if lead_state else "#State 01",
-        "wardrobe": lead_state["wardrobe"] if lead_state else "",
-        "physical_damage": lead_state["injuries_and_wear"] if lead_state else "",
-        "emotional_anchor": lead_state["expression_anchor"] if lead_state else "",
+        "character_dna": lead_member["character_dna"] if lead_member else "",
+        "character_name": lead_member["name"] if lead_member else "",
+        "state_code": (lead_member["state_code"] if lead_member else "") or "#State 01",
+        "wardrobe": lead_member["wardrobe"] if lead_member else "",
+        "physical_damage": lead_member["physical_damage"] if lead_member else "",
+        "emotional_anchor": lead_member["emotional_anchor"] if lead_member else "",
+        "cast_members": cast_members,
+        "subjectless": subjectless,
         "slugline": scene.slugline,
         "narrative_goal": scene.narrative_goal,
         "action_description": (
@@ -297,20 +353,23 @@ def _build_compile_spec(
         is_primary_or_first_shot=is_first,
         ignore_existing_preview=ignore_existing_preview,
     )
-    face_cand = lead_char["closeup_image_url"] if lead_char else None
-    front_cand = lead_char["front_image_url"] if lead_char else None
-
-    validated_refs = validate_reference_image_paths(
-        background_path=bg_cand,
-        char_face_path=face_cand,
-        char_front_path=front_cand,
-    )
+    cast_refs = [
+        {
+            "closeup": e["character"].get("closeup_image_url"),
+            "front": e["character"].get("front_image_url"),
+        }
+        for e in cast_entries
+    ]
+    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     return {
         "transpile_kwargs": transpile_kwargs,
         "validated_refs": validated_refs,
         "aspect_ratio": ctx["eff_aspect"],
         "max_retries": ctx["max_retries"],
+        "seed": lead_char.get("dna_seed") if lead_char else None,
+        "character_match": _character_match_payload(resolved),
+        "subjectless": subjectless,
     }
 
 
@@ -339,13 +398,19 @@ async def compile_target_flow_job_inputs_async(
         ignore_existing_preview=ignore_existing_preview,
     )
     transpile_res = await LivePromptTranspiler.transpile_with_rag(**spec["transpile_kwargs"])
+    prompt = transpile_res["positive_prompt"]
+    seed_val = spec.get("seed")
+    if seed_val is not None and not spec.get("subjectless") and "--seed:" not in prompt:
+        prompt = f"{prompt}\n--seed: {seed_val}"
 
     return {
-        "prompt": transpile_res["positive_prompt"],
+        "prompt": prompt,
         "negative_prompt": transpile_res.get("negative_prompt"),
         "aspect_ratio": spec["aspect_ratio"],
         "reference_image_paths": spec["validated_refs"],
         "max_retries": spec["max_retries"],
+        "seed": seed_val,
+        "character_match": spec.get("character_match"),
     }
 
 
@@ -570,6 +635,13 @@ def _transpile_with_rag_sync(**kwargs: Any) -> dict[str, Any]:
         )
 
 
+def _sqlite_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    except Exception:
+        return set()
+
+
 def _load_lead_character_refs_sqlite(
     conn: sqlite3.Connection,
     *,
@@ -586,8 +658,9 @@ def _load_lead_character_refs_sqlite(
     if not tbl:
         return None, None
 
+    _seed_col = ", dna_seed" if "dna_seed" in _sqlite_columns(conn, "characters") else ""
     char_rows = conn.execute(
-        "SELECT id, name, base_prompt, closeup_image_url, front_image_url FROM characters WHERE project_id = ? ORDER BY created_at ASC",
+        f"SELECT id, name, base_prompt, closeup_image_url, front_image_url{_seed_col} FROM characters WHERE project_id = ? ORDER BY created_at ASC",
         (project_id,),
     ).fetchall()
     chars_dicts = [dict(r) for r in char_rows]
@@ -600,8 +673,11 @@ def _load_lead_character_refs_sqlite(
     ).fetchone()
     if st_tbl:
         placeholders = ",".join("?" for _ in chars_dicts)
+        _st_cols = _sqlite_columns(conn, "character_states")
+        _id_col = ", id" if "id" in _st_cols else ""
+        _scene_col = ", scene_id" if "scene_id" in _st_cols else ""
         st_rows = conn.execute(
-            f"SELECT character_id, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
+            f"SELECT{_id_col}, character_id{_scene_col}, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
             tuple(str(c["id"]) for c in chars_dicts),
         ).fetchall()
         for st in st_rows:
@@ -692,8 +768,9 @@ def compile_and_enqueue_batch_target_sync(
     proj_genre = proj_settings.get("genre") or proj_settings.get("genre_tone")
     eff_aspect = (proj_row["aspect_ratio"] if proj_row else None) or "16:9"
 
+    _seed_col = ", dna_seed" if "dna_seed" in _sqlite_columns(conn, "characters") else ""
     char_rows = conn.execute(
-        "SELECT id, name, base_prompt, closeup_image_url, front_image_url FROM characters WHERE project_id = ? ORDER BY created_at ASC",
+        f"SELECT id, name, base_prompt, closeup_image_url, front_image_url{_seed_col} FROM characters WHERE project_id = ? ORDER BY created_at ASC",
         (project_id,),
     ).fetchall()
     chars_dicts = [dict(r) for r in char_rows]
@@ -701,23 +778,53 @@ def compile_and_enqueue_batch_target_sync(
     states_by_char: dict[str, list[dict[str, Any]]] = {}
     if chars_dicts:
         placeholders = ",".join("?" for _ in chars_dicts)
+        _st_cols = _sqlite_columns(conn, "character_states")
+        _id_col = ", id" if "id" in _st_cols else ""
+        _scene_col = ", scene_id" if "scene_id" in _st_cols else ""
         st_rows = conn.execute(
-            f"SELECT character_id, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
+            f"SELECT{_id_col}, character_id{_scene_col}, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
             tuple(str(c["id"]) for c in chars_dicts),
         ).fetchall()
         for st in st_rows:
             states_by_char.setdefault(str(st["character_id"]), []).append(dict(st))
 
-    lead_char, lead_state = _select_lead_character_and_state(
-        chars_dicts,
-        states_by_char,
-        scene_row["narrative_goal"] or "",
-        int(scene_row["act_number"] or 1),
-    )
-
     active_shot = shot_row or primary_shot_row
     shot_layers = _parse_json_dict(active_shot["fg_bg_layers"] if active_shot else None)
     primary_layers = _parse_json_dict(primary_shot_row["fg_bg_layers"] if primary_shot_row else None)
+
+    _t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(int(scene_row["act_number"] or 1), 4) or 1
+    resolved = resolve_scene_cast(
+        characters=chars_dicts,
+        states_by_char=states_by_char,
+        narrative_goal=scene_row["narrative_goal"] or "",
+        slugline=scene_row["slugline"] or "",
+        dialogues=[
+            active_shot["dialogue"] if active_shot else None,
+            primary_shot_row["dialogue"] if primary_shot_row else None,
+        ],
+        shot_layers=shot_layers,
+        scene_id=scene_id,
+        preferred_state_code=f"#State 0{_t_num}",
+    )
+    cast_entries = resolved["cast"]
+    lead_entry = cast_entries[0] if cast_entries else None
+    lead_char = lead_entry["character"] if lead_entry else None
+
+    def _sync_member(entry: dict[str, Any]) -> dict[str, Any]:
+        ch = entry["character"]
+        st = entry["state"] or {}
+        return {
+            "name": ch.get("name") or "",
+            "character_dna": build_scene_character_description(ch.get("base_prompt")),
+            "state_code": st.get("state_code") or "",
+            "wardrobe": st.get("wardrobe") or "",
+            "physical_damage": st.get("injuries_and_wear") or "",
+            "emotional_anchor": st.get("expression_anchor") or "",
+        }
+
+    lead_member = _sync_member(lead_entry) if lead_entry else None
+    cast_members = [_sync_member(e) for e in cast_entries[1:]]
+    subjectless = bool(resolved["establishing"])
 
     transpile_res = _transpile_with_rag_sync(
         provider_target="google_flow",
@@ -728,12 +835,14 @@ def compile_and_enqueue_batch_target_sync(
         light_code=active_shot["light_code"] if active_shot else "#Light 01",
         act_code=active_shot["act_code"] if active_shot else "#Act 01",
         speed_code=active_shot["speed_code"] if active_shot else "#Speed 01",
-        character_dna=lead_char["base_prompt"] if lead_char else "",
-        character_name=lead_char["name"] if lead_char else "",
-        state_code=lead_state["state_code"] if lead_state else "#State 01",
-        wardrobe=lead_state["wardrobe"] if lead_state else "",
-        physical_damage=lead_state["injuries_and_wear"] if lead_state else "",
-        emotional_anchor=lead_state["expression_anchor"] if lead_state else "",
+        character_dna=lead_member["character_dna"] if lead_member else "",
+        character_name=lead_member["name"] if lead_member else "",
+        state_code=(lead_member["state_code"] if lead_member else "") or "#State 01",
+        wardrobe=lead_member["wardrobe"] if lead_member else "",
+        physical_damage=lead_member["physical_damage"] if lead_member else "",
+        emotional_anchor=lead_member["emotional_anchor"] if lead_member else "",
+        cast_members=cast_members,
+        subjectless=subjectless,
         slugline=scene_row["slugline"] or "",
         narrative_goal=scene_row["narrative_goal"] or "",
         action_description=str(shot_layers.get("prompt_override") or "").strip()
@@ -758,14 +867,18 @@ def compile_and_enqueue_batch_target_sync(
         is_primary_or_first_shot=is_first,
         ignore_existing_preview=ignore_existing_preview,
     )
-    face_cand = lead_char["closeup_image_url"] if lead_char else None
-    front_cand = lead_char["front_image_url"] if lead_char else None
-
-    validated_refs = validate_reference_image_paths(
-        background_path=bg_cand,
-        char_face_path=face_cand,
-        char_front_path=front_cand,
-    )
+    cast_refs = [
+        {
+            "closeup": e["character"].get("closeup_image_url"),
+            "front": e["character"].get("front_image_url"),
+        }
+        for e in cast_entries
+    ]
+    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
+    final_prompt = transpile_res["positive_prompt"]
+    _seed_val = lead_char.get("dna_seed") if lead_char else None
+    if _seed_val is not None and not subjectless and "--seed:" not in final_prompt:
+        final_prompt = f"{final_prompt}\n--seed: {_seed_val}"
 
     active_row = conn.execute("SELECT COUNT(*) FROM flow_accounts WHERE status = 'active'").fetchone()
     active_count = int(active_row[0]) if active_row else 0
@@ -795,7 +908,7 @@ def compile_and_enqueue_batch_target_sync(
         project_id,
         scene_id,
         shot_id_val,
-        transpile_res["positive_prompt"],
+        final_prompt,
         eff_aspect,
         ref_json,
         initial_status,
@@ -834,3 +947,102 @@ def compile_and_enqueue_batch_target_sync(
 
     run_sqlite_immediate_tx(conn, _insert_tx)
     return new_job_id
+
+async def stamp_shot_cast_bindings_async(
+    session: AsyncSession,
+    *,
+    scene: SceneModel,
+) -> int:
+    """Persist resolved per-shot cast_bindings + character_match into fg_bg_layers.
+
+    Called by storyboard/state sync hooks so shot generation later reuses the
+    cast resolved at blueprint time instead of re-guessing at render time.
+    Commits the session when at least one shot was stamped.
+    """
+    ctx = await _load_project_compile_context_async(session, scene.project_id)
+
+    # Auto-populate CharacterState.scene_id for act-mapped/first states resolved
+    # for this scene (first binding wins; explicit scene_bound rows untouched).
+    _t_num_scene = PolyaScreenwriterEngine._resolve_act_to_state_number(scene.act_number, 4) or 1
+    _scene_resolved = resolve_scene_cast(
+        characters=ctx["chars_dicts"],
+        states_by_char=ctx["states_by_char"],
+        narrative_goal=scene.narrative_goal or "",
+        slugline=scene.slugline or "",
+        dialogues=[],
+        shot_layers={},
+        scene_id=str(scene.id),
+        preferred_state_code=f"#State 0{_t_num_scene}",
+    )
+    for _entry in _scene_resolved["cast"]:
+        _st = _entry.get("state") or {}
+        if not _st.get("id") or _entry.get("state_source") in (None, "scene_bound"):
+            continue
+        _st_orm = await session.get(CharacterStateModel, _st["id"])
+        if _st_orm is not None and not _st_orm.scene_id:
+            _st_orm.scene_id = scene.id
+
+    shots = list(
+        (
+            await session.execute(
+                select(ShotModel)
+                .where(ShotModel.scene_id == scene.id)
+                .order_by(ShotModel.shot_number.asc())
+            )
+        ).scalars().all()
+    )
+    stamped = 0
+    for shot in shots:
+        layers = _parse_json_dict(shot.fg_bg_layers)
+        t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(scene.act_number, 4) or 1
+        resolved = resolve_scene_cast(
+            characters=ctx["chars_dicts"],
+            states_by_char=ctx["states_by_char"],
+            narrative_goal=scene.narrative_goal or "",
+            slugline=scene.slugline or "",
+            dialogues=[shot.dialogue],
+            shot_layers=layers,
+            scene_id=str(scene.id),
+            preferred_state_code=f"#State 0{t_num}",
+        )
+        layers["cast_bindings"] = [
+            {
+                "character_id": str(e["character"].get("id") or ""),
+                "name": e["character"].get("name"),
+                "state_id": str(e["state"]["id"]) if e.get("state") and e["state"].get("id") else None,
+                "state_code": (e.get("state") or {}).get("state_code"),
+                "match_source": e.get("match_source"),
+                "state_source": e.get("state_source"),
+            }
+            for e in resolved["cast"]
+        ]
+        layers["character_match"] = _character_match_payload(resolved)
+        shot.fg_bg_layers = layers
+        stamped += 1
+    if stamped or _scene_resolved["cast"]:
+        await session.commit()
+    return stamped
+
+async def stamp_project_cast_bindings_async(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+) -> int:
+    """Stamp cast bindings for every scene in a project (cast/state sync hook)."""
+    scenes = list(
+        (
+            await session.execute(
+                select(SceneModel)
+                .where(SceneModel.project_id == project_id)
+                .order_by(SceneModel.scene_number.asc())
+            )
+        ).scalars().all()
+    )
+    total = 0
+    for sc in scenes:
+        try:
+            total += await stamp_shot_cast_bindings_async(session, scene=sc)
+        except Exception:
+            await session.rollback()
+            logger.warning("cast_bindings_stamp_failed", scene_id=str(sc.id), exc_info=True)
+    return total

@@ -1260,6 +1260,47 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 logger.info(f"[AutoAttach] Created shot #1 and attached {job_id} -> scene={scene_id} shot={new_shot_id} (is_2k={is_2k_flag})")
             return
 
+        # Project-only jobs (studio concept preview): persist result into
+        # projects.settings so the studio preview survives a reload instead
+        # of reverting to whatever provider was stored previously.
+        if "project_id" in cols:
+            _seed_sql = ", seed" if "seed" in cols else ""
+            prow = tx_conn.execute(
+                f"SELECT project_id{_seed_sql} FROM flow_image_jobs WHERE id = ?",
+                (job_id,),
+            ).fetchone()
+            project_id_val = str(prow[0]) if prow and prow[0] else None
+            if project_id_val:
+                seed_val = 0
+                if "seed" in cols and prow[1] is not None:
+                    try:
+                        seed_val = int(prow[1])
+                    except (TypeError, ValueError):
+                        seed_val = 0
+                proj_row = tx_conn.execute(
+                    "SELECT settings FROM projects WHERE id = ?",
+                    (project_id_val,),
+                ).fetchone()
+                if proj_row:
+                    existing_settings = {}
+                    if proj_row[0]:
+                        try:
+                            existing_settings = json.loads(proj_row[0]) if isinstance(proj_row[0], str) else dict(proj_row[0])
+                        except Exception:
+                            existing_settings = {}
+                    existing_settings["preview_url"] = image_url
+                    existing_settings["preview_provider"] = "google_flow"
+                    existing_settings["preview_seed"] = seed_val
+                    existing_settings["preview_model"] = "google_flow"
+                    tx_conn.execute(
+                        "UPDATE projects SET settings = ? WHERE id = ?",
+                        (json.dumps(existing_settings), project_id_val),
+                    )
+                    logger.info(f"[AutoAttach] Attached {job_id} -> project={project_id_val} settings (is_2k={is_2k_flag})")
+                else:
+                    logger.warning(f"[AutoAttach] Project {project_id_val} not found for job {job_id}")
+            return
+
     try:
         run_sqlite_immediate_tx(conn, _attach_tx)
     except Exception as exc:

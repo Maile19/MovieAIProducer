@@ -776,14 +776,72 @@ def test_scene_and_shot_preview_respect_provider_override_for_mock_and_flow(
     assert mock_shot2.json()["data"]["provider"] == "mock"
 
     # 2. Explicit 'google_flow' with respect_provider_override=True must enqueue FlowImageJobModel with shot_id
-    flow_shot1 = client.post(
-        f"/api/v1/shots/{shot1}/generate-preview",
-        json={"aspect_ratio": "16:9", "provider": "google_flow", "respect_provider_override": True},
-        headers=auth_headers,
-    )
+    with patch("backend.app.api.v1.previews._assert_socks5_healthy_for_flow", new_callable=AsyncMock):
+        flow_shot1 = client.post(
+            f"/api/v1/shots/{shot1}/generate-preview",
+            json={"aspect_ratio": "16:9", "provider": "google_flow", "respect_provider_override": True},
+            headers=auth_headers,
+        )
     assert flow_shot1.status_code == 200, flow_shot1.text
     flow_body = flow_shot1.json()
     assert flow_body["status"] == "queued"
     assert flow_body["provider"] == "google_flow"
     assert flow_body["job_id"]
     assert flow_body["data"]["shot_id"] == shot1
+
+
+def test_project_preview_google_flow_rejected_when_socks_offline(
+    client: TestClient, auth_headers: dict[str, str]
+):
+    """Google Flow queue branches must fail fast with structured 503 when SOCKS5 is offline."""
+    proj = client.post("/api/v1/projects", json={"title": "Socks Offline Proj"}, headers=auth_headers).json()["data"]["id"]
+
+    offline_health = {
+        "healthy": False,
+        "proxy_url": "socks5://127.0.0.1:2200",
+        "detail": "SOCKS5 tunnel connection refused (111)",
+    }
+    with patch("backend.app.api.v1.previews.get_cached_socks5_health", return_value=offline_health):
+        resp = client.post(
+            f"/api/v1/projects/{proj}/generate-preview",
+            json={"aspect_ratio": "16:9", "provider": "google_flow", "respect_provider_override": True},
+            headers=auth_headers,
+        )
+
+    assert resp.status_code == 503, resp.text
+    assert "SOCKS5_PROXY_OFFLINE" in resp.text
+
+
+def test_project_preview_google_duplicate_returns_existing_job(
+    client: TestClient, auth_headers: dict[str, str]
+):
+    """A duplicate project preview POST while a job is queued returns the same job_id."""
+    proj = client.post("/api/v1/projects", json={"title": "Idempotent Queue Proj"}, headers=auth_headers).json()["data"]["id"]
+    payload = {"aspect_ratio": "16:9", "provider": "google_flow", "respect_provider_override": True}
+
+    with patch("backend.app.api.v1.previews._assert_socks5_healthy_for_flow", new_callable=AsyncMock):
+        first = client.post(f"/api/v1/projects/{proj}/generate-preview", json=payload, headers=auth_headers)
+        assert first.status_code == 200, first.text
+        first_job = first.json()["job_id"]
+        assert first.json()["status"] == "queued"
+
+        second = client.post(f"/api/v1/projects/{proj}/generate-preview", json=payload, headers=auth_headers)
+        assert second.status_code == 200, second.text
+        assert second.json()["job_id"] == first_job
+
+
+def test_project_preview_sync_duplicate_rejected_409(
+    client: TestClient, auth_headers: dict[str, str], tmp_path: Path
+):
+    """A rapid duplicate synchronous project preview POST is rejected with 409."""
+    proj = client.post("/api/v1/projects", json={"title": "Idempotent Sync Proj"}, headers=auth_headers).json()["data"]["id"]
+    payload = {"aspect_ratio": "16:9", "provider": "mock", "respect_provider_override": True}
+    mock_provider = MockImageProvider(storage_path=tmp_path / "previews")
+
+    with patch("backend.app.api.v1.previews.get_image_provider", return_value=mock_provider):
+        first = client.post(f"/api/v1/projects/{proj}/generate-preview", json=payload, headers=auth_headers)
+        assert first.status_code == 200, first.text
+
+        second = client.post(f"/api/v1/projects/{proj}/generate-preview", json=payload, headers=auth_headers)
+        assert second.status_code == 409, second.text
+        assert "DUPLICATE_PREVIEW_REQUEST" in second.text

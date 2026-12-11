@@ -536,3 +536,96 @@ def test_flow_settings_target_resolution_roundtrip(client: TestClient, auth_head
         headers=auth_headers,
     )
     assert bad_res.status_code == 422
+
+
+def test_worker_auto_attach_project_only_job_persists_project_settings():
+    """Project-only jobs must write preview_url/preview_provider/preview_seed into projects.settings."""
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+
+    conn.execute("""
+        CREATE TABLE projects (
+            id CHAR(36) PRIMARY KEY,
+            settings JSON
+        );
+    """)
+    conn.execute("""
+        CREATE TABLE flow_image_jobs (
+            id CHAR(36) PRIMARY KEY,
+            project_id CHAR(36),
+            character_id CHAR(36),
+            asset_slot VARCHAR(32),
+            target_type VARCHAR(32),
+            state_id CHAR(36),
+            prompt TEXT,
+            aspect_ratio VARCHAR(10),
+            reference_image_paths JSON,
+            status VARCHAR(20),
+            output_filename VARCHAR(255),
+            image_url VARCHAR(512),
+            debug_screenshot_url VARCHAR(512),
+            error_message TEXT,
+            retry_count INTEGER DEFAULT 0,
+            max_retries INTEGER DEFAULT 3,
+            created_at DATETIME,
+            started_at DATETIME,
+            completed_at DATETIME
+        );
+    """)
+
+    project_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO projects (id, settings) VALUES (?, ?)",
+        (
+            project_id,
+            json.dumps({
+                "preview_url": "/api/v1/assets/previews/mock_old.png",
+                "preview_provider": "mock",
+                "synopsis": "keep-me",
+            }),
+        ),
+    )
+
+    job_id = str(uuid.uuid4())
+    conn.execute(
+        "INSERT INTO flow_image_jobs (id, project_id, prompt, aspect_ratio, status, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        (job_id, project_id, "Opening concept keyframe still", "16:9", "processing", datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+
+    image_url = f"/media/images/{job_id}.jpg"
+    update_job_status(
+        conn,
+        job_id,
+        "completed",
+        output_filename=f"{job_id}.jpg",
+        image_url=image_url,
+    )
+
+    conn.row_factory = sqlite3.Row
+    row = conn.execute("SELECT settings FROM projects WHERE id = ?", (project_id,)).fetchone()
+    assert row is not None
+    settings = json.loads(row["settings"])
+    assert settings["preview_url"] == image_url
+    assert settings["preview_provider"] == "google_flow"
+    assert settings["preview_seed"] == 0
+    assert settings["synopsis"] == "keep-me"
+
+
+def test_media_images_route_serves_worker_output_safely(client, tmp_path, monkeypatch):
+    """/media/images/{filename} serves worker output by bare filename and rejects traversal."""
+    import backend.app.main as main_mod
+
+    img = tmp_path / "abc123.jpg"
+    img.write_bytes(b"\xff\xd8\xff\xe0fake-jpeg-bytes")
+    monkeypatch.setattr(main_mod, "FLOW_MEDIA_DIR", tmp_path)
+
+    ok = client.get("/media/images/abc123.jpg")
+    assert ok.status_code == 200, ok.text
+    assert ok.content.startswith(b"\xff\xd8\xff")
+
+    missing = client.get("/media/images/does-not-exist.jpg")
+    assert missing.status_code == 404
+
+    traversal = client.get("/media/images/..%2Fsecret.txt")
+    assert traversal.status_code == 404

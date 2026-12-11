@@ -297,6 +297,9 @@ export interface ProjectUpdateInput {
 export interface GateActionInput {
   action: "APPROVE" | "REVISE" | "LOCK";
   notes?: string;
+  /** Stage being decided (explicit, preferred). */
+  stage?: number;
+  /** @deprecated Alias for the stage being decided; prefer `stage`. */
   target_stage?: number;
 }
 
@@ -314,6 +317,7 @@ export interface Scene {
   preview_url?: string | null;
   video_url?: string | null;
   preview_provider?: string | null;
+  aspect_ratio?: string | null;
   act_number: number;
   shots_count?: number;
   camera_code?: string | null;
@@ -1231,8 +1235,9 @@ const getApiBaseUrl = (): string => {
 
 export async function apiRequest<T = unknown>(
   endpoint: string,
-  options: RequestInit = {}
+  options: RequestInit & { timeoutMs?: number } = {}
 ): Promise<T> {
+  const { timeoutMs, ...fetchOptions } = options;
   const baseUrl = getApiBaseUrl();
   const url = endpoint.startsWith("http")
     ? endpoint
@@ -1244,18 +1249,37 @@ export async function apiRequest<T = unknown>(
     Accept: "application/json",
   };
 
-  if (!(options.body instanceof FormData)) {
+  if (!(fetchOptions.body instanceof FormData)) {
     defaultHeaders["Content-Type"] = "application/json";
   }
 
-  const response = await fetch(url, {
-    ...options,
+  let timeoutController: AbortController | null = null;
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  const requestInit: RequestInit = {
+    ...fetchOptions,
     credentials: "include",
     headers: {
       ...defaultHeaders,
-      ...options.headers,
+      ...fetchOptions.headers,
     },
-  });
+  };
+  if (timeoutMs && timeoutMs > 0 && !requestInit.signal) {
+    timeoutController = new AbortController();
+    requestInit.signal = timeoutController.signal;
+    timeoutTimer = setTimeout(() => timeoutController?.abort(), timeoutMs);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, requestInit);
+  } catch (err: any) {
+    if (timeoutController && err?.name === "AbortError") {
+      throw new Error(`Request timeout setelah ${timeoutMs}ms: ${endpoint}`);
+    }
+    throw err;
+  } finally {
+    if (timeoutTimer) clearTimeout(timeoutTimer);
+  }
 
   if (!response.ok) {
     const statusLabel = response.statusText ? `${response.status} ${response.statusText}` : `HTTP ${response.status}`;
@@ -2258,6 +2282,7 @@ export const api = {
         model?: string;
         enable_fallback?: boolean;
         respect_provider_override?: boolean;
+        timeoutMs?: number;
       }
     ): Promise<{
       status?: string;
@@ -2281,9 +2306,11 @@ export const api = {
         created_at?: string;
       };
     }> => {
+      const { timeoutMs, ...bodyPayload } = payload || {};
       return apiRequest(`/scenes/${sceneId}/generate-preview`, {
         method: "POST",
-        body: JSON.stringify(payload || {}),
+        body: JSON.stringify(bodyPayload),
+        timeoutMs,
       });
     },
     attachPreview: async (
@@ -2317,6 +2344,7 @@ export const api = {
         model?: string;
         enable_fallback?: boolean;
         respect_provider_override?: boolean;
+        timeoutMs?: number;
       }
     ): Promise<{
       status?: string;
@@ -2340,9 +2368,11 @@ export const api = {
         created_at?: string;
       };
     }> => {
+      const { timeoutMs, ...bodyPayload } = payload || {};
       return apiRequest(`/shots/${shotId}/generate-preview`, {
         method: "POST",
-        body: JSON.stringify(payload || {}),
+        body: JSON.stringify(bodyPayload),
+        timeoutMs,
       });
     },
     generateProjectPreview: async (
@@ -2355,6 +2385,8 @@ export const api = {
         provider?: "google_flow" | "muse_image" | "mock" | string;
         model?: string;
         enable_fallback?: boolean;
+        respect_provider_override?: boolean;
+        timeoutMs?: number;
       }
     ): Promise<{
       data: {
@@ -2372,9 +2404,11 @@ export const api = {
         created_at: string;
       };
     }> => {
+      const { timeoutMs, ...bodyPayload } = payload || {};
       return apiRequest(`/projects/${projectId}/generate-preview`, {
         method: "POST",
-        body: JSON.stringify(payload || {}),
+        body: JSON.stringify(bodyPayload),
+        timeoutMs,
       });
     },
     getPreviewProviders: async (): Promise<{
@@ -2903,7 +2937,14 @@ export const api = {
   previews: {
     generateProjectPreview: async (
       projectId: string,
-      payload?: { aspect_ratio?: string; provider?: string; model?: string; prompt?: string }
+      payload?: {
+        aspect_ratio?: string;
+        provider?: string;
+        model?: string;
+        prompt?: string;
+        respect_provider_override?: boolean;
+        timeoutMs?: number;
+      }
     ): Promise<{
       status: string;
       preview_url: string;
@@ -2915,6 +2956,7 @@ export const api = {
       job_id?: string;
       data?: any;
     }> => {
+      const { timeoutMs: projTimeoutMs, ...projBody } = payload || {};
       const res = await apiRequest<{
         status?: string;
         preview_url?: string;
@@ -2927,7 +2969,8 @@ export const api = {
         data?: any;
       }>(`/projects/${projectId}/generate-preview`, {
         method: "POST",
-        body: JSON.stringify(payload || {}),
+        body: JSON.stringify(projBody),
+        timeoutMs: projTimeoutMs,
       });
       const data = res?.data || res || {};
       return {

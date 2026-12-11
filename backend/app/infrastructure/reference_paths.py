@@ -97,3 +97,25 @@ def validate_reference_image_paths(
             logger.debug("omitted_invalid_or_missing_reference_image", candidate=cand_str)
 
     return validated
+
+def build_cast_reference_paths(
+    background_path: str | None,
+    cast_refs: list[dict[str, Any]] | None,
+) -> list[str]:
+    """Build canonical reference list prioritizing one face anchor per cast member.
+
+    Order: [background, closeup(char1..charN), front(char1..charN)] so a
+    provider-side upload cap truncates extra angles before dropping any
+    cast member's primary face anchor.
+    """
+    cast_refs = cast_refs or []
+    faces = [(c.get("closeup") or c.get("char_face_path")) for c in cast_refs]
+    fronts = [(c.get("front") or c.get("char_front_path")) for c in cast_refs]
+    additional = [p for p in faces[1:] if p] + [p for p in fronts if p]
+    first_face = faces[0] if faces else None
+    return validate_reference_image_paths(
+        background_path=background_path,
+        char_face_path=first_face,
+        char_front_path=None,
+        additional_paths=additional,
+    )

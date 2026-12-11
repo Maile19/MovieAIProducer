@@ -931,3 +931,226 @@ def compile_upscale_2k_prompt(
         "aspect_ratio": target_ar,
         "layers_applied": layers_applied,
     }
+
+
+# ==============================================================================# SCENE CAST RESOLUTION & SCENE DNA DESCRIPTION
+# ==============================================================================
+_SCENE_NAME_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+
+ESTABLISHING_KEYWORDS: tuple[str, ...] = (
+    "establishing",
+    "exterior",
+    "eksterior",
+    "landscape",
+    "cityscape",
+    "aerial",
+    "panorama",
+    "panoramic",
+    "environmental establishing",
+    "empty street",
+    "deserted",
+    "no people",
+    "without people",
+    "tanpa tokoh",
+    "pemandangan",
+    "suasana kota",
+)
+
+
+def sanitize_character_base_prompt(base_prompt: str) -> str:
+    """Sanitize base_prompt by stripping studio boilerplate, hex codes, and bracket headers.
+
+    Single source of truth shared by the sheet compiler (via bible alias)
+    and the scene/shot compiler so approved character descriptions and
+    scene generations use the same cleaned DNA text.
+    """
+    text = (base_prompt or "").strip()
+    text = re.sub(r"#[0-9a-fA-F]{3,6}", "", text)
+    text = re.sub(r"\[.*?\]", "", text)
+    text = text.replace("•", "").replace("–", "-").replace("—", "-")
+    text = re.sub(r"\s+", " ", text).strip(" ,.")
+
+    studio_boilerplate_patterns = [
+        r",?\s*isolated\s+(?:on|in|against)\s+a\s+flat\s+(?:seamless|neutral).*",
+        r",?\s*(?:even\s+)?softbox\s+lighting.*",
+        r",?\s*zero\s+environment\s+props.*",
+        r",?\s*(?:clean\s+)?studio\s+background.*",
+        r",?\s*uniform\s+(?:non-directional\s+)?illumination.*",
+        r",?\s*character\s+model\s+sheet\s+background.*",
+        r",?\s*captured\s+with\s+a\s+shallow\s+depth\s+of\s+field.*",
+        r"\b(?:standing|isolated)\s*(?:on|in|against)?\s*$",
+    ]
+    for sbp in studio_boilerplate_patterns:
+        text = re.sub(sbp, "", text, flags=re.IGNORECASE).strip(" ,.")
+
+    text = re.sub(r",\s*\.", ".", text)
+    text = re.sub(r",\s*,+", ",", text)
+    return re.sub(r"\s+", " ", text).strip(" ,.")
+
+
+def build_scene_character_description(base_prompt: str | None) -> str:
+    """Return the sanitized DNA description used for scene/shot generation."""
+    return sanitize_character_base_prompt(base_prompt or "")
+
+
+def _name_tokens(name: str) -> list[str]:
+    return [tok for tok in _SCENE_NAME_TOKEN_RE.findall((name or "").lower()) if len(tok) >= 3]
+
+
+def _name_in_text(name: str, text_low: str) -> bool:
+    if not name or not text_low:
+        return False
+    full = name.strip().lower()
+    if full and full in text_low:
+        return True
+    return any(re.search(rf"\b{re.escape(tok)}\b", text_low) for tok in _name_tokens(name))
+
+
+def _dialogue_speaker_candidates(dialogues) -> set[str]:
+    speakers: set[str] = set()
+    for raw in dialogues or []:
+        if not raw:
+            continue
+        for line in str(raw).splitlines():
+            m = re.match(r"^\s*([A-ZÀ-Þ][A-ZÀ-Þ .\'\-]{1,40}?)\s*(?:\(|:|—|–)", line)
+            if m:
+                speakers.add(m.group(1).strip().lower())
+    return speakers
+
+
+def _select_state_for_character(
+    st_rows: list[dict[str, Any]],
+    *,
+    scene_id: str | None,
+    shot_state_code: str | None,
+    preferred_state_code: str | None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    if not st_rows:
+        return None, None
+    if scene_id:
+        bound = next(
+            (s for s in st_rows if str(s.get("scene_id") or "") == str(scene_id)),
+            None,
+        )
+        if bound is not None:
+            return bound, "scene_bound"
+    if shot_state_code:
+        hinted = next(
+            (s for s in st_rows if (s.get("state_code") or "").upper() == shot_state_code.upper()),
+            None,
+        )
+        if hinted is not None:
+            return hinted, "shot_hint"
+    if preferred_state_code:
+        preferred = next(
+            (s for s in st_rows if (s.get("state_code") or "").upper() == preferred_state_code.upper()),
+            None,
+        )
+        if preferred is not None:
+            return preferred, "act_mapping"
+    return st_rows[0], "first_state"
+
+
+def resolve_scene_cast(
+    *,
+    characters: list[dict[str, Any]],
+    states_by_char: dict[str, list[dict[str, Any]]] | None = None,
+    narrative_goal: str = "",
+    slugline: str = "",
+    dialogues: list[str] | None = None,
+    shot_layers: dict[str, Any] | None = None,
+    scene_id: str | None = None,
+    preferred_state_code: str | None = None,
+) -> dict[str, Any]:
+    """Resolve which characters appear in a scene/shot and with which state.
+
+    Signal priority per character: shot cast hint, scene-bound state,
+    dialogue speaker, slugline name, narrative goal name. When no signal
+    matches, a pure establishing/environment scene (no dialogue and an
+    environment keyword, still no name match) resolves to an empty cast
+    instead of injecting the first character. Any other unmatched scene
+    falls back to the first-created character but is always flagged via
+    ``fallback_first_char`` so callers can surface it explicitly.
+    """
+    states_by_char = states_by_char or {}
+    shot_layers = shot_layers or {}
+    goal_low = (narrative_goal or "").lower()
+    slug_low = (slugline or "").lower()
+    speakers = _dialogue_speaker_candidates(dialogues)
+    hinted_ids: set[str] = set()
+    for binding in shot_layers.get("cast_bindings") or []:
+        if isinstance(binding, dict) and binding.get("character_id"):
+            hinted_ids.add(str(binding["character_id"]))
+    shot_state_code = shot_layers.get("state_code") or None
+
+    def best_source(char: dict[str, Any]) -> str | None:
+        cid = str(char.get("id") or "")
+        if cid and cid in hinted_ids:
+            return "shot_cast_hint"
+        if scene_id and any(
+            str(s.get("scene_id") or "") == str(scene_id)
+            for s in states_by_char.get(cid, [])
+        ):
+            return "scene_state"
+        name = str(char.get("name") or "")
+        name_low = name.strip().lower()
+        if name_low and name_low in speakers:
+            return "dialogue_speaker"
+        if speakers and any(_name_in_text(name, sp) for sp in speakers):
+            return "dialogue_speaker"
+        if _name_in_text(name, slug_low):
+            return "slugline"
+        if _name_in_text(name, goal_low):
+            return "narrative_goal"
+        return None
+
+    priority = {
+        "shot_cast_hint": 0,
+        "scene_state": 1,
+        "dialogue_speaker": 2,
+        "slugline": 3,
+        "narrative_goal": 4,
+    }
+    matched: list[tuple[int, int, dict[str, Any], str]] = []
+    for idx, char in enumerate(characters or []):
+        source = best_source(char)
+        if source is not None:
+            matched.append((priority[source], idx, char, source))
+    matched.sort(key=lambda item: (item[0], item[1]))
+
+    fallback_first_char = False
+    establishing = False
+    if not matched and characters:
+        has_dialogue = any(str(d or "").strip() for d in (dialogues or []))
+        combined = f"{slug_low} {goal_low}"
+        if not has_dialogue and any(kw in combined for kw in ESTABLISHING_KEYWORDS):
+            establishing = True
+        else:
+            first = characters[0]
+            matched = [(99, 0, first, "fallback_first_char")]
+            fallback_first_char = True
+
+    cast: list[dict[str, Any]] = []
+    for _prio, _idx, char, source in matched:
+        cid = str(char.get("id") or "")
+        state, state_source = _select_state_for_character(
+            list(states_by_char.get(cid, [])),
+            scene_id=scene_id,
+            shot_state_code=shot_state_code,
+            preferred_state_code=preferred_state_code,
+        )
+        cast.append(
+            {
+                "character": char,
+                "state": state,
+                "match_source": source,
+                "state_source": state_source,
+            }
+        )
+
+    return {
+        "cast": cast,
+        "lead": cast[0] if cast else None,
+        "fallback_first_char": fallback_first_char,
+        "establishing": establishing,
+    }

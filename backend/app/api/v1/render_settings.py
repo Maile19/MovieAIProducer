@@ -217,7 +217,7 @@ def get_project_render_config(project_id: str) -> Optional[dict]:
         return None
 
 
-def resolve_effective_render_provider(
+def _resolve_effective_render_provider_inner(
     project_id: Optional[str],
     requested_provider: Optional[str],
     requested_model: Optional[str] = None,
@@ -328,6 +328,52 @@ def resolve_effective_render_provider(
         "apply_all": False,
     }
 
+
+
+def resolve_effective_render_provider(
+    project_id: Optional[str],
+    requested_provider: Optional[str],
+    requested_model: Optional[str] = None,
+    ignored_override_values: tuple[Optional[str], ...] = ("default", None),
+    default_provider: str = "google_flow",
+    default_model: Optional[str] = None,
+    respect_request_provider: bool = False,
+) -> dict[str, Any]:
+    """Resolve provider, then guard against a non-explicit ``mock`` default.
+
+    Mock remains available only when a caller explicitly requests it
+    (``requested_provider="mock"``). When mock would otherwise come from
+    a stored DB row or env default, it is remapped to ``muse_image``
+    (the primary Regen provider) using the project's Muse config when
+    present, so generation never silently lands on Offline Fallback.
+    """
+    resolved = _resolve_effective_render_provider_inner(
+        project_id=project_id,
+        requested_provider=requested_provider,
+        requested_model=requested_model,
+        ignored_override_values=ignored_override_values,
+        default_provider=default_provider,
+        default_model=default_model,
+        respect_request_provider=respect_request_provider,
+    )
+    if normalize_provider_id(resolved.get("provider_id")) != "mock":
+        return resolved
+    if normalize_provider_id(requested_provider) == "mock":
+        return resolved
+
+    render_cfg = resolved.get("render_cfg") or {}
+    _, muse_cfg = _lookup_provider_config(render_cfg.get("configs", {}), "muse_image")
+    muse_cfg = muse_cfg or {}
+    stored_muse_key = muse_cfg.get("apiKey", "")
+    return {
+        "provider_id": "muse_image",
+        "model_id": requested_model or muse_cfg.get("modelId"),
+        "base_url": muse_cfg.get("baseUrl"),
+        "api_key": decrypt_key(stored_muse_key) if stored_muse_key else "",
+        "use_universal_adapter": True,
+        "render_cfg": render_cfg,
+        "apply_all": resolved.get("apply_all", False),
+    }
 
 def mask_key(key: str) -> str:
     if not key or len(key) < 6:

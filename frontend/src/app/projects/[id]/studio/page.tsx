@@ -35,6 +35,26 @@ export default function StudioPage() {
   const [previewProvider, setPreviewProvider] = useState<string | null>(null);
   const [isLoadingPreview, setIsLoadingPreview] = useState<boolean>(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [previewNotice, setPreviewNotice] = useState<string | null>(null);
+  const [previewProgress, setPreviewProgress] = useState<{
+    status: string;
+    label: string;
+    elapsedSec: number;
+    jobId?: string;
+    accountId?: number | null;
+  } | null>(null);
+  const [liveStatus, setLiveStatus] = useState<{
+    workerStatus: string;
+    workerHealthy: boolean;
+    socksHealthy: boolean;
+    socksLatencyMs?: number | null;
+    socksDetail?: string;
+  } | null>(null);
+  const [previewOverride, setPreviewOverride] = useState<{ key: string; url: string; provider: string } | null>(null);
+  const previewInFlightRef = useRef(false);
+  const previewRunIdRef = useRef(0);
+  const mountedRef = useRef(true);
+  const progressTimerRef = useRef<number | null>(null);
 
   // Characters for B-Roll DNA Master Lock continuity
   const [characters, setCharacters] = useState<Character[]>([]);
@@ -65,9 +85,12 @@ export default function StudioPage() {
   });
 
   // Fetch project, matrix catalog, and characters
-  const loadStudioData = useCallback(async () => {
+  const loadStudioData = useCallback(async (opts?: { silent?: boolean }) => {
     try {
-      setIsLoading(true);
+      if (!opts?.silent) {
+        setIsLoading(true);
+        setPreviewOverride(null);
+      }
       setErrorMsg(null);
 
       // Fetch project, catalog, characters, scenes, and QC summary in parallel
@@ -123,7 +146,9 @@ export default function StudioPage() {
       if (scenesRes.status === "fulfilled" && scenesRes.value?.data) {
         const scList = scenesRes.value.data;
         setScenes(scList);
-        setShotsByScene({});
+        if (!opts?.silent) {
+          setShotsByScene({});
+        }
         setActiveSceneId((prev) => (prev && scList.some((s) => s.id === prev) ? prev : scList[0]?.id || null));
       }
 
@@ -133,7 +158,9 @@ export default function StudioPage() {
     } catch (err: any) {
       setErrorMsg(err.message || "Failed to load studio project.");
     } finally {
-      setIsLoading(false);
+      if (!opts?.silent) {
+        setIsLoading(false);
+      }
     }
   }, [projectId]);
 
@@ -142,6 +169,54 @@ export default function StudioPage() {
       loadStudioData();
     }
   }, [projectId, loadStudioData]);
+
+  // Unmount guard for preview polling loops (no setState after unmount).
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewRunIdRef.current += 1;
+      if (progressTimerRef.current !== null) {
+        window.clearInterval(progressTimerRef.current);
+        progressTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Live Worker Service + SOCKS5 status for the studio header (10s polling,
+  // same cadence as the Settings page; completely separate from the stored
+  // provider badge shown on the preview itself).
+  useEffect(() => {
+    let cancelled = false;
+    const fetchLiveStatus = async () => {
+      try {
+        const [accRes, proxyRes] = await Promise.allSettled([
+          api.flow.getAccounts(),
+          api.flow.getProxyStatus(),
+        ]);
+        if (cancelled) return;
+        const ws = accRes.status === "fulfilled" ? accRes.value?.worker_service : undefined;
+        const px = proxyRes.status === "fulfilled" ? proxyRes.value : undefined;
+        setLiveStatus({
+          workerStatus: ws?.status || "unknown",
+          workerHealthy: Boolean(ws?.healthy),
+          socksHealthy: Boolean(px?.healthy),
+          socksLatencyMs: px?.latency_ms ?? null,
+          socksDetail: px?.detail || px?.proxy_url || undefined,
+        });
+      } catch {
+        if (!cancelled) {
+          setLiveStatus((prev) => prev ?? { workerStatus: "unknown", workerHealthy: false, socksHealthy: false });
+        }
+      }
+    };
+    fetchLiveStatus();
+    const timer = setInterval(fetchLiveStatus, 10000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, []);
 
   const applyShotToMatrix = useCallback((shot: Shot) => {
     setSelectedMatrix((prev) => ({
@@ -275,6 +350,21 @@ export default function StudioPage() {
       });
       if (res?.data) {
         setPipelineStatus(res.data);
+        const newCurrent = res.data.header_metrics?.current_working_stage;
+        if (newCurrent) {
+          setViewingStage(newCurrent);
+        }
+        const stageInfo = res.data.stages?.[`S${stageNum.toString().padStart(2, "0")}`];
+        if (stageInfo && stageInfo.status !== "completed") {
+          const detail = Object.entries(stageInfo.metrics || {})
+            .map(([k, v]) => `${k}=${v}`)
+            .join(", ");
+          setPreviewNotice(
+            `Stage ${stageNum} tercatat, tetapi belum DONE (${stageInfo.status})${detail ? `: ${detail}` : ""}. Lengkapi artefak stage lalu approve ulang.`
+          );
+        } else {
+          setPreviewNotice(null);
+        }
         await queryClient.invalidateQueries({ queryKey: ["projects"] });
         await loadStudioData();
       }
@@ -300,47 +390,191 @@ export default function StudioPage() {
     }
   };
 
-  const handleGeneratePreview = async () => {
-    try {
-      setIsLoadingPreview(true);
-      setPreviewError(null);
-      const res = await api.previews.generateProjectPreview(projectId, {
-        aspect_ratio: aspectRatio,
-      });
-      if (res && res.preview_url) {
-        setPreviewUrl(res.preview_url);
-        if (res.provider) {
-          setPreviewProvider(res.provider);
+  const handleGeneratePreview = useCallback(
+    async (target?: { sceneId?: string | null; shotId?: string | null }) => {
+      if (previewInFlightRef.current) return;
+      const runId = ++previewRunIdRef.current;
+      previewInFlightRef.current = true;
+      const isCurrent = () => mountedRef.current && previewRunIdRef.current === runId;
+      const startedAt = Date.now();
+      const startProgressTimer = () => {
+        if (progressTimerRef.current !== null) window.clearInterval(progressTimerRef.current);
+        progressTimerRef.current = window.setInterval(() => {
+          if (isCurrent()) {
+            setPreviewProgress((prev) =>
+              prev ? { ...prev, elapsedSec: Math.floor((Date.now() - startedAt) / 1000) } : prev
+            );
+          }
+        }, 1000);
+      };
+      const patchProgress = (patch: { status?: string; label?: string; jobId?: string; accountId?: number | null }) => {
+        if (!isCurrent()) return;
+        setPreviewProgress((prev) => ({
+          status: patch.status || prev?.status || "processing",
+          label: patch.label || prev?.label || "Generating…",
+          elapsedSec: Math.floor((Date.now() - startedAt) / 1000),
+          jobId: patch.jobId || prev?.jobId,
+          accountId: patch.accountId ?? prev?.accountId ?? null,
+        }));
+      };
+      const cleanError = (err: any): string => {
+        const raw = err?.message || String(err || "error tidak diketahui");
+        return raw.length > 300 ? `${raw.slice(0, 300)}…` : raw;
+      };
+      const targetKey = target?.shotId || target?.sceneId || projectId;
+
+      const applySuccess = async (url: string, provider: string, fromFallback: boolean) => {
+        setPreviewUrl(url);
+        setPreviewProvider(provider);
+        setPreviewOverride({ key: targetKey, url, provider });
+        if (fromFallback) {
+          setPreviewNotice("Muse Image gagal, gambar dihasilkan via fallback Google Flow.");
         }
-        return;
-      }
-      const queuedJobId =
-        res?.job_id || res?.data?.job_id || (res?.status === "queued" ? res?.data?.job_id : undefined);
-      if (queuedJobId) {
-        const deadline = Date.now() + 450_000;
+        await loadStudioData({ silent: true });
+      };
+
+      const runAttempt = async (provider: "muse_image" | "google_flow"): Promise<{ url: string; provider: string }> => {
+        patchProgress({
+          status: "processing",
+          label: provider === "muse_image" ? "Generating via Muse Image…" : "Mengantre di Google Flow…",
+        });
+        const payloadBase = {
+          aspect_ratio: aspectRatio,
+          provider,
+          respect_provider_override: true,
+          timeoutMs: provider === "muse_image" ? 180_000 : 60_000,
+        };
+        let res: any;
+        if (target?.shotId) {
+          res = await api.scenes.generateShotPreview(target.shotId, payloadBase);
+        } else if (target?.sceneId) {
+          res = await api.scenes.generatePreview(target.sceneId, payloadBase);
+        } else {
+          res = await api.previews.generateProjectPreview(projectId, payloadBase);
+        }
+        if (!isCurrent()) throw new Error("__aborted__");
+
+        const directUrl: string | undefined = res?.data?.preview_url || res?.preview_url;
+        if (directUrl) {
+          return { url: directUrl, provider: res?.data?.provider || res?.provider || provider };
+        }
+
+        const queuedJobId: string | undefined = res?.job_id || res?.data?.job_id;
+        if (!queuedJobId) {
+          throw new Error(
+            provider === "muse_image"
+              ? "Muse Image tidak mengembalikan URL gambar maupun respons yang valid."
+              : "Respons generate preview tidak berisi preview_url maupun job_id antrean."
+          );
+        }
+        if (provider === "muse_image") {
+          throw new Error(`Muse Image mengembalikan job antrean tak terduga (job_id: ${queuedJobId}).`);
+        }
+
+        patchProgress({ status: "queued", label: "Mengantre di Google Flow…", jobId: queuedJobId });
+        const pollStartedAt = Date.now();
+        const deadline = pollStartedAt + 450_000;
         let lastStatus = "queued";
+        let processingSeen = false;
+        let consecutiveErrors = 0;
         while (Date.now() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 3000));
-          const job = await api.flow.getJob(queuedJobId);
+          if (!isCurrent()) throw new Error("__aborted__");
+          let job;
+          try {
+            job = await api.flow.getJob(queuedJobId);
+            consecutiveErrors = 0;
+          } catch (pollErr) {
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= 3) throw pollErr;
+            patchProgress({
+              status: lastStatus,
+              label: `Menghubungi ulang antrean Google Flow… (percobaan ${consecutiveErrors + 1})`,
+              jobId: queuedJobId,
+            });
+            continue;
+          }
+          if (!isCurrent()) throw new Error("__aborted__");
           lastStatus = job.status;
           if (job.status === "completed" && job.image_url) {
-            setPreviewUrl(job.image_url);
-            setPreviewProvider("google_flow");
-            return;
+            return { url: job.image_url, provider: "google_flow" };
+          }
+          if (job.status === "completed") {
+            throw new Error(`Google Flow selesai tanpa image_url (job_id: ${queuedJobId}).`);
           }
           if (job.status === "failed") {
-            throw new Error(job.error_message || "Generasi Google Flow gagal.");
+            throw new Error(`${job.error_message || "Generasi Google Flow gagal"} (job_id: ${queuedJobId})`);
+          }
+          if (job.status === "cancelled") {
+            throw new Error(`Google Flow dibatalkan (job_id: ${queuedJobId}).`);
+          }
+          if (job.status === "processing") {
+            processingSeen = true;
+          } else if (!processingSeen && job.status === "queued" && Date.now() - pollStartedAt > 120_000) {
+            throw new Error(
+              `Google Flow masih queued setelah 120 detik tanpa diproses (job_id: ${queuedJobId}, status: ${lastStatus}).`
+            );
+          }
+          patchProgress({
+            status: job.status,
+            label:
+              job.status === "processing"
+                ? `Render Google Flow di akun #${job.assigned_account_id ?? "…"}…`
+                : "Mengantre di Google Flow…",
+            jobId: queuedJobId,
+            accountId: job.assigned_account_id ?? null,
+          });
+        }
+        throw new Error(
+          `Waktu tunggu antrean Google Flow habis setelah 450 detik (job_id: ${queuedJobId}, status terakhir: ${lastStatus}). ` +
+            `Salin job_id ini untuk memeriksa status manual via endpoint GET /api/flow/images/jobs/${queuedJobId} atau halaman Settings.`
+        );
+      };
+
+      try {
+        setIsLoadingPreview(true);
+        setPreviewError(null);
+        setPreviewNotice(null);
+        setPreviewProgress({ status: "processing", label: "Generating via Muse Image…", elapsedSec: 0 });
+        startProgressTimer();
+
+        let museError = "";
+        try {
+          const outcome = await runAttempt("muse_image");
+          if (!isCurrent()) return;
+          await applySuccess(outcome.url, outcome.provider, false);
+          return;
+        } catch (err: any) {
+          if (!isCurrent()) return;
+          museError = cleanError(err);
+          patchProgress({ status: "fallback", label: "Muse Image gagal, mencoba Google Flow…" });
+        }
+
+        try {
+          const outcome = await runAttempt("google_flow");
+          if (!isCurrent()) return;
+          await applySuccess(outcome.url, "google_flow", true);
+        } catch (err: any) {
+          if (isCurrent()) {
+            setPreviewError(`Muse Image gagal: ${museError} | Google Flow gagal: ${cleanError(err)}`);
           }
         }
-        throw new Error(`Waktu tunggu antrean Google Flow habis (status terakhir: ${lastStatus}).`);
+      } finally {
+        if (progressTimerRef.current !== null) {
+          window.clearInterval(progressTimerRef.current);
+          progressTimerRef.current = null;
+        }
+        if (previewRunIdRef.current === runId) {
+          previewInFlightRef.current = false;
+          if (mountedRef.current) {
+            setIsLoadingPreview(false);
+            setPreviewProgress(null);
+          }
+        }
       }
-    } catch (err: any) {
-      console.error("Failed to generate 360p preview", err);
-      setPreviewError(err?.message || "Preview generation failed. Please try again.");
-    } finally {
-      setIsLoadingPreview(false);
-    }
-  };
+    },
+    [aspectRatio, loadStudioData, projectId]
+  );
 
   if (isLoading) {
     return (
@@ -373,7 +607,7 @@ export default function StudioPage() {
             </Link>
             <button
               type="button"
-              onClick={loadStudioData}
+              onClick={() => loadStudioData()}
               className="px-4 py-2 rounded-lg bg-amber-500 text-canvas font-bold text-xs"
             >
               Retry
@@ -396,8 +630,12 @@ export default function StudioPage() {
     : viewingStageDef?.name
     ? `STAGE ${activeViewingStage}: ${viewingStageDef.name}`
     : "No Active Scene Selected";
-  const resolvedPreviewUrl = activeScene?.preview_url || previewUrl;
-  const resolvedPreviewProvider = activeScene?.preview_provider || previewProvider;
+  const activeOverride =
+    previewOverride && previewOverride.key === (activeShot?.id || activeScene?.id || projectId)
+      ? previewOverride
+      : null;
+  const resolvedPreviewUrl = activeOverride?.url || activeScene?.preview_url || previewUrl;
+  const resolvedPreviewProvider = activeOverride?.provider || activeScene?.preview_provider || previewProvider;
   const resolvedQcStatus = activeSceneQc?.status || (qcSummary && qcSummary.total_scenes > 0 ? qcSummary.status : null);
   const resolvedQcScore =
     activeSceneQc?.overall_score_100 ??
@@ -482,7 +720,7 @@ export default function StudioPage() {
             </Link>
             <button
               type="button"
-              onClick={loadStudioData}
+              onClick={() => loadStudioData()}
               title="Refresh Studio State"
               className="p-1.5 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-muted hover:text-obsidian-primary transition-colors"
             >
@@ -533,6 +771,10 @@ export default function StudioPage() {
               onSelectCharacter={setActiveCharacterId}
               projectId={projectId}
               previewError={previewError}
+              previewNotice={previewNotice}
+              previewProgress={previewProgress}
+              previewOverride={activeOverride}
+              liveStatus={liveStatus}
               qcStatus={resolvedQcStatus}
               qcScore={resolvedQcScore}
               scenes={scenes}
@@ -558,10 +800,16 @@ export default function StudioPage() {
             <ApprovalGateModal
               projectId={projectId}
               projectTitle={project?.title || "Production"}
-              currentStage={activeViewingStage}
+              currentStage={currentWorkingStage}
               projectStatus={project?.status}
               gateHistory={gateHistory}
-              onGateProcessed={async () => {
+              onGateProcessed={async (info) => {
+                if (info?.newCurrentStage) {
+                  setViewingStage(info.newCurrentStage);
+                }
+                if (info?.blocker) {
+                  setPreviewNotice(info.blocker);
+                }
                 await queryClient.invalidateQueries({ queryKey: ["projects"] });
                 await loadStudioData();
               }}

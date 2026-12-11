@@ -353,6 +353,8 @@ class LivePromptTranspiler:
         compile_mode: str = "single_block",
         is_oner: bool = False,
         segment_syntax_overrides: dict[str, dict[str, str]] | None = None,
+        cast_members: list[dict[str, Any]] | None = None,
+        subjectless: bool = False,
     ) -> dict[str, Any]:
         target = provider_target.lower().strip()
         effective_compile_mode = _normalize_compile_mode(compile_mode)
@@ -406,24 +408,44 @@ class LivePromptTranspiler:
         light_spec = f"{light_name} ({light_code}; {light_specs})" if light_specs else f"{light_name} ({light_code})"
         act_spec = f"{act_name} — {act_micro}" if act_micro else act_name
 
-        char_label = character_name.strip()
-        base_char = character_dna.strip()
-        if char_label and base_char:
-            char_part = f"{char_label}: {base_char}"
-        elif base_char:
-            char_part = base_char
-        elif char_label:
-            char_part = char_label
+        if subjectless:
+            char_part = "empty environment scene, no people, no characters"
         else:
-            char_part = "Lead subject"
-        if wardrobe:
-            char_part += f", dressed in {wardrobe}"
-        if physical_damage:
-            char_part += f", physical wear: {physical_damage}"
-        if emotional_anchor:
-            char_part += f", expression/emotion: {emotional_anchor}"
-        if state_code:
-            char_part += f" ({state_code})"
+            char_label = character_name.strip()
+            base_char = character_dna.strip()
+            if char_label and base_char:
+                char_part = f"{char_label}: {base_char}"
+            elif base_char:
+                char_part = base_char
+            elif char_label:
+                char_part = char_label
+            else:
+                char_part = "Lead subject"
+            if wardrobe:
+                char_part += f", dressed in {wardrobe}"
+            if physical_damage:
+                char_part += f", physical wear: {physical_damage}"
+            if emotional_anchor:
+                char_part += f", expression/emotion: {emotional_anchor}"
+            if state_code:
+                char_part += f" ({state_code})"
+            for _member in cast_members or []:
+                if not isinstance(_member, dict):
+                    continue
+                _m_name = str(_member.get("name") or "").strip()
+                _m_dna = str(_member.get("character_dna") or "").strip()
+                if not _m_name and not _m_dna:
+                    continue
+                _m_part = f"{_m_name}: {_m_dna}" if _m_name and _m_dna else (_m_dna or _m_name)
+                if _member.get("wardrobe"):
+                    _m_part += f", dressed in {_member['wardrobe']}"
+                if _member.get("physical_damage"):
+                    _m_part += f", physical wear: {_member['physical_damage']}"
+                if _member.get("emotional_anchor"):
+                    _m_part += f", expression/emotion: {_member['emotional_anchor']}"
+                if _member.get("state_code"):
+                    _m_part += f" ({_member['state_code']})"
+                char_part += f"; {_m_part}"
         # Always hydrate somatic ACTING_MATRIX cues when a valid act_code is supplied
         if act_item:
             char_part += f", somatic performance: {act_spec}"
@@ -814,6 +836,8 @@ class LivePromptTranspiler:
         compile_mode: str = "single_block",
         is_oner: bool = False,
         segment_syntax_overrides: dict[str, dict[str, str]] | None = None,
+        cast_members: list[dict[str, Any]] | None = None,
+        subjectless: bool = False,
     ) -> dict[str, Any]:
         """Compile prompt deterministically then enrich with Dual-RAG (8765 Director + 8766 Screenwriter)."""
         base = LivePromptTranspiler.transpile(
@@ -851,6 +875,8 @@ class LivePromptTranspiler:
             compile_mode=compile_mode,
             is_oner=is_oner,
             segment_syntax_overrides=segment_syntax_overrides,
+            cast_members=cast_members,
+            subjectless=subjectless,
         )
 
         beat_parts = [p.strip() for p in (slugline, narrative_goal, action_description, env_dna) if p and p.strip()]

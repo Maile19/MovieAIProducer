@@ -86,7 +86,18 @@ class ProjectUpdateRequest(BaseModel):
 class GateActionRequest(BaseModel):
     action: str = Field(description="Gate action: APPROVE, REVISE, or LOCK")
     notes: str = Field(default="", description="Director / Showrunner notes")
-    target_stage: int | None = Field(default=None, description="Optional target stage")
+    stage: int | None = Field(
+        default=None,
+        ge=1,
+        le=16,
+        description="Stage being decided (explicit; preferred over target_stage)",
+    )
+    target_stage: int | None = Field(
+        default=None,
+        ge=1,
+        le=16,
+        description="Deprecated alias for stage (stage being decided), kept for old callers",
+    )
 
 
 class GateSignoffRequest(BaseModel):
@@ -593,19 +604,31 @@ async def advance_project_stage(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """Advance the project's operational stage by 1 step (up to Stage 16)."""
+    """Advance by signing off the current working stage.
+
+    Truthful advance: the stage is only left behind when its artifacts
+    satisfy the Artifact-First Guard after signoff, exactly like the
+    gate-signoff endpoint. The returned operational_stage is the
+    recomputed current stage, so it survives the next GET instead of
+    being silently reverted.
+    """
     project = await verify_project_access(project_id, current_user, session, require_manage=True)
 
-    if project.operational_stage < 16:
-        project.operational_stage += 1
-        curr_settings = copy.deepcopy(project.settings or {})
-        if "stage_manually_set" in curr_settings:
-            del curr_settings["stage_manually_set"]
-        project.settings = curr_settings
-        flag_modified(project, "settings")
-        project.updated_at = datetime.now(timezone.utc)
-        await session.commit()
-        await session.refresh(project)
+    pipeline_before = await compute_project_pipeline_status(project, session, sync_operational_stage=False)
+    current_stage = pipeline_before["header_metrics"]["current_working_stage"]
+
+    pipeline_status = await apply_gate_signoff(
+        project=project,
+        stage_num=current_stage,
+        action="APPROVE",
+        notes="Quick advance from dashboard",
+        user_email=current_user.email,
+        user_id=current_user.id,
+        session=session,
+    )
+    stage_key = f"S{current_stage:02d}"
+    stage_info = pipeline_status["stages"].get(stage_key, {})
+    stage_completed = stage_info.get("status") == "completed"
 
     return {
         "data": {
@@ -613,10 +636,15 @@ async def advance_project_stage(
             "operational_stage": project.operational_stage,
             "stage_name": STAGE_NAMES.get(project.operational_stage, "Final Master Cut Delivery"),
             "status": project.status,
+            "approved_stage": current_stage,
+            "stage_completed": stage_completed,
+            "blockers": None if stage_completed else {
+                "status": stage_info.get("status"),
+                "metrics": stage_info.get("metrics", {}),
+            },
             "updated_at": project.updated_at.isoformat(),
         }
     }
-
 
 @router.post("/{project_id}/gate", status_code=status.HTTP_200_OK)
 async def process_stage_gate(
@@ -625,49 +653,65 @@ async def process_stage_gate(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """Execute Stage Approval Gate decision: APPROVE, REVISE, or LOCK."""
+    """Execute Stage Approval Gate decision: APPROVE, REVISE, or LOCK.
+
+    ``stage`` (preferred) or legacy ``target_stage`` names the stage
+    being decided. The signoff and history entry are keyed to that
+    stage, and the operational pointer is always recomputed from
+    pipeline derivation afterwards, so a recorded approval can never
+    be silently reverted by the next GET unless the stage's artifacts
+    genuinely do not satisfy the Artifact-First Guard.
+    """
     project = await verify_project_access(project_id, current_user, session, require_manage=True)
 
     action = payload.action.upper().strip()
     now = datetime.now(timezone.utc)
+
+    # Resolve the stage being decided: explicit stage wins, then the
+    # deprecated target_stage alias, then the derived current stage.
+    if payload.stage is not None:
+        stage_num = payload.stage
+    elif payload.target_stage is not None:
+        stage_num = payload.target_stage
+    else:
+        _pre = await compute_project_pipeline_status(project, session, sync_operational_stage=False)
+        stage_num = _pre["header_metrics"]["current_working_stage"]
+    if not (1 <= stage_num <= 16):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Invalid stage {stage_num}. Must be between 1 and 16.",
+        )
 
     # Initialize gate history and gate signoffs using deepcopy
     settings = copy.deepcopy(project.settings or {})
     gate_history = settings.get("gate_history", [])
     gate_signoffs = dict(settings.get("gate_signoffs", {}))
 
-    stage_target = payload.target_stage if payload.target_stage else project.operational_stage
-
     entry = {
         "action": action,
-        "stage": stage_target,
+        "stage": stage_num,
         "notes": payload.notes,
         "decided_by_user_id": str(current_user.id),
         "decided_by_email": current_user.email,
         "timestamp": now.isoformat(),
     }
 
-    key = f"S{stage_target:02d}"
+    key = f"S{stage_num:02d}"
 
     if action == "APPROVE":
         gate_signoffs[key] = {
             "action": "APPROVE",
-            "stage": stage_target,
+            "stage": stage_num,
             "notes": payload.notes,
             "signed_by": current_user.email,
             "signed_by_user_id": str(current_user.id),
             "timestamp": now.isoformat(),
         }
-        if payload.target_stage and 1 <= payload.target_stage <= 16:
-            project.operational_stage = payload.target_stage
-        elif project.operational_stage < 16:
-            project.operational_stage += 1
-        project.status = "APPROVED" if project.operational_stage >= 16 else "IN_PRODUCTION"
 
     elif action == "REVISE":
         gate_signoffs[key] = {
             "action": "REVOKE",
-            "stage": stage_target,
+            "stage": stage_num,
             "notes": payload.notes,
             "revoked_by": current_user.email,
             "revoked_by_user_id": str(current_user.id),
@@ -703,12 +747,19 @@ async def process_stage_gate(
     flag_modified(project, "settings")
     project.updated_at = now
 
-    sync_stage = (payload.target_stage is None)
-    pipeline_status = await compute_project_pipeline_status(project, session, sync_operational_stage=sync_stage)
-    if sync_stage and action in ("APPROVE", "REVISE"):
-        project.operational_stage = pipeline_status["header_metrics"]["current_working_stage"]
+    # Pointer is always derived from pipeline status after the mutation.
+    pipeline_status = await compute_project_pipeline_status(project, session, sync_operational_stage=True)
+    project.operational_stage = pipeline_status["header_metrics"]["current_working_stage"]
+    if action == "APPROVE":
+        if pipeline_status["header_metrics"]["completed_stages_count"] >= 16:
+            project.status = "APPROVED"
+        elif project.status != "LOCKED":
+            project.status = "IN_PRODUCTION"
     await session.commit()
     await session.refresh(project)
+
+    stage_info = pipeline_status["stages"].get(key, {})
+    stage_completed = stage_info.get("status") == "completed"
 
     return {
         "data": {
@@ -716,6 +767,11 @@ async def process_stage_gate(
             "operational_stage": project.operational_stage,
             "stage_name": STAGE_NAMES.get(project.operational_stage, "Unknown Stage"),
             "status": project.status,
+            "approved_stage": stage_num if action == "APPROVE" else None,
+            "stage_completed": stage_completed,
+            "blockers": None
+            if stage_completed
+            else {"status": stage_info.get("status"), "metrics": stage_info.get("metrics", {})},
             "pipeline_status": pipeline_status,
             "latest_decision": entry,
             "updated_at": project.updated_at.isoformat(),

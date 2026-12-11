@@ -215,6 +215,8 @@ export default function SceneDetailDrawer({
   const [previewProvider, setPreviewProvider] = useState<string>(scene?.preview_provider || "google_flow");
   const [selectedProvider, setSelectedProvider] = useState<"google_flow" | "muse_image" | string>("google_flow");
   const [selectedModel, setSelectedModel] = useState<string>("muse-image-1.0");
+  const [previewAspectRatio, setPreviewAspectRatio] = useState<string>(scene?.aspect_ratio || "16:9");
+  const [characterMatchNotice, setCharacterMatchNotice] = useState<string | null>(null);
   const [isGeneratingPreview, setIsGeneratingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewPromptOverride, setPreviewPromptOverride] = useState("");
@@ -259,6 +261,19 @@ export default function SceneDetailDrawer({
     toastTimeoutRef.current = setTimeout(() => {
       setToast(null);
     }, 5000);
+  };
+
+  const noteCharacterMatch = (res: any) => {
+    const match = res?.character_match || res?.data?.character_match;
+    if (!match) return;
+    if (match.fallback_first_char) {
+      const msg =
+        "Karakter tidak terdeteksi dari naskah scene — fallback ke karakter pertama (fallback_first_char). Periksa cast/dialog scene ini.";
+      setCharacterMatchNotice(msg);
+      showToast("error", msg);
+    } else if (match.establishing) {
+      setCharacterMatchNotice("Scene establishing/lingkungan: tidak ada karakter yang di-inject ke prompt.");
+    }
   };
 
   const stopPolling = () => {
@@ -381,6 +396,7 @@ export default function SceneDetailDrawer({
     setTransitionType(scene.transition_type || "J_CUT");
     setAudioLeadSeconds(scene.audio_lead_seconds ?? 1.0);
     setPreviewUrl(scene.preview_url || null);
+    setPreviewAspectRatio(scene.aspect_ratio || "16:9");
     if (scene.preview_provider) {
       setPreviewProvider(scene.preview_provider);
     }
@@ -1057,7 +1073,13 @@ export default function SceneDetailDrawer({
         }
       }, 1000);
 
+      setCharacterMatchNotice(null);
       const trimmedOverride = previewPromptOverride.trim() || undefined;
+      if (trimmedOverride) {
+        setCharacterMatchNotice(
+          "Prompt override aktif: deskripsi aksi kustom dipakai menggantikan slugline/narrative goal. DNA karakter & state tetap di-inject dari cast scene."
+        );
+      }
       let totalCompleted = 0;
       let totalFailed = 0;
       let phase1ProxyOffline = false;
@@ -1067,12 +1089,13 @@ export default function SceneDetailDrawer({
         try {
           const res = await api.scenes.generatePreview(scene.id, {
             prompt: trimmedOverride,
-            aspect_ratio: "16:9",
+            aspect_ratio: previewAspectRatio,
             provider: selectedProvider,
             model: selectedProvider === "muse_image" ? selectedModel : undefined,
             respect_provider_override: true,
             enable_fallback: false,
           });
+          noteCharacterMatch(res);
           const jobId = res?.job_id || res?.data?.job_id;
           if (selectedProvider === "google_flow" && jobId) {
             activeBatchJobIdsRef.current.push(jobId);
@@ -1109,12 +1132,13 @@ export default function SceneDetailDrawer({
         try {
           const res = await api.scenes.generateShotPreview(firstShot.id, {
             prompt: trimmedOverride,
-            aspect_ratio: "16:9",
+            aspect_ratio: previewAspectRatio,
             provider: selectedProvider,
             model: selectedProvider === "muse_image" ? selectedModel : undefined,
             respect_provider_override: true,
             enable_fallback: false,
           });
+          noteCharacterMatch(res);
           const jobId = res?.job_id || res?.data?.job_id;
           if (selectedProvider === "google_flow" && jobId) {
             activeBatchJobIdsRef.current.push(jobId);
@@ -1179,11 +1203,12 @@ export default function SceneDetailDrawer({
             if (batchCancelledRef.current || !isMountedRef.current) break;
             try {
               const res = await api.scenes.generateShotPreview(shot.id, {
-                aspect_ratio: "16:9",
+                aspect_ratio: previewAspectRatio,
                 provider: "google_flow",
                 respect_provider_override: true,
                 enable_fallback: false,
               });
+              noteCharacterMatch(res);
               const jobId = res?.job_id || res?.data?.job_id;
               if (jobId) {
                 activeBatchJobIdsRef.current.push(jobId);
@@ -1226,12 +1251,13 @@ export default function SceneDetailDrawer({
             setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "processing" }));
             try {
               const res = await api.scenes.generateShotPreview(shot.id, {
-                aspect_ratio: "16:9",
+                aspect_ratio: previewAspectRatio,
                 provider: selectedProvider,
                 model: selectedProvider === "muse_image" ? selectedModel : undefined,
                 respect_provider_override: true,
                 enable_fallback: false,
               });
+              noteCharacterMatch(res);
               if (res?.data?.preview_url) {
                 totalCompleted++;
                 setBatchShotStatuses((prev) => ({ ...prev, [shot.id]: "completed" }));
@@ -1802,6 +1828,22 @@ export default function SceneDetailDrawer({
                 </select>
               </div>
             )}
+
+            <div className="flex items-center gap-1">
+              <span className="text-[10px] text-obsidian-muted">Aspect:</span>
+              <select
+                value={previewAspectRatio}
+                disabled={isGeneratingPreview}
+                onChange={(e) => setPreviewAspectRatio(e.target.value)}
+                className="px-2 py-0.5 rounded bg-panel border border-border text-obsidian-primary text-[10px] font-mono focus:outline-none focus:border-amber-500 disabled:opacity-50"
+              >
+                <option value="16:9">16:9 Cinema</option>
+                <option value="9:16">9:16 Vertical</option>
+                <option value="1:1">1:1 Square</option>
+                <option value="4:3">4:3 Classic</option>
+                <option value="21:9">21:9 Ultrawide</option>
+              </select>
+            </div>
           </div>
 
           {/* Live SOCKS5 Android Status Bar inside Drawer */}
@@ -2083,6 +2125,17 @@ export default function SceneDetailDrawer({
               <div className="text-[11px] leading-relaxed">
                 <div className="font-bold">Gagal Generate Visual Preview</div>
                 <div className="text-rose-300/90">{previewError}</div>
+              </div>
+            </div>
+          )}
+
+          {/* Character Match Notice (fallback_first_char / establishing / prompt override) */}
+          {characterMatchNotice && (
+            <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-start gap-2.5 text-amber-300 animate-in fade-in duration-150">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div className="text-[11px] leading-relaxed">
+                <div className="font-bold">Cast Character Match</div>
+                <div className="text-amber-200/90">{characterMatchNotice}</div>
               </div>
             </div>
           )}

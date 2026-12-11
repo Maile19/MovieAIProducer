@@ -15,6 +15,10 @@ const nextConfig = {
         destination: 'http://127.0.0.1:8090/api/v1/:path*',
       },
       {
+        source: '/media/images/:path*',
+        destination: 'http://127.0.0.1:8090/media/images/:path*',
+      },
+      {
         source: '/health',
         destination: 'http://127.0.0.1:8090/health',
       },

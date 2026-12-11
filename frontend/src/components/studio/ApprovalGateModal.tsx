@@ -31,7 +31,11 @@ interface ApprovalGateModalProps {
     timestamp: string;
     decided_by_email?: string;
   }>;
-  onGateProcessed: () => void;
+  onGateProcessed: (info?: {
+    newCurrentStage?: number;
+    approvedStage?: number;
+    blocker?: string;
+  }) => void;
 }
 
 export default function ApprovalGateModal({
@@ -50,6 +54,7 @@ export default function ApprovalGateModal({
   const [notes, setNotes] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [gateWarning, setGateWarning] = useState<string | null>(null);
   const [showHistory, setShowHistory] = useState(false);
 
   // Delete project state
@@ -113,6 +118,7 @@ export default function ApprovalGateModal({
         : "Showrunner DNA freeze confirmed. Immutable state applied."
     );
     setErrorMsg(null);
+    setGateWarning(null);
     setModalOpen(true);
   };
 
@@ -129,13 +135,31 @@ export default function ApprovalGateModal({
       const payload: GateActionInput = {
         action: selectedAction,
         notes: notes.trim(),
-        target_stage: selectedAction === "APPROVE" ? Math.min(currentStage + 1, 16) : undefined,
+        stage: currentStage,
       };
 
-      await api.projects.gateAction(projectId, payload);
+      const res: any = await api.projects.gateAction(projectId, payload);
+      const data = res?.data;
+      const newCurrentStage: number | undefined =
+        data?.pipeline_status?.header_metrics?.current_working_stage;
+      let blocker: string | undefined;
+      if (selectedAction === "APPROVE" && data && data.stage_completed === false && data.blockers) {
+        const metrics = data.blockers.metrics || {};
+        const detail = Object.entries(metrics)
+          .map(([k, v]) => `${k}=${v}`)
+          .join(", ");
+        blocker = `Stage ${data.approved_stage} tercatat, tetapi belum DONE (${data.blockers.status || "in_progress"})${detail ? `: ${detail}` : ""}. Lengkapi artefak stage lalu approve ulang.`;
+        setGateWarning(blocker);
+      }
       await queryClient.invalidateQueries({ queryKey: ["projects"] });
-      setModalOpen(false);
-      onGateProcessed();
+      onGateProcessed({
+        newCurrentStage,
+        approvedStage: data?.approved_stage,
+        blocker,
+      });
+      if (!blocker) {
+        setModalOpen(false);
+      }
     } catch (err: any) {
       setErrorMsg(err.message || "Failed to submit stage gate decision.");
     } finally {
@@ -303,6 +327,13 @@ export default function ApprovalGateModal({
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {/* Gate Warning (artifact blocker after recorded approval) */}
+            {gateWarning && (
+              <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs">
+                {gateWarning}
+              </div>
+            )}
 
             {/* Error Message */}
             {errorMsg && (
