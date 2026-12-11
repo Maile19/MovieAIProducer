@@ -84,7 +84,7 @@ class GeneratePreviewRequest(BaseModel):
     seed: int = Field(default=0, ge=0, le=2147483647, description="Seed for deterministic preview")
     randomize_seed: bool = Field(default=True, description="Whether to randomize seed")
     aspect_ratio: str = Field(default="16:9", description="16:9 (1024x576) or 1:1 (1024x1024)")
-    provider: str | None = Field(default=None, description="Provider: '9router', 'sd35_large_hf', 'mock', 'auto'")
+    provider: str | None = Field(default=None, description="Provider gambar: 'google_flow', 'muse_image', 'mock' (default mengikuti Settings)")
     model: str | None = Field(default=None, description="Model/combo identifier (e.g. 'gemini-3.1-flash-image')")
     enable_fallback: bool = Field(default=True, description="Enable automated failover on rate limit / quota exhaustion")
     respect_provider_override: bool = Field(
@@ -105,70 +105,37 @@ class GeneratePreviewRequest(BaseModel):
 async def list_preview_providers(
     current_user: UserModel = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """List available image generation providers, active model combos, and rate limit policies."""
+    """List available image generation providers under the strict scope."""
     settings = get_settings()
+    muse_base = settings.effective_muse_image_base_url
     return {
         "data": {
-            "default_provider": settings.image_provider_default,
+            "default_provider": settings.image_provider,
             "fallback_chain": settings.fallback_chain_list,
             "providers": [
                 {
-                    "id": "ag_gemini_flash",
-                    "name": "Antigravity / AG/Gemini 3.8 Flash",
-                    "status": "online",
-                    "default_model": "ag/gemini-3.8-flash",
-                    "endpoint": f"{settings.effective_ninerouter_base_url}/images/generations",
-                    "features": ["flash_speed", "sub_second_latency", "photorealistic_fidelity"],
-                },
-                {
-                    "id": "9router",
-                    "name": "9Router API Gateway",
-                    "status": "online",
-                    "default_model": settings.ninerouter_default_model,
-                    "combo_models": settings.ninerouter_combo_list,
-                    "endpoint": f"{settings.effective_ninerouter_base_url}/images/generations",
-                    "rate_limits": {
-                        "strategy": "multi_account_pool_failover",
-                        "default_rpm": 60,
-                        "free_tier_limits": "15 RPM / 1,500 RPD per key",
-                    },
-                    "features": ["multi_model_combos", "automatic_backoff", "cas_deduplication"],
-                },
-                {
-                    "id": "gemini-direct",
-                    "name": "Gemini API Direct (3.8 Flash & Imagen)",
-                    "status": "online",
-                    "endpoint": "https://generativelanguage.googleapis.com/v1beta",
-                    "rate_limits": {
-                        "strategy": "per_key_quota",
-                        "free_tier_limits": "Google AI Studio API Keys",
-                    },
-                    "features": ["multimodal_inline", "imagen_4", "universal_adapter"],
-                },
-                {
-                    "id": "sd35_large_hf",
-                    "name": "Stability AI SD 3.5 Large (Legacy Space)",
-                    "status": "online",
-                    "endpoint": settings.sd35_space_url,
-                    "rate_limits": {
-                        "strategy": "zerogpu_quota",
-                        "free_tier_limits": "60-90s GPU duration per rolling window",
-                    },
-                    "features": ["8B_diffusion", "35mm_film_grain", "sse_progress_stream"],
-                },
-                {
                     "id": "google_flow",
-                    "name": "Google Flow Studio (5 Akun PRO Pool)",
+                    "name": "Google Flow Studio (Pool Akun PRO)",
                     "status": "online",
                     "endpoint": "/api/flow/images/generate",
                     "features": ["google_flow_pro", "5_account_failover", "virtual_display"],
                 },
                 {
+                    "id": "muse_image",
+                    "name": "Muse Image",
+                    "status": "online" if muse_base else "unconfigured",
+                    "default_model": settings.meta_default_model or "muse-image-1.0",
+                    "endpoint": f"{muse_base}/images/generations" if muse_base else None,
+                    "configured": bool(settings.effective_muse_image_api_key),
+                    "requires_api_key": True,
+                    "features": ["text_to_image", "reference_image_edit"],
+                },
+                {
                     "id": "mock",
-                    "name": "Local Previs Engine / Offline Contingency",
+                    "name": "Local Mock Engine (Internal Testing)",
                     "status": "online",
                     "rate_limits": {"strategy": "unlimited", "rpm": "infinite"},
-                    "features": ["zero_latency", "deterministic_svg_webp", "network_resilience"],
+                    "features": ["deterministic_webp", "network_resilience"],
                 },
             ],
         }
@@ -233,8 +200,13 @@ async def generate_scene_preview(
     if normalize_provider_id(effective_provider) == "mock":
         effective_provider = "mock"
         use_universal_adapter = False
-    elif not use_universal_adapter and effective_provider == "sd35_large_hf":
-        effective_provider = "9router"
+    elif not use_universal_adapter and effective_provider not in (
+        "muse_image",
+        "mock",
+        "google_flow",
+        "google-flow",
+    ):
+        effective_provider = settings.image_provider
 
     # Load primary shot, bible, and cast character + act-mapped #State DNA before compiling prompt
     primary_shot_stmt = select(ShotModel).where(ShotModel.scene_id == scene.id).order_by(ShotModel.shot_number.asc())
@@ -445,7 +417,7 @@ async def generate_scene_preview(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=(
                     f"ZeroGPU Quota Hugging Face habis: {str(e)}. "
-                    "Silakan beralih ke provider 9Router atau masukkan HF_TOKEN PRO."
+                    "Periksa konfigurasi provider gambar di Settings (google_flow atau muse_image)."
                 ),
             )
         except RateLimitExceededError as e:
@@ -597,8 +569,13 @@ async def generate_project_concept_preview(
     if normalize_provider_id(effective_provider) == "mock":
         effective_provider = "mock"
         use_universal_adapter = False
-    elif not use_universal_adapter and effective_provider == "sd35_large_hf":
-        effective_provider = "9router"
+    elif not use_universal_adapter and effective_provider not in (
+        "muse_image",
+        "mock",
+        "google_flow",
+        "google-flow",
+    ):
+        effective_provider = settings.image_provider
 
     # Build prompt if not overridden
     prompt = payload.prompt
@@ -632,6 +609,45 @@ async def generate_project_concept_preview(
 
     width, height = _resolve_preview_resolution(payload.aspect_ratio)
     steps = payload.steps or settings.sd35_default_steps
+
+    if normalize_provider_id(effective_provider) == "google-flow":
+        active_acc_count = (
+            await session.execute(
+                select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
+            )
+        ).scalar() or 0
+        flow_job = FlowImageJobModel(
+            id=uuid.uuid4(),
+            project_id=project.id,
+            scene_id=None,
+            shot_id=None,
+            prompt=prompt,
+            aspect_ratio=payload.aspect_ratio or "16:9",
+            reference_image_paths=None,
+            status="queued",
+            retry_count=0,
+            max_retries=max(int(active_acc_count) - 1, 0),
+            failed_account_ids=[],
+            ignore_existing_preview=payload.ignore_existing_preview,
+            delete_old_file=payload.delete_old_file,
+            created_at=datetime.now(timezone.utc),
+        )
+        session.add(flow_job)
+        await session.commit()
+        await session.refresh(flow_job)
+        return {
+            "status": "queued",
+            "job_id": str(flow_job.id),
+            "provider": "google_flow",
+            "message": "Project preview generation job placed in Google Flow queue",
+            "data": {
+                "project_id": str(project.id),
+                "job_id": str(flow_job.id),
+                "provider": "google_flow",
+                "prompt": prompt,
+                "status": "queued",
+            },
+        }
 
     if use_universal_adapter:
         adapter = UniversalImageAdapter()
@@ -797,8 +813,13 @@ async def generate_shot_preview(
     if normalize_provider_id(effective_provider) == "mock":
         effective_provider = "mock"
         use_universal_adapter = False
-    elif not use_universal_adapter and effective_provider == "sd35_large_hf":
-        effective_provider = "9router"
+    elif not use_universal_adapter and effective_provider not in (
+        "muse_image",
+        "mock",
+        "google_flow",
+        "google-flow",
+    ):
+        effective_provider = settings.image_provider
 
     # Load Character + act-mapped #State DNA before compiling shot prompt
     lead_char = None

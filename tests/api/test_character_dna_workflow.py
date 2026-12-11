@@ -616,20 +616,23 @@ def test_preview_endpoint_rejects_svg_and_non_raster(client: TestClient, auth_he
     assert "SVG" in detail or "raster" in detail.lower()
 
 
-def test_ninerouter_provider_429_raises_explicit_rate_limit_error(client: TestClient, auth_headers: dict[str, str]):
-    """Verify that HTTP 429 quota exhaustion on 9Router raises explicit RateLimitExceededError and returns HTTP 429."""
+def test_muse_image_provider_429_raises_explicit_rate_limit_error(client: TestClient, auth_headers: dict[str, str]):
+    """Verify HTTP 429 quota exhaustion on Muse Image raises explicit RateLimitExceededError and returns HTTP 429."""
     import pytest
     from unittest.mock import AsyncMock
-    from backend.app.infrastructure.sd35_client import NineRouterImageProvider, RateLimitExceededError
+    from backend.app.infrastructure.sd35_client import MuseImageProvider, RateLimitExceededError
 
-    # 1. Direct provider test: 429 across all candidate models
-    provider = NineRouterImageProvider(
-        base_url="http://mock-9router:8080/v1",
-        combo_models=["gemini-3.1-flash-image"],
+    # 1. Direct provider test: single attempt, immediate RateLimitExceededError on 429
+    provider = MuseImageProvider(
+        base_url="http://mock-muse:9000/v1",
+        api_key="test-muse-key",
+        default_model="muse-image-1.0",
         storage_path=Path("./data/assets/previews"),
     )
 
     req = ImageGenerationRequest(prompt="Direct rate limit test character")
+
+    call_count = 0
 
     class Mock429Client:
         def __init__(self, *args, **kwargs):
@@ -639,6 +642,8 @@ def test_ninerouter_provider_429_raises_explicit_rate_limit_error(client: TestCl
         async def __aexit__(self, exc_type, exc_val, exc_tb):
             pass
         async def post(self, url, headers=None, json=None):
+            nonlocal call_count
+            call_count += 1
             resp = AsyncMock()
             resp.status_code = 429
             resp.text = '{"error": {"message": "You exceeded your current quota (HTTP 429)"}}'
@@ -649,10 +654,9 @@ def test_ninerouter_provider_429_raises_explicit_rate_limit_error(client: TestCl
             import anyio
             anyio.run(provider.generate, req)
 
-    err_msg = str(exc_info.value)
-    assert "429" in err_msg or "batas kuota" in err_msg
-    assert "Google Flow" in err_msg
-    assert exc_info.value.provider == "9router"
+    assert call_count == 1
+    assert "429" in str(exc_info.value)
+    assert exc_info.value.provider == "muse_image"
 
     # 2. Endpoint integration test: verify preview endpoint maps RateLimitExceededError to HTTP 429
     proj_resp = client.post(
@@ -665,8 +669,8 @@ def test_ninerouter_provider_429_raises_explicit_rate_limit_error(client: TestCl
 
     mock_rate_limited_provider = AsyncMock()
     mock_rate_limited_provider.generate.side_effect = RateLimitExceededError(
-        "Semua model gambar 9Router/Gemini sedang mencapai batas kuota (HTTP 429). Silakan pindah ke Google Flow [5 Akun PRO].",
-        provider="9router",
+        "Muse Image rate limit/quota exceeded (HTTP 429): quota habis",
+        provider="muse_image",
     )
 
     with patch("backend.app.api.v1.bible.get_image_provider", return_value=mock_rate_limited_provider):
@@ -677,7 +681,7 @@ def test_ninerouter_provider_429_raises_explicit_rate_limit_error(client: TestCl
                 "role": "PROTAGONIST",
                 "base_visual_prompt": "Test visual prompt",
                 "dna_seed": 998877,
-                "image_provider": "ag_gemini_flash",
+                "image_provider": "muse_image",
                 "target": "both",
             },
             headers=auth_headers,
@@ -686,7 +690,7 @@ def test_ninerouter_provider_429_raises_explicit_rate_limit_error(client: TestCl
     assert resp.status_code == 429, f"Expected HTTP 429 for rate limited provider, got {resp.status_code}: {resp.text}"
     err_data2 = resp.json()
     err_msg2 = err_data2.get("detail") or err_data2.get("error", {}).get("message", "")
-    assert "Google Flow" in err_msg2
+    assert "Muse Image" in err_msg2
 
 
 def test_stylized_anime_multimodal_anchoring_no_photorealism():
@@ -938,11 +942,12 @@ def test_frontend_batch_downstream_orchestrator_guardrails():
     assert "hermes" not in frontend_code.lower()
 
 
-def test_global_render_provider_overrides_stale_9router_payload(client: TestClient, auth_headers: dict[str, str]):
+def test_explicit_legacy_provider_rejected_and_global_muse_applies(client: TestClient, auth_headers: dict[str, str]):
     """
-    Verify that when Save Global Provider sets activeProviderId='google-flow' or 'gpt-2-6'
-    with applyToAllScenes=True, a stale client payload sending provider='9router' and
-    model='ag/gemini-3.8-flash' MUST NOT override the saved global provider.
+    Strict scope: an explicit legacy provider ('9router') on a new API
+    request is rejected with 422 even when a global provider is saved.
+    Omitting the provider (or sending the historically-ignored
+    'ag_gemini_flash' default) applies the saved global muse_image.
     """
     from unittest.mock import AsyncMock
     from backend.app.infrastructure.universal_image_adapter import UniversalImageResult
@@ -974,19 +979,14 @@ def test_global_render_provider_overrides_stale_9router_payload(client: TestClie
             "apiKey": "",
             "modelId": "flow-imagen-anchor-pro",
         },
-        "gpt-2-6": {
-            "baseUrl": "https://api.openai.com/v1",
-            "apiKey": "sk-proj-test-openai-key",
-            "modelId": "gpt-image-2.6",
-        },
-        "9router": {
-            "baseUrl": "http://127.0.0.1:8080/v1",
-            "apiKey": "sk-9router-test",
-            "modelId": "ag/gemini-3.8-flash",
+        "muse_image": {
+            "baseUrl": "https://api.meta.ai/v1",
+            "apiKey": "sk-muse-test-secret",
+            "modelId": "muse-image-1.0",
         },
     }
 
-    # Case A: Global provider = 'google-flow' with applyToAllScenes=True + stale '9router' payload
+    # Case A: explicit legacy provider is rejected (422) regardless of the saved global.
     put_flow = client.put(
         f"/api/v1/projects/{project_id}/render-provider",
         json={
@@ -998,44 +998,41 @@ def test_global_render_provider_overrides_stale_9router_payload(client: TestClie
     )
     assert put_flow.status_code == 200
 
-    with patch("backend.app.api.v1.bible._assert_socks5_healthy_for_flow", new_callable=AsyncMock):
-        res_flow = client.post(
-            f"/api/v1/characters/{char_id}/generate-asset",
-            json={
-                "target_type": "sheet",
-                "angle": "closeup",
-                "provider": "9router",
-                "model": "ag/gemini-3.8-flash",
-                "aspect_ratio": "3:4",
-            },
-            headers=auth_headers,
-        )
-    assert res_flow.status_code == 200
-    flow_data = res_flow.json()
-    assert flow_data["status"] == "queued"
-    assert flow_data["provider"] == "google_flow"
+    res_legacy = client.post(
+        f"/api/v1/characters/{char_id}/generate-asset",
+        json={
+            "target_type": "sheet",
+            "angle": "closeup",
+            "provider": "9router",
+            "model": "ag/gemini-3.8-flash",
+            "aspect_ratio": "3:4",
+        },
+        headers=auth_headers,
+    )
+    assert res_legacy.status_code == 422, res_legacy.text
+    assert "LEGACY_IMAGE_PROVIDER_REJECTED" in res_legacy.text
 
-    # Case B: Global provider = 'gpt-2-6' with applyToAllScenes=True + stale '9router' payload
-    put_gpt = client.put(
+    # Case B: global muse_image applies when the request omits the provider.
+    put_muse = client.put(
         f"/api/v1/projects/{project_id}/render-provider",
         json={
-            "activeProviderId": "gpt-2-6",
+            "activeProviderId": "muse_image",
             "applyToAllScenes": True,
             "configs": base_configs,
             "freePortals": [],
         },
     )
-    assert put_gpt.status_code == 200
+    assert put_muse.status_code == 200
 
     captured_requests = []
 
     async def fake_generate_image(req):
         captured_requests.append(req)
         return UniversalImageResult(
-            local_path="data/assets/previews/gpt_mock.png",
-            local_url="/api/v1/assets/previews/gpt_mock.png",
-            provider_id="gpt-2-6",
-            model_id=req.model_id or "gpt-image-2.6",
+            local_path="data/assets/previews/muse_mock.png",
+            local_url="/api/v1/assets/previews/muse_mock.png",
+            provider_id="muse_image",
+            model_id=req.model_id or "muse-image-1.0",
             width=768,
             height=1024,
             seed=req.seed,
@@ -1043,34 +1040,48 @@ def test_global_render_provider_overrides_stale_9router_payload(client: TestClie
 
     with patch("backend.app.api.v1.bible.UniversalImageAdapter") as MockAdapterCls:
         MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=fake_generate_image)
-        res_gpt = client.post(
+        res_muse = client.post(
             f"/api/v1/characters/{char_id}/generate-asset",
             json={
                 "target_type": "sheet",
                 "angle": "closeup",
-                "provider": "9router",
-                "model": "ag/gemini-3.8-flash",
                 "aspect_ratio": "3:4",
             },
             headers=auth_headers,
         )
-    assert res_gpt.status_code == 200
-    gpt_data = res_gpt.json()
-    assert gpt_data["provider"] == "gpt-2-6"
-    assert gpt_data["model"] == "gpt-image-2.6"
+    assert res_muse.status_code == 200, res_muse.text
+    muse_data = res_muse.json()
+    assert muse_data["provider"] == "muse_image"
+    assert muse_data["model"] == "muse-image-1.0"
     assert len(captured_requests) == 1
-    assert captured_requests[0].provider_id == "gpt-2-6"
-    assert captured_requests[0].model_id == "gpt-image-2.6"
-    assert captured_requests[0].api_key_override == "sk-proj-test-openai-key"
+    assert captured_requests[0].provider_id == "muse_image"
+    assert captured_requests[0].model_id == "muse-image-1.0"
+    assert captured_requests[0].api_key_override == "sk-muse-test-secret"
+
+    # Case C: the historically-ignored 'ag_gemini_flash' default still yields to the global.
+    with patch("backend.app.api.v1.bible.UniversalImageAdapter") as MockAdapterCls:
+        MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=fake_generate_image)
+        res_ignored = client.post(
+            f"/api/v1/characters/{char_id}/generate-asset",
+            json={
+                "target_type": "sheet",
+                "angle": "closeup",
+                "provider": "ag_gemini_flash",
+                "aspect_ratio": "3:4",
+            },
+            headers=auth_headers,
+        )
+    assert res_ignored.status_code == 200, res_ignored.text
+    assert res_ignored.json()["provider"] == "muse_image"
 
 
-def test_global_render_provider_overrides_stale_9router_in_all_preview_endpoints(
+def test_preview_endpoints_reject_explicit_9router_and_apply_global_muse(
     client: TestClient, auth_headers: dict[str, str]
 ):
     """
-    Verify all 3 locations in previews.py (scene preview, project concept preview, shot preview)
-    respect applyToAllScenes=True and activeProviderId='gpt-2-6' even when a stale
-    provider='9router' + model='ag/gemini-3.8-flash' payload is sent.
+    Verify all 3 previews.py locations (scene, project concept, shot) reject an
+    explicit legacy provider with 422 and apply the saved global muse_image
+    when the request selects muse_image.
     """
     from unittest.mock import AsyncMock
     from backend.app.infrastructure.universal_image_adapter import UniversalImageResult
@@ -1103,7 +1114,6 @@ def test_global_render_provider_overrides_stale_9router_in_all_preview_endpoints
             "camera_code": "#Cam 01",
             "lens_code": "#Lens 01",
             "comp_code": "#Comp 01",
-            "light_code": "#Light 01",
             "duration_seconds": 4.0,
         },
         headers=auth_headers,
@@ -1114,18 +1124,13 @@ def test_global_render_provider_overrides_stale_9router_in_all_preview_endpoints
     put_res = client.put(
         f"/api/v1/projects/{project_id}/render-provider",
         json={
-            "activeProviderId": "gpt-2-6",
+            "activeProviderId": "muse_image",
             "applyToAllScenes": True,
             "configs": {
-                "gpt-2-6": {
-                    "baseUrl": "https://api.openai.com/v1",
-                    "apiKey": "sk-proj-global-preview-key",
-                    "modelId": "gpt-image-2.6",
-                },
-                "9router": {
-                    "baseUrl": "http://127.0.0.1:8080/v1",
-                    "apiKey": "sk-9router-stale",
-                    "modelId": "ag/gemini-3.8-flash",
+                "muse_image": {
+                    "baseUrl": "https://api.meta.ai/v1",
+                    "apiKey": "sk-muse-test-secret",
+                    "modelId": "muse-image-1.0",
                 },
             },
             "freePortals": [],
@@ -1138,10 +1143,10 @@ def test_global_render_provider_overrides_stale_9router_in_all_preview_endpoints
     async def fake_generate(req):
         captured.append(req)
         return UniversalImageResult(
-            local_path="data/assets/previews/gpt_scene.png",
-            local_url="/api/v1/assets/previews/gpt_scene.png",
-            provider_id="gpt-2-6",
-            model_id=req.model_id or "gpt-image-2.6",
+            local_path="data/assets/previews/muse_scene.png",
+            local_url="/api/v1/assets/previews/muse_scene.png",
+            provider_id="muse_image",
+            model_id=req.model_id or "muse-image-1.0",
             width=1024,
             height=576,
             seed=req.seed,
@@ -1157,23 +1162,39 @@ def test_global_render_provider_overrides_stale_9router_in_all_preview_endpoints
     with patch("backend.app.api.v1.previews.UniversalImageAdapter") as MockAdapterCls:
         MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=fake_generate)
 
-        r1 = client.post(f"/api/v1/scenes/{scene_id}/generate-preview", json=stale_body, headers=auth_headers)
-        assert r1.status_code == 200
-        assert r1.json()["data"]["provider"] == "gpt-2-6"
+        for url in (
+            f"/api/v1/scenes/{scene_id}/generate-preview",
+            f"/api/v1/projects/{project_id}/generate-preview",
+            f"/api/v1/shots/{shot_id}/generate-preview",
+        ):
+            r_stale = client.post(url, json=stale_body, headers=auth_headers)
+            assert r_stale.status_code == 422, (url, r_stale.text)
+            assert "LEGACY_IMAGE_PROVIDER_REJECTED" in r_stale.text
+        assert captured == []
 
-        r2 = client.post(f"/api/v1/projects/{project_id}/generate-preview", json=stale_body, headers=auth_headers)
-        assert r2.status_code == 200
-        assert r2.json()["data"]["provider"] == "gpt-2-6"
+        muse_body = {
+            "prompt": "Cinematic wide shot inside observatory",
+            "aspect_ratio": "16:9",
+            "provider": "muse_image",
+        }
 
-        r3 = client.post(f"/api/v1/shots/{shot_id}/generate-preview", json=stale_body, headers=auth_headers)
-        assert r3.status_code == 200
-        assert r3.json()["data"]["provider"] == "gpt-2-6"
+        r1 = client.post(f"/api/v1/scenes/{scene_id}/generate-preview", json=muse_body, headers=auth_headers)
+        assert r1.status_code == 200, r1.text
+        assert r1.json()["data"]["provider"] == "muse_image"
+
+        r2 = client.post(f"/api/v1/projects/{project_id}/generate-preview", json=muse_body, headers=auth_headers)
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["data"]["provider"] == "muse_image"
+
+        r3 = client.post(f"/api/v1/shots/{shot_id}/generate-preview", json=muse_body, headers=auth_headers)
+        assert r3.status_code == 200, r3.text
+        assert r3.json()["data"]["provider"] == "muse_image"
 
     assert len(captured) == 3
     for req in captured:
-        assert req.provider_id == "gpt-2-6"
-        assert req.model_id == "gpt-image-2.6"
-        assert req.api_key_override == "sk-proj-global-preview-key"
+        assert req.provider_id == "muse_image"
+        assert req.model_id == "muse-image-1.0"
+        assert req.api_key_override == "sk-muse-test-secret"
 
 
 def test_flow_accounts_seeded_and_character_sheet_accepts_google_flow_aliases(

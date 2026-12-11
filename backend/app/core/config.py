@@ -6,6 +6,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
 
+MUSE_IMAGE_PROVIDER_ALIASES = frozenset(
+    {"muse_image", "meta_muse", "muse_image_1.0", "dev_meta", "meta_ai", "muse"}
+)
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=(_PROJECT_ROOT / ".env", ".env"),
@@ -59,20 +63,22 @@ class Settings(BaseSettings):
     sd35_space_url: str = "https://stabilityai-stable-diffusion-3-5-large.hf.space"
     preview_storage_path: Path = Path("./data/assets/previews")
 
-    # Dynamic Image Provider Switching & 9Router Configuration
-    image_provider_default: str = "9router"
-    image_fallback_chain: str = "9router,sd35_large_hf,mock"
-    ninerouter_base_url: str = "http://127.0.0.1:8080/v1"
-    ninerouter_api_key: str = "sk-3f8dbe69b93ed880-df5qur-b3936273"
-    ninerouter_default_model: str = "gemini-3.1-flash-image"
-    ninerouter_combo_models: str = "gemini-3.1-flash-image"
-    ninerouter_timeout_seconds: float = 60.0
-    ninerouter_max_retries: int = 2
+    # Image Provider Configuration (strict scope: google_flow | muse_image)
+    # ``image_provider_default`` is the env-backed active image provider;
+    # the per-project DB render-provider config overrides it in the UI flow.
+    image_provider_default: str = "google_flow"
+    image_fallback_chain: str = "muse_image,mock"
+    muse_image_timeout_seconds: float = 60.0
+    muse_image_max_retries: int = 1
 
-    # Meta Model API (dev.meta.ai) — Muse Image generation & editing
+    # Meta Model API (dev.meta.ai) — Muse Image generation & editing.
+    # ``muse_image_*`` are the canonical names; ``meta_api_*`` remain as
+    # legacy env aliases so existing .env files keep working.
     meta_api_base_url: str = "https://api.meta.ai/v1"
     meta_api_key: str = ""
     meta_default_model: str = "muse-image-1.0"
+    muse_image_base_url: str = ""
+    muse_image_api_key: str = ""
 
     # Muse Multimodal — video clip analysis for isolated training (all 23 cards)
     # Frame-sampled video understanding goes through 9router combo `muse`.
@@ -105,28 +111,33 @@ class Settings(BaseSettings):
         return project_root / self.preview_storage_path
 
     @property
-    def effective_ninerouter_base_url(self) -> str:
-        return self.ninerouter_base_url or "http://127.0.0.1:8080/v1"
+    def effective_muse_image_base_url(self) -> str:
+        return (self.muse_image_base_url or self.meta_api_base_url or "").strip().rstrip("/")
 
     @property
-    def effective_ninerouter_api_key(self) -> str:
-        return self.ninerouter_api_key or "sk-3f8dbe69b93ed880-df5qur-b3936273"
+    def effective_muse_image_api_key(self) -> str:
+        return (self.muse_image_api_key or self.meta_api_key or "").strip()
 
     @property
-    def ninerouter_combo_list(self) -> list[str]:
-        return [
-            m.strip()
-            for m in self.ninerouter_combo_models.split(",")
-            if m.strip()
-        ]
+    def image_provider(self) -> str:
+        """Canonical active image provider (``google_flow`` | ``muse_image``)."""
+        norm = (self.image_provider_default or "").strip().lower().replace("-", "_")
+        if norm in ("google_flow", "googleflow"):
+            return "google_flow"
+        if norm in MUSE_IMAGE_PROVIDER_ALIASES:
+            return "muse_image"
+        return "google_flow"
 
     @property
     def fallback_chain_list(self) -> list[str]:
-        return [
-            p.strip().lower()
-            for p in self.image_fallback_chain.split(",")
-            if p.strip()
-        ]
+        allowed = []
+        for raw in self.image_fallback_chain.split(","):
+            item = raw.strip().lower().replace("-", "_")
+            if item in ("muse_image", "meta_muse", "muse"):
+                item = "muse_image"
+            if item in ("google_flow", "muse_image", "mock") and item not in allowed:
+                allowed.append(item)
+        return allowed or ["muse_image", "mock"]
 
     # LLM Screenplay Writer Configuration
     llm_base_url: str = "http://127.0.0.1:8080/v1"

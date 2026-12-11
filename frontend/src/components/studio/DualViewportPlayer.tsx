@@ -85,16 +85,10 @@ interface DualViewportPlayerProps {
 function getProviderBadge(provider?: string | null): { label: string; className: string } | null {
   if (!provider) return null;
   const p = provider.toLowerCase();
-  if (p.includes("9router") || p.includes("gemini")) {
+  if (p.includes("muse_image") || p.includes("meta-muse") || p.includes("muse-image")) {
     return {
-      label: "9Router",
+      label: "Muse Image",
       className: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40",
-    };
-  }
-  if (p.includes("sd35") || p.includes("hf") || p.includes("huggingface")) {
-    return {
-      label: "SD3.5",
-      className: "bg-cyan-500/20 text-cyan-300 border-cyan-500/40",
     };
   }
   if (p.includes("mock") || p.includes("offline") || p.includes("local")) {

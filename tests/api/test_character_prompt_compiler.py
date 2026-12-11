@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-import json
-from types import SimpleNamespace
 import uuid
 from unittest.mock import AsyncMock, patch
 
@@ -233,32 +231,12 @@ def test_provider_2k_square_and_1k_autocap():
 
 
 @pytest.mark.anyio
-async def test_universal_adapter_9router_fallback_caps_2k_to_1k(tmp_path):
-    """If a 2048x2048 1:1 Seedream request fails over to 9Router, fallback must cap to 1024x1024."""
+async def test_universal_adapter_rejects_unsupported_providers_without_fallback(tmp_path):
+    """Strict scope: unsupported providers raise immediately; there is no cross-provider fallback."""
     adapter = UniversalImageAdapter(storage_path=tmp_path)
-    captured_sizes = []
 
-    async def fake_openai_compat(req: UniversalImageRequest, width: int, height: int):
-        captured_sizes.append((req.provider_id, width, height))
-        if req.provider_id == "seedream-5-5":
-            raise RuntimeError("Seedream transient 503")
-        return SimpleNamespace(
-            status="completed",
-            local_path=str(tmp_path / "ok.png"),
-            local_url="/api/v1/assets/previews/ok.png",
-            remote_url=None,
-            provider_id="9router",
-            model_id="ag/gemini-3.8-flash",
-            width=width,
-            height=height,
-            seed=req.seed,
-            fallback_used=False,
-            fallback_reason=None,
-            mime_type="image/png",
-        )
-
-    with patch.object(adapter, "_generate_openai_compatible", side_effect=fake_openai_compat):
-        res = await adapter.generate_image(
+    with pytest.raises(ValueError, match="tidak didukung"):
+        await adapter.generate_image(
             UniversalImageRequest(
                 provider_id="seedream-5-5",
                 prompt="test portrait",
@@ -269,9 +247,14 @@ async def test_universal_adapter_9router_fallback_caps_2k_to_1k(tmp_path):
             )
         )
 
-    assert captured_sizes[0] == ("seedream-5-5", 2048, 2048)
-    assert captured_sizes[1] == ("9router", 1024, 1024)
-    assert res.fallback_used is True
+    with pytest.raises(RuntimeError, match="Google Flow tidak dijalankan lewat adapter sinkron"):
+        await adapter.generate_image(
+            UniversalImageRequest(
+                provider_id="google_flow",
+                prompt="test portrait",
+                enable_fallback=True,
+            )
+        )
 
 
 @pytest.mark.anyio
@@ -364,18 +347,19 @@ def test_upscale_2k_prompt_compiler_and_capabilities():
     assert "Hasselblad" not in up_anime["positive_prompt"]
     assert "cel-shading" in up_anime["positive_prompt"]
 
-    # Provider 2K capability checks
-    assert supports_native_2k_upscale("seedream-5-5")[0] is True
-    assert supports_native_2k_upscale("flux", "flux-kontext-pro")[0] is True
-    assert supports_native_2k_upscale("gemini-direct", "gemini-3.1-flash-image")[0] is True
+    # Provider 2K capability checks (strict scope: no provider offers native 2K)
+    assert supports_native_2k_upscale("seedream-5-5")[0] is False
+    assert supports_native_2k_upscale("flux", "flux-kontext-pro")[0] is False
+    assert supports_native_2k_upscale("gemini-direct", "gemini-3.1-flash-image")[0] is False
     assert supports_native_2k_upscale("gemini-direct", "imagen-4.0-generate-001")[0] is False
     assert supports_native_2k_upscale("9router")[0] is False
     assert supports_native_2k_upscale("sd35_large_hf")[0] is False
     assert supports_native_2k_upscale("google-flow")[0] is False
+    assert supports_native_2k_upscale("muse_image", "muse-image-1.0")[0] is False
 
 
 def test_upscale_2k_and_revert_1k_end_to_end(client: TestClient, auth_headers: dict[str, str], tmp_path: Path):
-    """Test /upscale-asset (Card 1, Card 2, State), PIL pixel check, sheet_overrides, 1K-cap warning, and /revert-asset."""
+    """Strict scope: native 2K upscale is unavailable for google_flow/muse_image and returns structured 422; revert still works."""
     from backend.app.core.config import get_settings
 
     settings = get_settings()
@@ -403,7 +387,6 @@ def test_upscale_2k_and_revert_1k_end_to_end(client: TestClient, auth_headers: d
     assert char_resp.status_code == 201
     char_id = char_resp.json()["data"]["id"]
 
-    # Create a State
     st_resp = client.post(
         f"/api/v1/characters/{char_id}/states",
         json={
@@ -418,7 +401,6 @@ def test_upscale_2k_and_revert_1k_end_to_end(client: TestClient, auth_headers: d
     assert st_resp.status_code == 201
     state_id = st_resp.json()["data"]["id"]
 
-    # Seed 1K images on disk for Card 1, Card 2, and State
     card1_1k = storage_dir / f"test_c1_1k_{uuid.uuid4().hex[:6]}.png"
     card2_1k = storage_dir / f"test_c2_1k_{uuid.uuid4().hex[:6]}.png"
     state_1k = storage_dir / f"test_st_1k_{uuid.uuid4().hex[:6]}.png"
@@ -443,156 +425,47 @@ def test_upscale_2k_and_revert_1k_end_to_end(client: TestClient, auth_headers: d
         st.image_url = state_1k_url
         db.commit()
 
-    # Add manual sheet_override on Card 1
-    ov_resp = client.put(
-        f"/api/v1/projects/{project_id}/characters/{char_id}/sheet-overrides",
-        json={"slot_key": "closeup", "prompt_override": "CUSTOM USER CLOSEUP OVERRIDE"},
-        headers=auth_headers,
-    )
-    assert ov_resp.status_code == 200
-
-    # Without 2K provider configured, upscale returns clear 422
-    fail_resp = client.post(
-        f"/api/v1/bible/characters/{char_id}/upscale-asset",
-        json={"slot_key": "closeup"},
-        headers=auth_headers,
-    )
-    assert fail_resp.status_code == 422
-
-    # Configure 9Router active + Seedream 5.5 available -> auto-routes to Seedream 5.5
+    # Configure muse_image globally; it does not support native 2K upscale.
     put_cfg = client.put(
         f"/api/v1/projects/{project_id}/render-provider",
         json={
-            "activeProviderId": "9router",
+            "activeProviderId": "muse_image",
             "applyToAllScenes": True,
             "configs": {
-                "9router": {"baseUrl": "http://127.0.0.1:8080/v1", "apiKey": "sk-9r", "modelId": "ag/gemini-3.8-flash"},
-                "seedream-5-5": {"baseUrl": "https://ark.ap-southeast.bytepluses.com/api/v3", "apiKey": "sk-seedream-test", "modelId": "seedream-5.5"},
+                "muse_image": {"baseUrl": "https://api.meta.ai/v1", "apiKey": "sk-muse-upscale-test", "modelId": "muse-image-1.0"},
             },
             "freePortals": [],
         },
     )
-    assert put_cfg.status_code == 200
+    assert put_cfg.status_code == 200, put_cfg.text
 
-    captured_reqs = []
-
-    async def fake_upscale_generate(req: UniversalImageRequest):
-        captured_reqs.append(req)
-        out_name = f"{req.provider_id}_{uuid.uuid4().hex[:6]}{req.filename_suffix or ''}.png"
-        out_path = storage_dir / out_name
-        # Write actual target resolution PNG so PIL.Image verification reads real pixels
-        Image.new("RGB", (req.width or 2048, req.height or 2048), (200, 200, 200)).save(out_path, format="PNG")
-        return UniversalImageResult(
-            local_path=str(out_path),
-            local_url=f"/api/v1/assets/previews/{out_name}",
-            provider_id=req.provider_id,
-            model_id=req.model_id or "seedream-5.5",
-            width=req.width or 2048,
-            height=req.height or 2048,
-            is_2k=max(req.width or 2048, req.height or 2048) >= 1920,
-            seed=req.seed,
-            mime_type="image/png",
-        )
-
-    with patch("backend.app.api.v1.bible.UniversalImageAdapter") as MockAdapterCls:
-        MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=fake_upscale_generate)
-
-        # 1. Upscale Card 1 -> 2048x2048
-        r_c1 = client.post(
+    for slot_payload in ({"slot_key": "closeup"}, {"slot_key": "expression"}, {"slot_key": "state", "state_id": state_id}):
+        up_resp = client.post(
             f"/api/v1/bible/characters/{char_id}/upscale-asset",
-            json={"slot_key": "closeup"},
+            json=slot_payload,
             headers=auth_headers,
         )
-        assert r_c1.status_code == 200, r_c1.text
-        d1 = r_c1.json()
-        assert d1["is_2k"] is True
-        assert d1["resolution_width"] == 2048
-        assert d1["resolution_height"] == 2048
-        assert d1["previous_1k_url"] == card1_1k_url
-        assert "_2k_" in d1["image_url"]
-        assert d1["auto_routed_from"] == "9router"
-        assert UPSCALE_2K_LOCK_PREFIX in captured_reqs[0].prompt
-        assert "CUSTOM USER CLOSEUP OVERRIDE" in captured_reqs[0].prompt
-        assert captured_reqs[0].reference_image_paths == [str(card1_1k.resolve())]
-        assert captured_reqs[0].enable_fallback is False
+        assert up_resp.status_code == 422, (slot_payload, up_resp.text)
+        assert "UPSCALE_2K_PROVIDER_UNSUPPORTED" in up_resp.text
 
-        # 2. Upscale Card 2 -> 2048x1152
-        r_c2 = client.post(
-            f"/api/v1/bible/characters/{char_id}/upscale-asset",
-            json={"slot_key": "expression"},
-            headers=auth_headers,
-        )
-        assert r_c2.status_code == 200
-        d2 = r_c2.json()
-        assert d2["resolution_width"] == 2048
-        assert d2["resolution_height"] == 1152
-        assert d2["is_2k"] is True
-
-        # 3. Upscale Dynamic State -> 2048x2048
-        r_st = client.post(
-            f"/api/v1/bible/characters/{char_id}/upscale-asset",
-            json={"slot_key": "state", "state_id": state_id},
-            headers=auth_headers,
-        )
-        assert r_st.status_code == 200
-        dst = r_st.json()
-        assert dst["resolution_width"] == 2048
-        assert dst["resolution_height"] == 2048
-        assert dst["is_2k"] is True
-        assert dst["previous_1k_url"] == state_1k_url
-
-    # Verify downstream compile_sheet_prompt now uses Card 1's 2K URL as master reference anchor!
-    with Session(engine) as db:
-        c_updated = db.execute(select(CharacterModel).where(CharacterModel.id == uuid.UUID(char_id))).scalar_one()
-        assert c_updated.closeup_image_url == d1["image_url"]
-        compiled_front = compile_sheet_prompt(c_updated, None, None, "front")
-        assert compiled_front["ref_candidates"][0][1] == d1["image_url"]
-
-    # 4. Revert Card 1 back to 1K
-    rev_resp = client.post(
+    # Revert requires a previously recorded 1K backup (only written by a
+    # successful upscale), so it correctly rejects here with a clear error.
+    revert_resp = client.post(
         f"/api/v1/bible/characters/{char_id}/revert-asset",
         json={"slot_key": "closeup"},
         headers=auth_headers,
     )
-    assert rev_resp.status_code == 200
-    rev_data = rev_resp.json()
-    assert rev_data["image_url"] == card1_1k_url
-    assert rev_data["is_2k"] is False
-    assert rev_data["resolution_width"] == 1024
-
-    # 5. If provider returns < 1920px, server MUST NOT label it 2K (is_2k == False)
-    async def fake_sub2k_generate(req: UniversalImageRequest):
-        out_name = f"{req.provider_id}_{uuid.uuid4().hex[:6]}_sub2k.png"
-        out_path = storage_dir / out_name
-        Image.new("RGB", (1024, 1024), (190, 190, 190)).save(out_path, format="PNG")
-        return UniversalImageResult(
-            local_path=str(out_path),
-            local_url=f"/api/v1/assets/previews/{out_name}",
-            provider_id=req.provider_id,
-            model_id="seedream-5.5",
-            width=1024,
-            height=1024,
-            is_2k=False,
-            seed=req.seed,
-            mime_type="image/png",
-        )
-
-    with patch("backend.app.api.v1.bible.UniversalImageAdapter") as MockAdapterCls:
-        MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=fake_sub2k_generate)
-        r_sub = client.post(
-            f"/api/v1/bible/characters/{char_id}/upscale-asset",
-            json={"slot_key": "closeup"},
-            headers=auth_headers,
-        )
-    assert r_sub.status_code == 200
-    assert r_sub.json()["is_2k"] is False
-    assert r_sub.json()["resolution_width"] == 1024
+    assert revert_resp.status_code == 400, revert_resp.text
+    assert "previous_1k_url" in revert_resp.text or "No previous_1k_url" in revert_resp.text
 
 
-def test_upscale_2k_skips_misconfigured_seedream_and_isolates_failure(
-    client: TestClient, auth_headers: dict[str, str]
+def test_upscale_2k_rejected_under_strict_provider_scope(
+    client: TestClient, auth_headers: dict[str, str], tmp_path: Path
 ):
-    """Verify misconfigured Seedream endpoint is not auto-routed, upscale errors are concise, and DB/manifest/normal generate stay isolated."""
+    """A legacy DB row pointing at a removed cloud provider still gets a structured 422, never a silent route."""
+    import json as _json
+
+    from backend.app.api.v1.render_settings import get_db
     from backend.app.core.config import get_settings
     from backend.app.infrastructure.database.models.character import CharacterModel
     from sqlalchemy import create_engine, select
@@ -604,7 +477,7 @@ def test_upscale_2k_skips_misconfigured_seedream_and_isolates_failure(
 
     proj_resp = client.post(
         "/api/v1/projects",
-        json={"title": "Upscale Isolation Test", "target_style_code": "#Style 02"},
+        json={"title": "Upscale Strict Scope", "target_style_code": "#Style 02"},
         headers=auth_headers,
     )
     assert proj_resp.status_code == 201
@@ -613,156 +486,57 @@ def test_upscale_2k_skips_misconfigured_seedream_and_isolates_failure(
     char_resp = client.post(
         f"/api/v1/projects/{project_id}/characters",
         json={
-            "name": "Aria Vance",
+            "name": "Strict Scope Tester",
             "role": "PROTAGONIST",
-            "base_prompt": "28yo woman with dark braided hair and weathered jacket",
-            "dna_seed": 112233,
+            "base_prompt": "34yo man with short dark hair",
+            "dna_seed": 778899,
         },
         headers=auth_headers,
     )
     assert char_resp.status_code == 201
     char_id = char_resp.json()["data"]["id"]
 
-    card1_1k = storage_dir / f"iso_c1_1k_{uuid.uuid4().hex[:6]}.png"
-    Image.new("RGB", (1024, 1024), (175, 175, 175)).save(card1_1k, format="PNG")
-    card1_1k_url = f"/api/v1/assets/previews/{card1_1k.name}"
+    src_file = storage_dir / f"test_strict_src_{uuid.uuid4().hex[:6]}.png"
+    Image.new("RGB", (1024, 1024), (160, 160, 160)).save(src_file, format="PNG")
 
     engine = create_engine(f"sqlite:///{settings.database_path}")
     with Session(engine) as db:
         c = db.execute(select(CharacterModel).where(CharacterModel.id == uuid.UUID(char_id))).scalar_one()
-        c.closeup_image_url = card1_1k_url
-        c.sheet_metadata = {
-            "closeup": {
-                "image_url": card1_1k_url,
-                "width": 1024,
-                "height": 1024,
-                "resolution_width": 1024,
-                "resolution_height": 1024,
-                "is_2k": False,
-                "status": "completed",
-            }
-        }
+        c.closeup_image_url = f"/api/v1/assets/previews/{src_file.name}"
         db.commit()
 
-    # 1. Exact production scenario: gpt-2-6 active + seedream-5-5 misconfigured with aliyuncs.com
-    put_mis = client.put(
-        f"/api/v1/projects/{project_id}/render-provider",
-        json={
-            "activeProviderId": "gpt-2-6",
-            "applyToAllScenes": True,
-            "configs": {
-                "gpt-2-6": {
-                    "baseUrl": "https://api.openai.com/v1",
-                    "apiKey": "sk-proj-test",
-                    "modelId": "gpt-image-2.6",
-                },
+    # Legacy direct-DB row (pre-strict-scope) pointing at a removed provider.
+    conn = get_db()
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO project_render_settings
+        (project_id, active_provider_id, apply_to_all_scenes, provider_configs_json, free_portals_json, updated_at)
+        VALUES (?, ?, ?, ?, ?, datetime('now'))
+        """,
+        (
+            project_id,
+            "seedream-5-5",
+            1,
+            _json.dumps({
                 "seedream-5-5": {
-                    "baseUrl": "https://ws-os66oybk9aerfdmb.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
-                    "apiKey": "sk-ws-alibaba-key",
+                    "baseUrl": "https://ark.ap-southeast.bytepluses.com/api/v3",
+                    "apiKey": "sk-seedream-legacy",
                     "modelId": "seedream-5.5",
-                },
-            },
-            "freePortals": [],
-        },
+                }
+            }),
+            "[]",
+        ),
     )
-    assert put_mis.status_code == 200
+    conn.commit()
+    conn.close()
 
-    res_422 = client.post(
+    up_resp = client.post(
         f"/api/v1/bible/characters/{char_id}/upscale-asset",
         json={"slot_key": "closeup"},
         headers=auth_headers,
     )
-    assert res_422.status_code == 422
-    err_422 = res_422.json()["error"]
-    assert err_422["code"] == "UPSCALE_2K_PROVIDER_UNSUPPORTED"
-    assert "aliyuncs.com" in err_422["message"]
-
-    # 2. Valid BytePlus Seedream config where upstream raises empty ReadTimeout("") -> concise 502 + zero DB corruption
-    put_valid = client.put(
-        f"/api/v1/projects/{project_id}/render-provider",
-        json={
-            "activeProviderId": "gpt-2-6",
-            "applyToAllScenes": True,
-            "configs": {
-                "gpt-2-6": {
-                    "baseUrl": "https://api.openai.com/v1",
-                    "apiKey": "sk-proj-test",
-                    "modelId": "gpt-image-2.6",
-                },
-                "seedream-5-5": {
-                    "baseUrl": "https://ark.ap-southeast.bytepluses.com/api/v3",
-                    "apiKey": "sk-byteplus-valid",
-                    "modelId": "seedream-5.5",
-                },
-            },
-            "freePortals": [],
-        },
-    )
-    assert put_valid.status_code == 200
-
-    with patch("backend.app.api.v1.bible.UniversalImageAdapter") as MockAdapterCls:
-        MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=httpx.ReadTimeout(""))
-        res_502 = client.post(
-            f"/api/v1/bible/characters/{char_id}/upscale-asset",
-            json={"slot_key": "closeup"},
-            headers=auth_headers,
-        )
-    assert res_502.status_code == 502
-    assert "ReadTimeout" in res_502.json()["error"]["message"]
-
-    # DB & sheet_metadata for Card 1 must be 100% untouched
-    with Session(engine) as db:
-        c_after = db.execute(select(CharacterModel).where(CharacterModel.id == uuid.UUID(char_id))).scalar_one()
-        assert c_after.closeup_image_url == card1_1k_url
-        assert c_after.sheet_metadata["closeup"]["image_url"] == card1_1k_url
-        assert c_after.sheet_metadata["closeup"]["is_2k"] is False
-
-    # 3. Normal 1K generation on another card (Card 3 front) still works seamlessly
-    front_out = storage_dir / f"iso_front_1k_{uuid.uuid4().hex[:6]}.png"
-    Image.new("RGB", (1024, 1536), (170, 170, 170)).save(front_out, format="PNG")
-
-    async def fake_normal_1k(req: UniversalImageRequest):
-        return UniversalImageResult(
-            local_path=str(front_out),
-            local_url=f"/api/v1/assets/previews/{front_out.name}",
-            provider_id="gpt-2-6",
-            model_id="gpt-image-2.6-flare",
-            width=1024,
-            height=1536,
-            is_2k=False,
-            seed=req.seed,
-            mime_type="image/png",
-        )
-
-    with patch("backend.app.api.v1.bible.UniversalImageAdapter") as MockAdapterCls:
-        MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=fake_normal_1k)
-        res_front = client.post(
-            f"/api/v1/characters/{char_id}/generate-asset",
-            json={"target_type": "turnaround", "angle": "front", "aspect_ratio": "3:4"},
-            headers=auth_headers,
-        )
-    assert res_front.status_code == 200
-    assert res_front.json()["status"] == "completed"
-    assert res_front.json()["provider"] == "gpt-2-6"
-
-    # 4. Preview upscale failure leaves preview_manifest.json 100% untouched
-    token = f"iso_{uuid.uuid4().hex[:8]}"
-    temp_dir = settings.effective_preview_storage_path.parent / "temp_previews" / token
-    temp_dir.mkdir(parents=True, exist_ok=True)
-    (temp_dir / "closeup.png").write_bytes(card1_1k.read_bytes())
-    manifest_path = temp_dir / "preview_manifest.json"
-    orig_manifest = {"closeup": {"active_file": "closeup.png", "resolution_width": 1024, "resolution_height": 1024, "is_2k": False}}
-    manifest_path.write_text(json.dumps(orig_manifest), encoding="utf-8")
-
-    with patch("backend.app.api.v1.bible.UniversalImageAdapter") as MockAdapterCls:
-        MockAdapterCls.return_value.generate_image = AsyncMock(side_effect=RuntimeError("Upstream error"))
-        res_prev = client.post(
-            f"/api/v1/projects/{project_id}/characters/preview/upscale",
-            json={"preview_token": token, "slot": "closeup", "name": "Aria"},
-            headers=auth_headers,
-        )
-    assert res_prev.status_code == 502
-    assert json.loads(manifest_path.read_text(encoding="utf-8")) == orig_manifest
+    assert up_resp.status_code == 422, up_resp.text
+    assert "UPSCALE_2K_PROVIDER_UNSUPPORTED" in up_resp.text
 
 
 def test_manual_upscale_2k_kit_prompts_download_upload_and_revert(
@@ -1282,7 +1056,7 @@ def test_row2_multimodal_anchor_role_separation_and_anti_closeup_guards():
 async def test_multi_anchor_delivery_flow_and_2k_compression_providers(
     client: TestClient, auth_headers: dict[str, str], tmp_path: Path
 ):
-    """Verify Row 2 multi-anchor paths & ordering in Google Flow queue and non-dropping 2K compression in Gemini/GPT."""
+    """Verify Row 2 multi-anchor paths & ordering in Google Flow queue and non-dropping 2K compression in Muse Image edits."""
     from backend.app.core.config import get_settings
     from backend.app.infrastructure.database.models.character import CharacterModel
     from backend.app.infrastructure.database.models.flow import FlowImageJobModel
@@ -1380,39 +1154,46 @@ async def test_multi_anchor_delivery_flow_and_2k_compression_providers(
                 if slot == "back":
                     assert "swapped jacket" in job.prompt.lower()
 
-    # 2. Gemini Direct payload preserves BOTH anchors in exact order and compresses 2K Card 3 without dropping it
+    # 2. Muse Image edits payload preserves BOTH anchors and compresses 2K Card 3 without dropping it
     adapter = UniversalImageAdapter(storage_path=tmp_path)
-    captured_gemini_payloads = []
+    captured_muse_calls = []
     out_png_buf = __import__("io").BytesIO()
     Image.new("RGB", (768, 1024), (200, 200, 200)).save(out_png_buf, format="PNG")
     fake_b64_out = __import__("base64").b64encode(out_png_buf.getvalue()).decode("utf-8")
 
-    async def fake_gemini_post(url, json=None, **kwargs):
-        captured_gemini_payloads.append(json)
+    async def fake_muse_post(url, headers=None, json=None, **kwargs):
+        captured_muse_calls.append({"url": url, "headers": headers or {}, "json": json or {}})
         return httpx.Response(
             200,
-            json={"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": fake_b64_out}}]}}]},
+            json={"data": [{"b64_json": fake_b64_out}]},
         )
 
-    with patch("backend.app.infrastructure.universal_image_adapter.httpx.AsyncClient.post", side_effect=fake_gemini_post):
-        await adapter.generate_image(
+    with patch("backend.app.infrastructure.universal_image_adapter.httpx.AsyncClient.post", side_effect=fake_muse_post):
+        muse_result = await adapter.generate_image(
             UniversalImageRequest(
-                provider_id="gemini-direct",
-                model_id="gemini-3.1-flash-image",
+                provider_id="muse_image",
+                model_id="muse-image-1.0",
                 prompt="Card 5 3/4 Hero",
-                negative_prompt="close-up, headshot",
                 aspect_ratio="3:4",
                 width=768,
                 height=1024,
                 reference_image_paths=[str(c1_file.resolve()), str(c3_file.resolve())],
-                api_key_override="AIza-test",
+                base_url_override="https://api.meta.ai/v1",
+                api_key_override="sk-muse-test",
                 enable_fallback=False,
             )
         )
-    parts = captured_gemini_payloads[0]["contents"][0]["parts"]
-    assert len(parts) == 3  # 1 text + 2 inlineData images (Card 1 & compressed 2K Card 3)
-    assert "inlineData" in parts[1] and "inlineData" in parts[2]
-    assert len(__import__("base64").b64decode(parts[2]["inlineData"]["data"])) <= 1_500_000
+    assert muse_result.provider_id == "muse_image"
+    assert len(captured_muse_calls) == 1
+    muse_call = captured_muse_calls[0]
+    assert muse_call["url"] == "https://api.meta.ai/v1/images/edits"
+    assert muse_call["headers"].get("Authorization") == "Bearer sk-muse-test"
+    ref_images = muse_call["json"]["images"]
+    assert len(ref_images) == 2  # Card 1 & compressed 2K Card 3, in order
+    assert ref_images[0]["image_url"].startswith("data:image/")
+    assert ref_images[1]["image_url"].startswith("data:image/")
+    second_b64 = ref_images[1]["image_url"].split(",", 1)[1]
+    assert len(__import__("base64").b64decode(second_b64)) <= 1_500_000
 
     # 3. Flow Worker perceptual clone guard rejects re-encoded JPEG of Card 1 while allowing distinct render
     reencoded_c1 = __import__("io").BytesIO()
@@ -1462,13 +1243,13 @@ def test_downstream_batch_scope_strictly_cards_4_to_8_plus_states(
     put_cfg = client.put(
         f"/api/v1/projects/{pid}/render-provider",
         json={
-            "activeProviderId": "gpt-2-6",
+            "activeProviderId": "muse_image",
             "applyToAllScenes": True,
             "configs": {
-                "gpt-2-6": {
-                    "baseUrl": "https://api.openai.com/v1",
-                    "apiKey": "sk-proj-test",
-                    "modelId": "gpt-image-2.6",
+                "muse_image": {
+                    "baseUrl": "https://api.meta.ai/v1",
+                    "apiKey": "sk-muse-row1-test",
+                    "modelId": "muse-image-1.0",
                 }
             },
             "freePortals": [],
@@ -1481,7 +1262,7 @@ def test_downstream_batch_scope_strictly_cards_4_to_8_plus_states(
             local_path="data/assets/previews/row1_ok.png",
             local_url="/api/v1/assets/previews/row1_ok.png",
             provider_id=req.provider_id,
-            model_id=req.model_id or "gpt-image-2.6",
+            model_id=req.model_id or "muse-image-1.0",
             width=req.width or 1024,
             height=req.height or 1024,
             seed=req.seed,

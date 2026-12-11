@@ -54,9 +54,24 @@ const GLOBAL_PROVIDER_STORAGE_KEY = "movieai_global_render_provider_v2";
 
 function normalizeProviderId(providerId?: string | null): string {
   if (!providerId) return "google-flow";
-  const clean = providerId.trim();
-  if (clean === "google_flow") return "google-flow";
-  return clean;
+  const clean = providerId.trim().toLowerCase();
+  if (clean === "google_flow" || clean === "googleflow") return "google-flow";
+  if (
+    clean === "meta-muse" ||
+    clean === "meta_muse" ||
+    clean === "muse-image" ||
+    clean === "muse-image-1.0" ||
+    clean === "meta-muse-image" ||
+    clean === "dev-meta" ||
+    clean === "meta-ai"
+  ) {
+    return "muse_image";
+  }
+  // Readable remap for legacy stored/provider values.
+  if (clean === "9router" || clean === "nine_router" || clean === "ag_gemini_flash" || clean === "antigravity") {
+    return "google-flow";
+  }
+  return providerId.trim();
 }
 
 function isGoogleFlowProvider(providerId?: string | null): boolean {
@@ -89,13 +104,6 @@ function resolveProviderDisplayInfo(providerId: string, modelId?: string) {
       spec,
       label: modelId ? `${spec.name} (${modelId})` : spec.name,
       supportsVisualAnchor: spec.supportsVisualAnchor,
-    };
-  }
-  if (norm === "ag_gemini_flash") {
-    return {
-      spec: undefined,
-      label: modelId ? `AG/Gemini (${modelId})` : "AG/Gemini 3.8 Flash",
-      supportsVisualAnchor: false,
     };
   }
   return {
@@ -1834,8 +1842,6 @@ export default function CharacterMatrixTab({
         [targetKey]:
           isGoogleFlowProvider(selectedProvider)
             ? "Mengirim job ke antrean Google Flow (Visual Anchoring)..."
-            : selectedProvider === "ag_gemini_flash"
-            ? "Merender dengan AG/Gemini 3.8 Flash (Seed Locked)..."
             : `Merender gambar via ${resolveProviderDisplayInfo(selectedProvider, selectedModel).label}...`,
       }));
 
@@ -4330,7 +4336,6 @@ export default function CharacterMatrixTab({
                               : `${p.name} (${p.vendor})`}
                           </option>
                         ))}
-                        <option value="ag_gemini_flash">AG / Gemini 3.8 Flash (Legacy)</option>
                       </select>
                       {isGoogleFlowProvider(addCharImageProvider) && (
                         <div className="mt-1 flex items-center justify-between text-[10px] font-mono px-2 py-1 rounded bg-canvas border border-border">

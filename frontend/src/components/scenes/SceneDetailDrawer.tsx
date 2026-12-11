@@ -210,11 +210,11 @@ export default function SceneDetailDrawer({
   const [advisorResult, setAdvisorResult] = useState<DirectorAdvisorResult | null>(null);
   const [applyingRecId, setApplyingRecId] = useState<string | null>(null);
 
-  // Visual preview state (Dynamic Provider Switching: Google Flow Free / 9Router / Mock)
+  // Visual preview state (Strict image providers: Google Flow / Muse Image)
   const [previewUrl, setPreviewUrl] = useState<string | null>(scene?.preview_url || null);
   const [previewProvider, setPreviewProvider] = useState<string>(scene?.preview_provider || "google_flow");
-  const [selectedProvider, setSelectedProvider] = useState<"google_flow" | "9router" | "mock" | string>("google_flow");
-  const [selectedModel, setSelectedModel] = useState<string>("gemini-3.1-flash-image");
+  const [selectedProvider, setSelectedProvider] = useState<"google_flow" | "muse_image" | string>("google_flow");
+  const [selectedModel, setSelectedModel] = useState<string>("muse-image-1.0");
   const [isGeneratingPreview, setIsGeneratingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewPromptOverride, setPreviewPromptOverride] = useState("");
@@ -1069,9 +1069,9 @@ export default function SceneDetailDrawer({
             prompt: trimmedOverride,
             aspect_ratio: "16:9",
             provider: selectedProvider,
-            model: selectedProvider === "9router" ? selectedModel : undefined,
+            model: selectedProvider === "muse_image" ? selectedModel : undefined,
             respect_provider_override: true,
-            enable_fallback: true,
+            enable_fallback: false,
           });
           const jobId = res?.job_id || res?.data?.job_id;
           if (selectedProvider === "google_flow" && jobId) {
@@ -1111,9 +1111,9 @@ export default function SceneDetailDrawer({
             prompt: trimmedOverride,
             aspect_ratio: "16:9",
             provider: selectedProvider,
-            model: selectedProvider === "9router" ? selectedModel : undefined,
+            model: selectedProvider === "muse_image" ? selectedModel : undefined,
             respect_provider_override: true,
-            enable_fallback: true,
+            enable_fallback: false,
           });
           const jobId = res?.job_id || res?.data?.job_id;
           if (selectedProvider === "google_flow" && jobId) {
@@ -1182,7 +1182,7 @@ export default function SceneDetailDrawer({
                 aspect_ratio: "16:9",
                 provider: "google_flow",
                 respect_provider_override: true,
-                enable_fallback: true,
+                enable_fallback: false,
               });
               const jobId = res?.job_id || res?.data?.job_id;
               if (jobId) {
@@ -1228,9 +1228,9 @@ export default function SceneDetailDrawer({
               const res = await api.scenes.generateShotPreview(shot.id, {
                 aspect_ratio: "16:9",
                 provider: selectedProvider,
-                model: selectedProvider === "9router" ? selectedModel : undefined,
+                model: selectedProvider === "muse_image" ? selectedModel : undefined,
                 respect_provider_override: true,
-                enable_fallback: true,
+                enable_fallback: false,
               });
               if (res?.data?.preview_url) {
                 totalCompleted++;
@@ -1771,7 +1771,7 @@ export default function SceneDetailDrawer({
             <div className="flex items-center gap-1.5">
               <span className="text-[10px] uppercase font-bold text-obsidian-muted">Provider:</span>
               <div className="flex items-center gap-1">
-                {(["google_flow", "9router", "mock"] as const).map((prov) => (
+                {(["google_flow", "muse_image"] as const).map((prov) => (
                   <button
                     key={prov}
                     type="button"
@@ -1783,17 +1783,13 @@ export default function SceneDetailDrawer({
                         : "bg-panel text-obsidian-muted hover:text-obsidian-primary"
                     }`}
                   >
-                    {prov === "google_flow"
-                      ? "Google Flow (Free)"
-                      : prov === "9router"
-                      ? "9Router (Combos)"
-                      : "Local Mock"}
+                    {prov === "google_flow" ? "Google Flow (Free)" : "Muse Image"}
                   </button>
                 ))}
               </div>
             </div>
 
-            {selectedProvider === "9router" && (
+            {selectedProvider === "muse_image" && (
               <div className="flex items-center gap-1">
                 <span className="text-[10px] text-obsidian-muted">Model:</span>
                 <select
@@ -1802,10 +1798,7 @@ export default function SceneDetailDrawer({
                   onChange={(e) => setSelectedModel(e.target.value)}
                   className="px-2 py-0.5 rounded bg-panel border border-border text-obsidian-primary text-[10px] font-mono focus:outline-none focus:border-amber-500 disabled:opacity-50"
                 >
-                  <option value="gemini-3.1-flash-image">gemini-3.1-flash-image (Tier 1)</option>
-                  <option value="geminis">geminis (Multi-Model Combo)</option>
-                  <option value="Agy">Agy (Antigravity Pool)</option>
-                  <option value="ag/gemini-3.8-flash">ag/gemini-3.8-flash</option>
+                  <option value="muse-image-1.0">muse-image-1.0 (Generate &amp; Edit)</option>
                 </select>
               </div>
             )}
@@ -1942,7 +1935,7 @@ export default function SceneDetailDrawer({
                     <>
                       Engine:{" "}
                       <strong className="text-obsidian-primary">
-                        {selectedProvider === "9router" ? `9Router (${selectedModel})` : "Local Mock"}
+                        {selectedProvider === "muse_image" ? `Muse Image (${selectedModel})` : "Google Flow"}
                       </strong>
                     </>
                   )}
@@ -2031,11 +2024,7 @@ export default function SceneDetailDrawer({
                       <RefreshCw className="w-3.5 h-3.5" />
                       <span>
                         Regenerate (
-                        {selectedProvider === "google_flow"
-                          ? "Flow (Free)"
-                          : selectedProvider === "9router"
-                          ? "9Router"
-                          : "Mock"}
+                        {selectedProvider === "google_flow" ? "Flow (Free)" : "Muse Image"}
                         )
                       </span>
                     </>
@@ -2053,10 +2042,8 @@ export default function SceneDetailDrawer({
                 <p className="text-obsidian-muted text-[10px] max-w-sm">
                   Generate concept visual keyframe berbasis Hollywood camera, lighting, dan beat cerita scene ini menggunakan{" "}
                   {selectedProvider === "google_flow"
-                    ? "Google Flow (Free 6-Account Round-Robin Pool)"
-                    : selectedProvider === "9router"
-                    ? "9Router Multi-Model Combo"
-                    : "Local Mock Engine"}
+                    ? "Google Flow (Free Account Round-Robin Pool)"
+                    : "Muse Image"}
                   .
                 </p>
               </div>
@@ -2071,11 +2058,7 @@ export default function SceneDetailDrawer({
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                     <span>
                       Generating via{" "}
-                      {selectedProvider === "google_flow"
-                        ? "Google Flow"
-                        : selectedProvider === "9router"
-                        ? "9Router"
-                        : "Visual AI"}
+                      {selectedProvider === "google_flow" ? "Google Flow" : "Muse Image"}
                       ...
                     </span>
                   </>
@@ -2084,11 +2067,7 @@ export default function SceneDetailDrawer({
                     <Sparkles className="w-3.5 h-3.5" />
                     <span>
                       Generate Preview (
-                      {selectedProvider === "google_flow"
-                        ? "Google Flow Free"
-                        : selectedProvider === "9router"
-                        ? "9Router"
-                        : "Mock"}
+                      {selectedProvider === "google_flow" ? "Google Flow Free" : "Muse Image"}
                       )
                     </span>
                   </>

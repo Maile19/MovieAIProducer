@@ -14,7 +14,7 @@ from backend.app.infrastructure.sd35_client import (
     ImageGenerationRequest,
     ImageGenerationResult,
     MockImageProvider,
-    NineRouterImageProvider,
+    MuseImageProvider,
     RateLimitExceededError,
     SD35HuggingFaceProvider,
     ZeroGPUQuotaExceededError,
@@ -265,7 +265,7 @@ def test_api_generate_scene_preview_endpoints(client: TestClient, auth_headers: 
     with patch("backend.app.api.v1.previews.get_image_provider", return_value=mock_provider):
         prev_resp = client.post(
             f"/api/v1/scenes/{scene_id}/generate-preview",
-            json={"aspect_ratio": "16:9", "steps": 28},
+            json={"aspect_ratio": "16:9", "steps": 28, "provider": "mock", "respect_provider_override": True},
             headers=auth_headers,
         )
         assert prev_resp.status_code == 200
@@ -287,12 +287,12 @@ def test_api_generate_scene_preview_endpoints(client: TestClient, auth_headers: 
     with patch("backend.app.api.v1.previews.get_image_provider", return_value=mock_quota_provider):
         quota_resp = client.post(
             f"/api/v1/scenes/{scene_id}/generate-preview",
-            json={"aspect_ratio": "16:9"},
+            json={"aspect_ratio": "16:9", "provider": "mock", "respect_provider_override": True},
             headers=auth_headers,
         )
         assert quota_resp.status_code == 429
         assert "ZeroGPU Quota" in quota_resp.json()["error"]["message"]
-        assert "HF_TOKEN" in quota_resp.json()["error"]["message"]
+        assert "Settings" in quota_resp.json()["error"]["message"]
 
 
 def test_api_generate_shot_preview_and_asset_serving(client: TestClient, auth_headers: dict[str, str], tmp_path: Path):
@@ -344,7 +344,7 @@ def test_api_generate_shot_preview_and_asset_serving(client: TestClient, auth_he
     with patch("backend.app.api.v1.previews.get_image_provider", return_value=mock_p):
         shot_prev_resp = client.post(
             f"/api/v1/shots/{shot}/generate-preview",
-            json={"aspect_ratio": "16:9"},
+            json={"aspect_ratio": "16:9", "provider": "mock", "respect_provider_override": True},
             headers=auth_headers,
         )
         assert shot_prev_resp.status_code == 200
@@ -377,13 +377,13 @@ def test_api_generate_shot_preview_and_asset_serving(client: TestClient, auth_he
 
 
 @pytest.mark.anyio
-async def test_9router_provider_b64_success(tmp_path: Path):
-    """Test 9Router image provider receiving b64_json payload and saving locally."""
+async def test_muse_image_provider_b64_success(tmp_path: Path):
+    """Test Muse Image provider receiving b64_json payload and saving locally."""
     storage_dir = tmp_path / "previews"
-    provider = NineRouterImageProvider(
-        base_url="http://mock-9router:8080/v1",
-        api_key="sk-test-key",
-        default_model="gemini-3.1-flash-image",
+    provider = MuseImageProvider(
+        base_url="http://mock-muse:9000/v1",
+        api_key="test-muse-key",
+        default_model="muse-image-1.0",
         storage_path=storage_dir,
     )
 
@@ -408,9 +408,9 @@ async def test_9router_provider_b64_success(tmp_path: Path):
             pass
 
         async def post(self, url, headers=None, json=None):
-            assert "mock-9router:8080/v1/images/generations" in url
-            assert headers.get("Authorization") == "Bearer sk-test-key"
-            assert json.get("model") == "gemini-3.1-flash-image"
+            assert "mock-muse:9000/v1/images/generations" in url
+            assert headers.get("Authorization") == "Bearer test-muse-key"
+            assert json.get("model") == "muse-image-1.0"
             resp = AsyncMock()
             resp.status_code = 200
             resp.text = '{"created": 1795180000, "data": [{"b64_json": "' + b64_data + '"}]}'
@@ -421,27 +421,25 @@ async def test_9router_provider_b64_success(tmp_path: Path):
         result = await provider.generate(req)
 
     assert isinstance(result, ImageGenerationResult)
-    assert result.provider == "9router"
-    assert result.model == "gemini-3.1-flash-image"
-    assert result.local_url.startswith("/api/v1/assets/previews/9router_")
+    assert result.provider == "muse_image"
+    assert result.model == "muse-image-1.0"
+    assert result.local_url.startswith("/api/v1/assets/previews/muse_image_")
     assert Path(result.local_path).exists()
     assert Path(result.local_path).read_bytes() == mock_webp_bytes
 
 
 @pytest.mark.anyio
-async def test_9router_provider_combo_failover_on_429(tmp_path: Path):
-    """Test 9Router combo failover when primary model hits HTTP 429 quota limit."""
+async def test_muse_image_provider_429_raises_rate_limit_without_retry(tmp_path: Path):
+    """Test Muse Image provider surfaces HTTP 429 immediately (no combo retry, no fallback)."""
     storage_dir = tmp_path / "previews"
-    provider = NineRouterImageProvider(
-        base_url="http://mock-9router:8080/v1",
-        combo_models=["gemini-3.1-flash-image", "geminis", "ag/gemini-3.8-flash"],
+    provider = MuseImageProvider(
+        base_url="http://mock-muse:9000/v1",
+        api_key="test-muse-key",
+        default_model="muse-image-1.0",
         storage_path=storage_dir,
     )
 
     req = ImageGenerationRequest(prompt="Ancient Mayan temple")
-
-    mock_webp_bytes = b"RIFF\x1a\x00\x00\x00WEBPVP8 \x0e\x00\x00\x00\xb0\x01\x00\x9d\x01*\x01\x00\x01\x00\x00\x01\x08\x00\x00\x00"
-    b64_data = base64.b64encode(mock_webp_bytes).decode("utf-8")
 
     call_count = 0
 
@@ -459,70 +457,69 @@ async def test_9router_provider_combo_failover_on_429(tmp_path: Path):
             nonlocal call_count
             call_count += 1
             resp = AsyncMock()
-            if json.get("model") == "gemini-3.1-flash-image":
-                resp.status_code = 429
-                resp.text = '{"error": {"message": "You exceeded your current quota for gemini-3.1-flash-image"}}'
-            else:
-                resp.status_code = 200
-                resp.text = '{"created": 1795180000, "data": [{"b64_json": "' + b64_data + '"}]}'
-                resp.json = lambda: {"created": 1795180000, "data": [{"b64_json": b64_data}]}
+            resp.status_code = 429
+            resp.text = '{"error": {"message": "You exceeded your current quota (HTTP 429)"}}'
             return resp
 
-    with patch("httpx.AsyncClient", MockClient):
-        result = await provider.generate(req)
+    with patch("httpx.AsyncClient", MockClient), pytest.raises(RateLimitExceededError) as exc_info:
+        await provider.generate(req)
 
-    assert call_count == 2
-    assert result.provider == "9router"
-    assert result.model == "geminis"
-    assert result.rate_limit_info is not None
-    assert "gemini-3.1-flash-image" in result.rate_limit_info
+    assert call_count == 1
+    assert exc_info.value.provider == "muse_image"
+    assert "429" in str(exc_info.value)
 
 
 @pytest.mark.anyio
-async def test_dynamic_provider_router_fallback_chain(tmp_path: Path):
-    """Test DynamicImageProviderRouter falling back from 9Router to SD35 to Mock."""
-    mock_9router = AsyncMock()
-    mock_9router.generate.side_effect = RateLimitExceededError("All 9Router accounts exhausted", provider="9router")
-
-    mock_sd35 = AsyncMock()
-    mock_sd35.generate.side_effect = ZeroGPUQuotaExceededError("ZeroGPU quota exceeded")
+async def test_dynamic_provider_router_strict_scope_no_fallback(tmp_path: Path):
+    """Strict scope: a failing muse_image must surface its error, never fall back to mock."""
+    mock_muse = AsyncMock()
+    mock_muse.generate.side_effect = RateLimitExceededError("Muse quota exhausted", provider="muse_image")
 
     mock_local = MockImageProvider(storage_path=tmp_path / "previews")
 
     router = DynamicImageProviderRouter(
         providers={
-            "9router": mock_9router,
-            "sd35_large_hf": mock_sd35,
+            "muse_image": mock_muse,
             "mock": mock_local,
         },
-        default_provider="9router",
-        fallback_chain=["9router", "sd35_large_hf", "mock"],
+        default_provider="muse_image",
+        fallback_chain=["muse_image", "mock"],
     )
 
-    req = ImageGenerationRequest(prompt="Final scene cliffhanger", enable_fallback=True)
-    result = await router.generate(req)
+    req = ImageGenerationRequest(prompt="Final scene cliffhanger", provider="muse_image", enable_fallback=True)
+    with pytest.raises(RateLimitExceededError):
+        await router.generate(req)
+    mock_muse.generate.assert_awaited_once()
 
-    assert result.provider == "mock"
-    assert result.rate_limit_info is not None
-    assert result.rate_limit_info.get("fallback_triggered") is True
-    assert result.rate_limit_info.get("primary_provider") == "9router"
-    assert result.rate_limit_info.get("fallback_provider") == "mock"
+    # Explicit mock remains available for internal testing.
+    mock_res = await router.generate(ImageGenerationRequest(prompt="Final scene cliffhanger", provider="mock"))
+    assert mock_res.provider == "mock"
+
+    # Google Flow is async-only (worker queue); the sync router rejects it clearly.
+    with pytest.raises(ImageGenerationError, match="Google Flow"):
+        await router.generate(ImageGenerationRequest(prompt="x", provider="google_flow"))
+
+    # Legacy providers are rejected, never routed.
+    with pytest.raises(ImageGenerationError, match="tidak didukung"):
+        await router.generate(ImageGenerationRequest(prompt="x", provider="9router"))
 
 
 def test_api_get_preview_providers(client: TestClient, auth_headers: dict[str, str]):
-    """Test discovery endpoint GET /api/v1/previews/providers."""
+    """Test discovery endpoint GET /api/v1/previews/providers under the strict scope."""
     resp = client.get("/api/v1/previews/providers", headers=auth_headers)
     assert resp.status_code == 200
     data = resp.json()["data"]
-    assert data["default_provider"] == "9router"
-    assert "9router" in data["fallback_chain"]
-    assert "sd35_large_hf" in data["fallback_chain"]
+    assert data["default_provider"] == "google_flow"
+    assert "9router" not in data["fallback_chain"]
+    assert "muse_image" in data["fallback_chain"]
     assert "mock" in data["fallback_chain"]
 
     prov_ids = [p["id"] for p in data["providers"]]
-    assert "9router" in prov_ids
-    assert "sd35_large_hf" in prov_ids
+    assert "google_flow" in prov_ids
+    assert "muse_image" in prov_ids
     assert "mock" in prov_ids
+    assert "9router" not in prov_ids
+    assert "sd35_large_hf" not in prov_ids
 
 
 def test_resolve_preview_resolution_360p():
@@ -614,52 +611,44 @@ def test_sd35_hf_dimension_clamping_all_aspect_ratios():
 
 
 @pytest.mark.anyio
-async def test_dynamic_router_429_failover_and_thread_safety(tmp_path: Path):
-    """Verify thread-safe per-request routing and automated failover when 9Router hits 429 quota."""
-    mock_9router = AsyncMock()
-    mock_9router.generate.side_effect = RateLimitExceededError("Rate limit 429 quota hit", provider="9router")
+async def test_dynamic_router_strict_scope_and_thread_safety(tmp_path: Path):
+    """Verify per-request routing under strict scope without mutating router defaults."""
+    mock_muse = AsyncMock()
+    mock_muse.generate.side_effect = RateLimitExceededError("Muse rate limit 429 quota hit", provider="muse_image")
 
-    mock_hf = AsyncMock()
-    mock_hf.generate.side_effect = ZeroGPUQuotaExceededError("ZeroGPU quota exhausted")
-
-    mock_fallback = MockImageProvider(storage_path=tmp_path / "previews")
+    mock_local = MockImageProvider(storage_path=tmp_path / "previews")
 
     router = DynamicImageProviderRouter(
         providers={
-            "9router": mock_9router,
-            "sd35_large_hf": mock_hf,
-            "mock": mock_fallback,
+            "muse_image": mock_muse,
+            "mock": mock_local,
         },
-        default_provider="9router",
-        fallback_chain=["9router", "sd35_large_hf", "mock"],
+        default_provider="muse_image",
+        fallback_chain=["muse_image", "mock"],
     )
 
-    # Request specifies 9router with fallback enabled
     req = ImageGenerationRequest(
         prompt="Cyberpunk street in rain",
-        provider="9router",
+        provider="muse_image",
         enable_fallback=True,
     )
 
     orig_default = router.default_provider
-    res = await router.generate(req)
+    with pytest.raises(RateLimitExceededError):
+        await router.generate(req)
 
     # Thread-safety check: default_provider was not mutated on router instance
     assert router.default_provider == orig_default
-    assert res.provider == "mock"
-    assert res.rate_limit_info is not None
-    assert res.rate_limit_info.get("fallback_triggered") is True
-    assert res.rate_limit_info.get("primary_provider") == "9router"
-    assert res.rate_limit_info.get("fallback_provider") == "mock"
 
-    # With fallback disabled, RateLimitExceededError must be raised
-    req_no_fallback = ImageGenerationRequest(
-        prompt="Cyberpunk street in rain",
-        provider="9router",
-        enable_fallback=False,
-    )
-    with pytest.raises(RateLimitExceededError):
-        await router.generate(req_no_fallback)
+    # Legacy explicit provider is rejected even with fallback enabled.
+    with pytest.raises(ImageGenerationError, match="tidak didukung"):
+        await router.generate(
+            ImageGenerationRequest(prompt="Cyberpunk street in rain", provider="9router", enable_fallback=True)
+        )
+
+    # Explicit mock still resolves.
+    res = await router.generate(ImageGenerationRequest(prompt="Cyberpunk street in rain", provider="mock"))
+    assert res.provider == "mock"
 
 
 def test_project_preview_route_alias_and_sqlite_persistence(
@@ -693,7 +682,7 @@ def test_project_preview_route_alias_and_sqlite_persistence(
         # 2. Test primary route
         res1 = client.post(
             f"/api/v1/projects/{proj_id}/generate-preview",
-            json={"aspect_ratio": "16:9"},
+            json={"aspect_ratio": "16:9", "provider": "mock", "respect_provider_override": True},
             headers=auth_headers,
         )
         assert res1.status_code == 200
@@ -713,7 +702,7 @@ def test_project_preview_route_alias_and_sqlite_persistence(
         # 3. Test route alias
         res2 = client.post(
             f"/api/v1/previews/projects/{proj_id}/generate-preview",
-            json={"aspect_ratio": "9:16"},
+            json={"aspect_ratio": "9:16", "provider": "mock", "respect_provider_override": True},
             headers=auth_headers,
         )
         assert res2.status_code == 200
@@ -750,17 +739,17 @@ def test_scene_and_shot_preview_respect_provider_override_for_mock_and_flow(
         headers=auth_headers,
     ).json()["data"]["id"]
 
-    # Configure global provider to gpt-2-6 with applyToAllScenes=True
+    # Configure global provider to muse_image with applyToAllScenes=True
     put_res = client.put(
         f"/api/v1/projects/{proj}/render-provider",
         json={
-            "activeProviderId": "gpt-2-6",
+            "activeProviderId": "muse_image",
             "applyToAllScenes": True,
             "configs": {
-                "gpt-2-6": {
-                    "baseUrl": "https://api.openai.com/v1",
-                    "apiKey": "sk-proj-test-key",
-                    "modelId": "gpt-image-2.6",
+                "muse_image": {
+                    "baseUrl": "https://api.meta.ai/v1",
+                    "apiKey": "sk-muse-test-secret",
+                    "modelId": "muse-image-1.0",
                 },
             },
             "freePortals": [],
@@ -768,7 +757,7 @@ def test_scene_and_shot_preview_respect_provider_override_for_mock_and_flow(
     )
     assert put_res.status_code == 200
 
-    # 1. Explicit 'mock' with respect_provider_override=True must run MockImageProvider (not gpt-2-6 or 9router)
+    # 1. Explicit 'mock' with respect_provider_override=True must run MockImageProvider (not the muse_image global)
     mock_shot1 = client.post(
         f"/api/v1/shots/{shot1}/generate-preview",
         json={"aspect_ratio": "16:9", "provider": "mock", "respect_provider_override": True},

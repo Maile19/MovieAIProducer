@@ -133,14 +133,19 @@ def _isolated_flow_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 def _install_worker_loop_fakes(monkeypatch: pytest.MonkeyPatch, on_execute):
-    """Patch Playwright, sleep, proxy check, and 9Router spy for deterministic worker_thread_loop tests."""
-    nine_router_calls = []
+    """Patch Playwright, sleep, proxy check, and the sync-adapter spy for worker_thread_loop tests.
 
-    async def _forbidden_9router(*args, **kwargs):
-        nine_router_calls.append((args, kwargs))
-        raise AssertionError("9Router fallback must NEVER be called on Google Flow failure!")
+    The Google Flow worker loop must never call the synchronous
+    UniversalImageAdapter (no cross-provider fallback): the spy records
+    any call and fails loudly.
+    """
+    sync_adapter_calls = []
 
-    monkeypatch.setattr(uia.UniversalImageAdapter, "_execute_9router_fallback", _forbidden_9router)
+    async def _forbidden_sync_adapter(self, *args, **kwargs):
+        sync_adapter_calls.append((args, kwargs))
+        raise AssertionError("Synchronous image adapter must NEVER be called on Google Flow failure!")
+
+    monkeypatch.setattr(uia.UniversalImageAdapter, "generate_image", _forbidden_sync_adapter)
     monkeypatch.setattr(fiw, "get_effective_concurrency", lambda: 1)
     monkeypatch.setattr(fiw, "get_cached_socks5_health", lambda *a, **kw: {"healthy": True, "detail": "ok"})
     monkeypatch.setattr(fiw, "load_selectors", lambda: {"entry_url": "https://flow.google.com/"})
@@ -175,7 +180,7 @@ def _install_worker_loop_fakes(monkeypatch: pytest.MonkeyPatch, on_execute):
 
     monkeypatch.setattr(fiw, "sync_playwright", _fake_sync_playwright)
     monkeypatch.setattr(fiw, "execute_flow_generation", on_execute)
-    return nine_router_calls
+    return sync_adapter_calls
 
 
 def test_failover_account1_timeout_updates_lru_and_succeeds_on_account2(
@@ -201,13 +206,13 @@ def test_failover_account1_timeout_updates_lru_and_succeeds_on_account2(
         fiw.running = False
         return png_bytes
 
-    nine_router_calls = _install_worker_loop_fakes(monkeypatch, _fake_exec)
+    sync_adapter_calls = _install_worker_loop_fakes(monkeypatch, _fake_exec)
     monkeypatch.setattr(fiw, "running", True)
 
     fiw.worker_thread_loop(0)
 
     assert attempts == [1, 2]
-    assert nine_router_calls == []
+    assert sync_adapter_calls == []
 
     conn = fiw.get_db_connection()
     job_row = conn.execute("SELECT * FROM flow_image_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -225,7 +230,7 @@ def test_failover_account1_timeout_updates_lru_and_succeeds_on_account2(
     assert fiw.get_failed_accounts_for_job(job_id) == set()
 
 
-def test_failover_exhausts_all_5_active_accounts_without_duplicates_or_9router(
+def test_failover_exhausts_all_5_active_accounts_without_duplicates_or_sync_fallback(
     _isolated_flow_state: Path, monkeypatch: pytest.MonkeyPatch
 ):
     """Scenario 2: Consecutive failures across all 5 active accounts -> tries #1..#5 once each, then marks failed."""
@@ -242,7 +247,7 @@ def test_failover_exhausts_all_5_active_accounts_without_duplicates_or_9router(
             fiw.running = False
         raise RuntimeError(f"Timeout render pada Akun #{acc_id}")
 
-    nine_router_calls = _install_worker_loop_fakes(monkeypatch, _always_fail)
+    sync_adapter_calls = _install_worker_loop_fakes(monkeypatch, _always_fail)
     monkeypatch.setattr(fiw, "running", True)
 
     fiw.worker_thread_loop(0)
@@ -250,7 +255,7 @@ def test_failover_exhausts_all_5_active_accounts_without_duplicates_or_9router(
     assert attempts == [1, 2, 3, 4, 5]
     assert len(set(attempts)) == 5
     assert 6 not in attempts  # Akun #6 is need_relogin
-    assert nine_router_calls == []
+    assert sync_adapter_calls == []
 
     conn = fiw.get_db_connection()
     job_row = conn.execute("SELECT * FROM flow_image_jobs WHERE id = ?", (job_id,)).fetchone()
@@ -287,13 +292,13 @@ def test_permission_error_marks_account_need_relogin_and_fails_over(
         fiw.running = False
         return png_bytes
 
-    nine_router_calls = _install_worker_loop_fakes(monkeypatch, _perm_then_ok)
+    sync_adapter_calls = _install_worker_loop_fakes(monkeypatch, _perm_then_ok)
     monkeypatch.setattr(fiw, "running", True)
 
     fiw.worker_thread_loop(0)
 
     assert attempts == [3, 4]
-    assert nine_router_calls == []
+    assert sync_adapter_calls == []
 
     conn = fiw.get_db_connection()
     acc3 = conn.execute("SELECT * FROM flow_accounts WHERE id = 3").fetchone()
@@ -336,7 +341,7 @@ def test_warm_session_failure_excludes_same_job_and_requeues_for_other_account(
             fiw.running = False
         return png_bytes
 
-    nine_router_calls = _install_worker_loop_fakes(monkeypatch, _warm_fail_exec)
+    sync_adapter_calls = _install_worker_loop_fakes(monkeypatch, _warm_fail_exec)
     monkeypatch.setattr(fiw, "running", True)
 
     fiw.worker_thread_loop(0)
@@ -347,7 +352,7 @@ def test_warm_session_failure_excludes_same_job_and_requeues_for_other_account(
     assert exec_log[2][0] == job_2
     assert exec_log[2][1] != 2
     assert exec_log[2][2] is False
-    assert nine_router_calls == []
+    assert sync_adapter_calls == []
 
     # Direct verification of warm claim exclusion guard on a failed job
     conn = fiw.get_db_connection()

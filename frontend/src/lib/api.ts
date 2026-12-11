@@ -954,7 +954,7 @@ export interface AudioScriptData {
 }
 
 export interface TranspileInput {
-  provider_target: "google_flow" | "veo" | "kling" | "seedance" | "runway" | "sora" | "comfyui" | "9router" | "flux" | string;
+  provider_target: "google_flow" | "muse_image" | "veo" | "kling" | "seedance" | "runway" | "sora" | "comfyui" | "flux" | string;
   project_id?: string;
   scene_id?: string;
   shot_id?: string;
@@ -1897,7 +1897,7 @@ export const api = {
         target_type: "turnaround" | "sheet" | "state" | string;
         angle?: "front" | "side" | "three_quarter" | "back" | "tpose" | "action" | "expression" | string;
         state_id?: string;
-        provider?: "ag_gemini_flash" | "9router" | "google_flow" | string;
+        provider?: "muse_image" | "google_flow" | "mock" | string;
         model?: string;
         prompt_override?: string;
         aspect_ratio?: string;
@@ -2254,7 +2254,7 @@ export const api = {
         negative_prompt?: string;
         steps?: number;
         aspect_ratio?: string;
-        provider?: "google_flow" | "9router" | "mock" | string;
+        provider?: "google_flow" | "muse_image" | "mock" | string;
         model?: string;
         enable_fallback?: boolean;
         respect_provider_override?: boolean;
@@ -2313,7 +2313,7 @@ export const api = {
         negative_prompt?: string;
         steps?: number;
         aspect_ratio?: string;
-        provider?: "google_flow" | "9router" | "mock" | string;
+        provider?: "google_flow" | "muse_image" | "mock" | string;
         model?: string;
         enable_fallback?: boolean;
         respect_provider_override?: boolean;
@@ -2352,7 +2352,7 @@ export const api = {
         negative_prompt?: string;
         steps?: number;
         aspect_ratio?: string;
-        provider?: "9router" | "mock" | string;
+        provider?: "google_flow" | "muse_image" | "mock" | string;
         model?: string;
         enable_fallback?: boolean;
       }
@@ -2912,6 +2912,7 @@ export const api = {
       provider: string;
       model?: string;
       seed?: number;
+      job_id?: string;
       data?: any;
     }> => {
       const res = await apiRequest<{
@@ -2922,6 +2923,7 @@ export const api = {
         provider?: string;
         model?: string;
         seed?: number;
+        job_id?: string;
         data?: any;
       }>(`/projects/${projectId}/generate-preview`, {
         method: "POST",
@@ -2933,9 +2935,10 @@ export const api = {
         preview_url: data.preview_url || res?.preview_url || "",
         width: data.width || res?.width || 640,
         height: data.height || res?.height || 360,
-        provider: data.provider || res?.provider || "9router",
+        provider: data.provider || res?.provider || "google_flow",
         model: data.model || res?.model,
         seed: data.seed ?? res?.seed,
+        job_id: res?.job_id || data.job_id || res?.data?.job_id,
         data: res?.data || data,
       };
     },

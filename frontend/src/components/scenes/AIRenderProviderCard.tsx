@@ -5,7 +5,6 @@ import {
   AI_RENDER_PROVIDERS,
   DEFAULT_FREE_PORTALS,
   FreePortalItem,
-  ProviderCategory,
   UserProviderConfig,
 } from '@/config/aiProviders';
 import FreeGeneratePortals, {
@@ -28,6 +27,24 @@ interface Props {
 
 const STORAGE_KEY = 'movieai_global_render_provider_v2';
 
+/** Mask an API key before caching provider configs in localStorage. */
+function maskKeyForStorage(key: string): string {
+  const clean = (key || '').trim();
+  if (!clean) return '';
+  if (clean.includes('••••')) return clean;
+  return clean.length >= 8 ? `${clean.slice(0, 4)}••••${clean.slice(-4)}` : '••••';
+}
+
+function sanitizeConfigsForStorage(
+  configs: Record<string, UserProviderConfig>
+): Record<string, UserProviderConfig> {
+  const sanitized: Record<string, UserProviderConfig> = {};
+  for (const [pid, cfg] of Object.entries(configs)) {
+    sanitized[pid] = { ...cfg, apiKey: maskKeyForStorage(cfg.apiKey || '') };
+  }
+  return sanitized;
+}
+
 export default function AIRenderProviderCard({
   projectId,
   initialProviderId = 'google-flow',
@@ -35,7 +52,6 @@ export default function AIRenderProviderCard({
   onCheckSocks5,
   onSaveGlobalConfig,
 }: Props) {
-  const [activeTab, setActiveTab] = useState<ProviderCategory>('core');
   const [selectedId, setSelectedId] = useState<string>(initialProviderId);
   const [savedProviderId, setSavedProviderId] = useState<string>(initialProviderId);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState<boolean>(false);
@@ -118,7 +134,13 @@ export default function AIRenderProviderCard({
         const raw = localStorage.getItem(`${STORAGE_KEY}_${projectId}`);
         if (!raw || !isMounted) return;
         const parsed = JSON.parse(raw);
-        if (parsed.activeProviderId) setSelectedId(parsed.activeProviderId);
+        if (parsed.activeProviderId) {
+          setSelectedId(
+            AI_RENDER_PROVIDERS.some((p) => p.id === parsed.activeProviderId)
+              ? parsed.activeProviderId
+              : 'google-flow'
+          );
+        }
         if (typeof parsed.applyToAllScenes === 'boolean') {
           setApplyToAllScenes(parsed.applyToAllScenes);
         }
@@ -160,10 +182,7 @@ export default function AIRenderProviderCard({
     modelId: activeProvider.defaultModelId,
   };
 
-  const filteredProviders = useMemo(
-    () => AI_RENDER_PROVIDERS.filter((p) => p.category === activeTab),
-    [activeTab]
-  );
+  const filteredProviders = useMemo(() => AI_RENDER_PROVIDERS, []);
 
   const updateActiveConfig = (patch: Partial<UserProviderConfig>) => {
     setConfigs((prev) => ({
@@ -224,6 +243,26 @@ export default function AIRenderProviderCard({
   const handleSaveAll = async () => {
     setSaving(true);
     setStatusMsg('');
+
+    if (selectedId === 'muse_image') {
+      const museCfg = configs['muse_image'];
+      let urlOk = false;
+      try {
+        const parsedUrl = new URL(museCfg?.baseUrl || '');
+        urlOk = parsedUrl.protocol === 'http:' || parsedUrl.protocol === 'https:';
+      } catch {
+        urlOk = false;
+      }
+      const keyOk = Boolean((museCfg?.apiKey || '').trim());
+      if (!urlOk || !keyOk) {
+        setStatusMsg(
+          'Muse Image: Base URL http/https yang valid dan API Key wajib diisi sebelum menyimpan.'
+        );
+        setSaving(false);
+        return;
+      }
+    }
+
     const payload = {
       activeProviderId: selectedId,
       applyToAllScenes,
@@ -232,7 +271,10 @@ export default function AIRenderProviderCard({
     };
 
     try {
-      localStorage.setItem(`${STORAGE_KEY}_${projectId}`, JSON.stringify(payload));
+      localStorage.setItem(
+        `${STORAGE_KEY}_${projectId}`,
+        JSON.stringify({ ...payload, configs: sanitizeConfigsForStorage(configs) })
+      );
 
       const res = await fetch(`/api/v1/projects/${projectId}/render-provider`, {
         method: 'PUT',
@@ -270,7 +312,10 @@ export default function AIRenderProviderCard({
         configs,
         freePortals: updatedPortals,
       };
-      localStorage.setItem(`${STORAGE_KEY}_${projectId}`, JSON.stringify(payload));
+      localStorage.setItem(
+        `${STORAGE_KEY}_${projectId}`,
+        JSON.stringify({ ...payload, configs: sanitizeConfigsForStorage(configs) })
+      );
       emitFreePortalsUpdated(projectId, updatedPortals);
       await fetch(`/api/v1/projects/${projectId}/render-provider`, {
         method: 'PUT',
@@ -295,30 +340,6 @@ export default function AIRenderProviderCard({
         <span className="rounded bg-amber-500/15 px-2.5 py-0.5 text-[10px] font-semibold text-amber-400 border border-amber-500/30">
           Aktif: {activeProvider.name}
         </span>
-      </div>
-
-      {/* Category Tabs */}
-      <div className="mb-3 grid grid-cols-3 gap-1.5 rounded-lg bg-[#070a12] p-1 border border-slate-800/80">
-        {(
-          [
-            { key: 'core', label: 'Core (3)' },
-            { key: 'priority', label: 'Cloud Utama (4)' },
-            { key: 'additional', label: 'Top 10 Lain' },
-          ] as { key: ProviderCategory; label: string }[]
-        ).map((tab) => (
-          <button
-            key={tab.key}
-            type="button"
-            onClick={() => setActiveTab(tab.key)}
-            className={`rounded-md py-1.5 text-[11px] font-semibold transition ${
-              activeTab === tab.key
-                ? 'bg-amber-500/20 text-amber-300 border border-amber-500/50 shadow-sm'
-                : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
       </div>
 
       {/* Daftar Model + Link Portal di Sebelah Kanan */}

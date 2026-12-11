@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -93,14 +94,75 @@ def decrypt_key(stored_key: str) -> str:
         return ""
 
 
+LEGACY_IMAGE_PROVIDERS = frozenset(
+    {"9router", "nine_router", "ag_gemini_flash", "antigravity"}
+)
+
+_MUSE_IMAGE_ALIASES = frozenset(
+    {
+        "muse_image",
+        "meta-muse",
+        "meta_muse",
+        "muse-image",
+        "muse-image-1.0",
+        "meta-muse-image",
+        "dev-meta",
+        "meta-ai",
+    }
+)
+
+SUPPORTED_IMAGE_PROVIDERS = ("google_flow", "muse_image")
+
+
 def normalize_provider_id(provider_id: Optional[str]) -> Optional[str]:
-    """Normalize provider ID aliases (e.g. google_flow <-> google-flow) for consistent comparisons."""
+    """Normalize provider ID aliases for consistent comparisons.
+
+    Canonical forms: ``google-flow`` (Google Flow) and ``muse_image``
+    (all Muse Image aliases, including the legacy ``meta-muse`` id).
+    """
     if not provider_id:
         return None
     clean = provider_id.strip().lower()
-    if clean == "google_flow":
+    if clean in ("google_flow", "googleflow"):
         return "google-flow"
+    if clean in _MUSE_IMAGE_ALIASES:
+        return "muse_image"
     return clean
+
+
+def is_legacy_image_provider(provider_id: Optional[str]) -> bool:
+    if not provider_id:
+        return False
+    return provider_id.strip().lower() in LEGACY_IMAGE_PROVIDERS
+
+
+def remap_legacy_active_provider(provider_id: Optional[str]) -> Optional[str]:
+    """Remap a stored DB active provider to the strict scope.
+
+    Legacy ``9router``/``ag_gemini_flash`` rows become ``google-flow``
+    so existing projects keep working; Muse aliases become
+    ``muse_image``. Other values pass through normalized.
+    """
+    if not provider_id:
+        return provider_id
+    if is_legacy_image_provider(provider_id):
+        return "google-flow"
+    return normalize_provider_id(provider_id) or provider_id
+
+
+def legacy_provider_rejection(provider_id: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        detail={
+            "error_code": "LEGACY_IMAGE_PROVIDER_REJECTED",
+            "message": (
+                f"Provider gambar '{provider_id}' sudah tidak didukung. "
+                "Gunakan google_flow atau muse_image."
+            ),
+            "received_provider": provider_id,
+            "supported_providers": list(SUPPORTED_IMAGE_PROVIDERS),
+        },
+    )
 
 
 def _lookup_provider_config(
@@ -135,7 +197,7 @@ def get_project_render_config(project_id: str) -> Optional[dict]:
         except Exception:
             raw_configs = {}
 
-        active_prov = row["active_provider_id"]
+        active_prov = remap_legacy_active_provider(row["active_provider_id"])
         _, cfg = _lookup_provider_config(raw_configs, active_prov)
         cfg = cfg or {}
         stored_key = cfg.get("apiKey", "")
@@ -160,7 +222,7 @@ def resolve_effective_render_provider(
     requested_provider: Optional[str],
     requested_model: Optional[str] = None,
     ignored_override_values: tuple[Optional[str], ...] = ("default", None),
-    default_provider: str = "9router",
+    default_provider: str = "google_flow",
     default_model: Optional[str] = None,
     respect_request_provider: bool = False,
 ) -> dict[str, Any]:
@@ -168,7 +230,7 @@ def resolve_effective_render_provider(
 
     When project_render_settings has apply_to_all_scenes=True and an active_provider_id,
     the saved global provider takes precedence over stale/implicit per-request provider values
-    (e.g. a frontend sending '9router' with 'ag/gemini-3.8-flash'), unless
+    (e.g. a stale frontend sending a legacy provider/model pair), unless
     ``respect_request_provider=True`` is explicitly requested (e.g. Add Character modal selector).
     """
     render_cfg = get_project_render_config(str(project_id)) if project_id else None
@@ -179,6 +241,17 @@ def resolve_effective_render_provider(
     ignored_norms = {normalize_provider_id(v) for v in ignored_override_values if v is not None}
     req_prov_norm = normalize_provider_id(req_prov_clean)
     is_ignored_req = (req_prov_clean is None) or (req_prov_clean in ignored_override_values) or (req_prov_norm in ignored_norms)
+
+    # Explicit legacy image providers on new API requests are rejected,
+    # unless the endpoint declared them as ignored legacy defaults
+    # (e.g. bible character preview's historical ag_gemini_flash default).
+    if (
+        req_prov_clean is not None
+        and is_legacy_image_provider(req_prov_clean)
+        and req_prov_norm not in ignored_norms
+        and req_prov_clean.lower() not in {str(v).lower() for v in ignored_override_values if v is not None}
+    ):
+        raise legacy_provider_rejection(req_prov_clean)
 
     if respect_request_provider and not is_ignored_req and req_prov_clean is not None:
         if render_cfg:
@@ -319,14 +392,74 @@ def save_render_settings(project_id: str, payload: RenderSettingsPayload):
         except Exception:
             existing_configs = {}
 
-    merged_configs: Dict[str, Any] = dict(existing_configs)
-    for pid, cfg in payload.configs.items():
-        cfg_dict = cfg.model_dump()
-        input_key = cfg_dict.get("apiKey", "").strip()
+    # --- Strict-scope validation of the active image provider -------------------
+    if is_legacy_image_provider(payload.activeProviderId):
+        raise legacy_provider_rejection(payload.activeProviderId)
 
-        # Preserve existing encrypted key if user passed back a masked string
-        if "••••" in input_key and pid in existing_configs:
-            cfg_dict["apiKey"] = existing_configs[pid].get("apiKey", "")
+    canonical_active_provider = normalize_provider_id(payload.activeProviderId) or payload.activeProviderId
+    if canonical_active_provider not in ("google-flow", "muse_image"):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "error_code": "UNSUPPORTED_IMAGE_PROVIDER",
+                "message": (
+                    f"Provider gambar aktif '{payload.activeProviderId}' tidak didukung. "
+                    "Gunakan google_flow atau muse_image."
+                ),
+                "received_provider": payload.activeProviderId,
+                "supported_providers": list(SUPPORTED_IMAGE_PROVIDERS),
+            },
+        )
+
+    # Normalize incoming config keys to canonical ids (meta-muse -> muse_image).
+    incoming_configs: Dict[str, Any] = {}
+    for raw_pid, cfg in payload.configs.items():
+        canon_pid = normalize_provider_id(raw_pid) or raw_pid
+        incoming_configs[canon_pid] = cfg.model_dump()
+
+    if canonical_active_provider == "muse_image":
+        muse_cfg = incoming_configs.get("muse_image") or {}
+        _, existing_muse_cfg = _lookup_provider_config(existing_configs, "muse_image")
+        existing_muse_cfg = existing_muse_cfg or {}
+        field_errors: Dict[str, str] = {}
+        parsed = urlparse((muse_cfg.get("baseUrl") or "").strip())
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            field_errors["baseUrl"] = (
+                "Muse Image base_url wajib berupa URL http/https yang valid "
+                "(mis. https://api.meta.ai/v1)."
+            )
+        incoming_key = (muse_cfg.get("apiKey") or "").strip()
+        has_existing_key = bool((existing_muse_cfg.get("apiKey") or "").strip())
+        if has_existing_key:
+            key_ok = bool(incoming_key)  # masked preserve or a fresh key
+        else:
+            key_ok = bool(incoming_key) and "••••" not in incoming_key
+        if not key_ok:
+            field_errors["apiKey"] = (
+                "Muse Image API key wajib diisi saat provider muse_image aktif."
+            )
+        if field_errors:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail={
+                    "error_code": "MUSE_IMAGE_CONFIG_INVALID",
+                    "message": "Konfigurasi Muse Image tidak valid.",
+                    "fields": field_errors,
+                },
+            )
+
+    merged_configs: Dict[str, Any] = dict(existing_configs)
+    for pid, cfg_dict in incoming_configs.items():
+        input_key = (cfg_dict.get("apiKey") or "").strip()
+        _, existing_cfg = _lookup_provider_config(existing_configs, pid)
+        existing_cfg = existing_cfg or {}
+
+        # Preserve existing encrypted key if user passed back a masked string,
+        # or (Muse Image only) left the field empty while a stored key exists.
+        if "••••" in input_key and existing_cfg.get("apiKey"):
+            cfg_dict["apiKey"] = existing_cfg.get("apiKey", "")
+        elif not input_key and pid == "muse_image" and existing_cfg.get("apiKey"):
+            cfg_dict["apiKey"] = existing_cfg.get("apiKey", "")
         elif input_key:
             # Encrypt new API key
             cfg_dict["apiKey"] = encrypt_key(input_key)
@@ -334,8 +467,6 @@ def save_render_settings(project_id: str, payload: RenderSettingsPayload):
             cfg_dict["apiKey"] = ""
 
         merged_configs[pid] = cfg_dict
-
-    canonical_active_provider = normalize_provider_id(payload.activeProviderId) or payload.activeProviderId
 
     conn.execute(
         """
@@ -393,7 +524,8 @@ def get_render_settings(project_id: str):
     for pid, cfg in raw_configs.items():
         stored_key = cfg.get("apiKey", "")
         decrypted = decrypt_key(stored_key) if stored_key else ""
-        masked_configs[pid] = {
+        canon_pid = remap_legacy_active_provider(pid) or pid
+        masked_configs[canon_pid] = {
             **cfg,
             "apiKey": mask_key(decrypted),
         }
@@ -413,7 +545,7 @@ def get_render_settings(project_id: str):
     return {
         "configured": True,
         "projectId": row["project_id"],
-        "activeProviderId": row["active_provider_id"],
+        "activeProviderId": remap_legacy_active_provider(row["active_provider_id"]),
         "applyToAllScenes": bool(row["apply_to_all_scenes"]),
         "configs": masked_configs,
         "freePortals": free_portals,
@@ -464,7 +596,12 @@ async def generate_universal_render(project_id: str, payload: UniversalGenerateP
     ).fetchone()
     conn.close()
 
-    provider_id = payload.provider_id_override or (row["active_provider_id"] if row else "9router")
+    if payload.provider_id_override and is_legacy_image_provider(payload.provider_id_override):
+        raise legacy_provider_rejection(payload.provider_id_override)
+    raw_provider_id = payload.provider_id_override or (
+        row["active_provider_id"] if row else "google_flow"
+    )
+    provider_id = remap_legacy_active_provider(raw_provider_id) or raw_provider_id
     model_id = payload.model_id_override
     base_url = None
     decrypted_key = ""
@@ -472,7 +609,8 @@ async def generate_universal_render(project_id: str, payload: UniversalGenerateP
     if row and row["provider_configs_json"]:
         try:
             configs = json.loads(row["provider_configs_json"])
-            prov_cfg = configs.get(provider_id, {})
+            _, prov_cfg = _lookup_provider_config(configs, provider_id)
+            prov_cfg = prov_cfg or {}
             base_url = prov_cfg.get("baseUrl")
             if not model_id:
                 model_id = prov_cfg.get("modelId")
@@ -494,7 +632,7 @@ async def generate_universal_render(project_id: str, payload: UniversalGenerateP
         reference_image_paths=payload.reference_image_paths,
         base_url_override=base_url,
         api_key_override=decrypted_key,
-        enable_fallback=True,
+        enable_fallback=False,
     )
 
     try:

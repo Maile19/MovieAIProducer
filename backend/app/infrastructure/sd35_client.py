@@ -149,15 +149,35 @@ def clamp_sd35_dimensions(width: int, height: int) -> tuple[int, int]:
     return gen_width, gen_height
 
 
+MUSE_IMAGE_ALIASES = frozenset(
+    {
+        "muse_image",
+        "muse-image",
+        "meta-muse",
+        "meta_muse",
+        "muse-image-1.0",
+        "meta-muse-image",
+        "dev-meta",
+        "meta-ai",
+    }
+)
+
+
 def resolve_provider_name(name: str | None) -> str | None:
-    """Normalize provider aliases to canonical provider names."""
+    """Normalize provider aliases to canonical image provider names.
+
+    Strict image scope: only ``google_flow``, ``muse_image``, and the
+    internal ``mock`` provider are active. Legacy names such as
+    Legacy provider names are returned unchanged so callers can reject
+    them explicitly instead of silently routing to them.
+    """
     if not name:
         return None
     n = name.lower().strip()
-    if n in ("9router", "nine_router", "ag_gemini_flash", "antigravity", "gemini_flash", "ag/gemini-3.8-flash"):
-        return "9router"
-    if n in ("sd35", "sd35_large_hf", "hf", "huggingface"):
-        return "sd35_large_hf"
+    if n in MUSE_IMAGE_ALIASES:
+        return "muse_image"
+    if n in ("google_flow", "google-flow", "googleflow"):
+        return "google_flow"
     if n in ("mock", "offline", "local"):
         return "mock"
     if n in ("router", "dynamic", "auto"):
@@ -383,205 +403,182 @@ class SD35HuggingFaceProvider(ImageGenerationProvider):
         )
 
 
-class NineRouterImageProvider(ImageGenerationProvider):
-    """Client for 9Router OpenAI-compatible /v1/images/generations API with Multi-Model Combo failover."""
+class MuseImageProvider(ImageGenerationProvider):
+    """Client for the Muse Image OpenAI-compatible ``/images/generations`` API.
+
+    Used on the synchronous preview path when no per-project DB render
+    config exists. When a DB config exists, callers route through
+    ``UniversalImageAdapter._generate_meta_muse`` instead, which also
+    supports reference-image editing via ``/images/edits``. This sync
+    provider handles text-to-image only and fails loudly when its
+    ``base_url`` or ``api_key`` (Settings ``muse_image_*`` / legacy
+    ``meta_api_*``) is missing or invalid — it never falls back to
+    another provider.
+    """
 
     def __init__(
         self,
-        base_url: str = "http://127.0.0.1:8080/v1",
-        api_key: str = "sk-3f8dbe69b93ed880-df5qur-b3936273",
-        default_model: str = "gemini-3.1-flash-image",
-        combo_models: list[str] | None = None,
+        base_url: str = "",
+        api_key: str = "",
+        default_model: str = "muse-image-1.0",
         storage_path: Path = Path("./data/assets/previews"),
         public_url_prefix: str = "/api/v1/assets/previews",
         timeout_seconds: float = 60.0,
-        max_retries: int = 2,
     ):
-        self.base_url = base_url.rstrip("/")
+        self.base_url = (base_url or "").strip().rstrip("/")
         self.api_key = api_key.strip() if api_key else ""
-        self.default_model = default_model
-        # Only retain models that genuinely support binary image generation (remove text/chat models)
-        self.combo_models = combo_models or ["gemini-3.1-flash-image"]
+        self.default_model = (default_model or "muse-image-1.0").strip()
         self.storage_path = storage_path
         self.public_url_prefix = public_url_prefix.rstrip("/")
         self.timeout_seconds = timeout_seconds
-        self.max_retries = max_retries
 
     def _get_headers(self) -> dict[str, str]:
-        headers = {
+        return {
             "Content-Type": "application/json",
-            "User-Agent": "MovieAIProducer-9Router/1.0",
+            "Authorization": f"Bearer {self.api_key}",
+            "User-Agent": "MovieAIProducer-MuseImage/1.0",
         }
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        return headers
+
+    def _assert_configured(self) -> None:
+        if not self.base_url:
+            raise ImageGenerationError(
+                "Muse Image base_url belum dikonfigurasi. Isi muse_image_base_url "
+                "di Settings (mis. https://api.meta.ai/v1) atau pilih google_flow."
+            )
+        if not (
+            self.base_url.startswith("http://") or self.base_url.startswith("https://")
+        ):
+            raise ImageGenerationError(
+                f"Muse Image base_url tidak valid: '{self.base_url}'. "
+                "Gunakan URL http/https yang mengarah ke base API /v1."
+            )
+        if not self.api_key:
+            raise ImageGenerationError(
+                "Muse Image API key belum dikonfigurasi. Isi muse_image_api_key "
+                "di Settings atau pilih google_flow."
+            )
+
+    @staticmethod
+    def _raster_mime(raw: bytes) -> str | None:
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            return "image/png"
+        if raw.startswith(b"\xff\xd8\xff"):
+            return "image/jpeg"
+        if raw.startswith(b"RIFF") and len(raw) >= 12 and raw[8:12] == b"WEBP":
+            return "image/webp"
+        return None
 
     async def generate(self, request: ImageGenerationRequest) -> ImageGenerationResult:
         import base64
+
+        self._assert_configured()
         self.storage_path.mkdir(parents=True, exist_ok=True)
-        headers = self._get_headers()
-
-        candidates: list[str] = []
-        if request.model and request.model.strip():
-            candidates.append(request.model.strip())
-        for cm in self.combo_models:
-            if cm not in candidates:
-                candidates.append(cm)
-        if not candidates:
-            candidates = [self.default_model]
-
-        call_url = f"{self.base_url}/images/generations"
-        last_error: Exception | None = None
-        rate_limit_details: dict[str, Any] = {}
-        successful_model: str | None = None
-        raw_image_bytes: bytes | None = None
-        mime_type = "image/webp"
-
-        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_seconds)) as client:
-            for idx, candidate_model in enumerate(candidates):
-                logger.info("9router_attempting_model", model=candidate_model, candidate_index=idx, prompt=request.prompt[:60])
-                payload = {
-                    "model": candidate_model,
-                    "prompt": request.prompt,
-                    "n": 1,
-                    "size": f"{request.width}x{request.height}",
-                    "response_format": "b64_json",
-                }
-                if request.negative_prompt:
-                    payload["negative_prompt"] = request.negative_prompt
-                if request.seed:
-                    payload["seed"] = request.seed
-
-                try:
-                    res = await client.post(call_url, headers=headers, json=payload)
-                except Exception as net_err:
-                    logger.warning("9router_connection_error", model=candidate_model, error=str(net_err))
-                    last_error = net_err
-                    continue
-
-                if res.status_code == 429 or "quota" in res.text.lower() or "rate limit" in res.text.lower():
-                    logger.warning(
-                        "9router_rate_limited",
-                        model=candidate_model,
-                        status_code=res.status_code,
-                        error=res.text[:250],
-                    )
-                    rate_limit_details[candidate_model] = {
-                        "status_code": res.status_code,
-                        "error": res.text[:200],
-                        "model": candidate_model,
-                    }
-                    last_error = RateLimitExceededError(
-                        f"9Router rate limit/quota exceeded for model '{candidate_model}': {res.text[:200]}",
-                        provider="9router",
-                        model=candidate_model,
-                        details=rate_limit_details,
-                    )
-                    continue
-
-                if res.status_code != 200:
-                    logger.warning("9router_model_rejected", model=candidate_model, status_code=res.status_code, body=res.text[:200])
-                    last_error = ImageGenerationError(f"9Router rejected request with model '{candidate_model}' ({res.status_code}): {res.text[:200]}")
-                    continue
-
-                try:
-                    data = res.json()
-                except Exception as json_err:
-                    last_error = ImageGenerationError(f"Failed to parse 9Router JSON: {res.text[:200]}")
-                    continue
-
-                items = data.get("data") if isinstance(data, dict) else None
-                if not items or not isinstance(items, list) or len(items) == 0:
-                    last_error = ImageGenerationError(f"No image data returned from 9Router: {res.text[:200]}")
-                    continue
-
-                first_item = items[0]
-                b64 = first_item.get("b64_json")
-                remote_url = first_item.get("url")
-
-                if b64 and len(b64.strip()) > 0:
-                    try:
-                        decoded_bytes = base64.b64decode(b64)
-                        # Ensure decoded bytes are raster binary (PNG, JPEG, WebP)
-                        if decoded_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-                            mime_type = "image/png"
-                        elif decoded_bytes.startswith(b"\xff\xd8\xff"):
-                            mime_type = "image/jpeg"
-                        elif decoded_bytes.startswith(b"RIFF") and len(decoded_bytes) >= 12 and decoded_bytes[8:12] == b"WEBP":
-                            mime_type = "image/webp"
-                        else:
-                            logger.warning("9router_non_raster_bytes_returned", model=candidate_model)
-                            last_error = ImageGenerationError(f"Model '{candidate_model}' returned non-raster binary data.")
-                            continue
-
-                        raw_image_bytes = decoded_bytes
-                        successful_model = candidate_model
-                        break
-                    except Exception as b64_err:
-                        logger.warning("9router_b64_decode_failed", error=str(b64_err))
-                        last_error = ImageGenerationError(f"Failed to decode base64 image: {str(b64_err)}")
-                        continue
-
-                elif remote_url and remote_url.startswith("http"):
-                    try:
-                        img_res = await client.get(remote_url)
-                        if img_res.status_code == 200:
-                            content = img_res.content
-                            if content.startswith(b"\x89PNG\r\n\x1a\n"):
-                                mime_type = "image/png"
-                            elif content.startswith(b"\xff\xd8\xff"):
-                                mime_type = "image/jpeg"
-                            elif content.startswith(b"RIFF") and len(content) >= 12 and content[8:12] == b"WEBP":
-                                mime_type = "image/webp"
-                            else:
-                                logger.warning("9router_downloaded_non_raster", model=candidate_model)
-                                last_error = ImageGenerationError(f"Downloaded asset from '{candidate_model}' is not a valid raster image.")
-                                continue
-
-                            raw_image_bytes = content
-                            successful_model = candidate_model
-                            break
-                        else:
-                            last_error = ImageGenerationError(f"Failed to fetch remote image from {remote_url}: HTTP {img_res.status_code}")
-                            continue
-                    except Exception as dl_err:
-                        logger.warning("9router_image_download_failed", url=remote_url, error=str(dl_err))
-                        last_error = ImageGenerationError(f"Failed to download image from {remote_url}: {str(dl_err)}")
-                        continue
-
-                else:
-                    logger.warning("9router_missing_binary_image_payload", model=candidate_model)
-                    last_error = ImageGenerationError(
-                        f"Model '{candidate_model}' did not return binary image data (b64_json or url)."
-                    )
-                    continue
-
-        if raw_image_bytes is None:
-            if rate_limit_details or isinstance(last_error, RateLimitExceededError):
-                raise RateLimitExceededError(
-                    "Semua model gambar 9Router/Gemini sedang mencapai batas kuota (HTTP 429). Silakan pindah ke Google Flow [5 Akun PRO].",
-                    provider="9router",
-                    model=candidates[0] if candidates else self.default_model,
-                    details=rate_limit_details,
-                )
-            raise ImageGenerationError(
-                f"9Router failed across all candidate combo models ({', '.join(candidates)}): {str(last_error)}"
+        if request.reference_image_paths:
+            logger.warning(
+                "muse_image_sync_reference_ignored",
+                reference_count=len(request.reference_image_paths),
+                detail="Sync Muse path is text-to-image only; reference edits run via UniversalImageAdapter.",
             )
+
+        model_id = (request.model or "").strip() or self.default_model
+        call_url = f"{self.base_url}/images/generations"
+        payload: dict[str, Any] = {
+            "model": model_id,
+            "prompt": request.prompt,
+            "n": 1,
+            "size": f"{request.width}x{request.height}",
+            "response_format": "b64_json",
+        }
+        if request.negative_prompt:
+            payload["negative_prompt"] = request.negative_prompt
+        if request.seed:
+            payload["seed"] = request.seed
+
+        logger.info("muse_image_attempting", model=model_id, prompt=request.prompt[:60])
+        async with httpx.AsyncClient(timeout=httpx.Timeout(self.timeout_seconds)) as client:
+            try:
+                res = await client.post(call_url, headers=self._get_headers(), json=payload)
+            except Exception as net_err:
+                logger.warning("muse_image_connection_error", model=model_id, error=str(net_err))
+                raise ImageGenerationError(
+                    f"Muse Image connection failed for model '{model_id}': {net_err}"
+                ) from net_err
+
+            if res.status_code in (401, 403):
+                raise ImageGenerationError(
+                    f"Muse Image auth failed ({res.status_code}): {res.text[:200]}"
+                )
+            if res.status_code == 429 or "quota" in res.text.lower() or "rate limit" in res.text.lower():
+                raise RateLimitExceededError(
+                    f"Muse Image rate limit/quota exceeded for model '{model_id}': {res.text[:200]}",
+                    provider="muse_image",
+                    model=model_id,
+                    details={"status_code": res.status_code, "error": res.text[:200]},
+                )
+            if res.status_code != 200:
+                raise ImageGenerationError(
+                    f"Muse Image rejected request with model '{model_id}' ({res.status_code}): {res.text[:200]}"
+                )
+
+            try:
+                data = res.json()
+            except Exception as json_err:
+                raise ImageGenerationError(
+                    f"Failed to parse Muse Image JSON: {res.text[:200]}"
+                ) from json_err
+
+            items = data.get("data") if isinstance(data, dict) else None
+            if not items or not isinstance(items, list) or len(items) == 0:
+                raise ImageGenerationError(f"No image data returned from Muse Image: {res.text[:200]}")
+
+            first_item = items[0]
+            b64 = first_item.get("b64_json") if isinstance(first_item, dict) else None
+            remote_url = first_item.get("url") if isinstance(first_item, dict) else None
+
+            raw_image_bytes: bytes | None = None
+            mime_type = "image/png"
+            if b64 and str(b64).strip():
+                try:
+                    decoded_bytes = base64.b64decode(b64)
+                except Exception as b64_err:
+                    raise ImageGenerationError(f"Failed to decode Muse Image base64: {b64_err}") from b64_err
+                detected = self._raster_mime(decoded_bytes)
+                if detected is None:
+                    raise ImageGenerationError(f"Model '{model_id}' returned non-raster binary data.")
+                mime_type = detected
+                raw_image_bytes = decoded_bytes
+            elif remote_url and str(remote_url).startswith("http"):
+                try:
+                    img_res = await client.get(remote_url)
+                except Exception as dl_err:
+                    raise ImageGenerationError(
+                        f"Failed to download image from {remote_url}: {dl_err}"
+                    ) from dl_err
+                if img_res.status_code != 200:
+                    raise ImageGenerationError(
+                        f"Failed to fetch remote image from {remote_url}: HTTP {img_res.status_code}"
+                    )
+                detected = self._raster_mime(img_res.content)
+                if detected is None:
+                    raise ImageGenerationError(
+                        f"Downloaded asset from '{model_id}' is not a valid raster image."
+                    )
+                mime_type = detected
+                raw_image_bytes = img_res.content
+            else:
+                raise ImageGenerationError(
+                    f"Model '{model_id}' did not return binary image data (b64_json or url)."
+                )
 
         sha256 = hashlib.sha256(raw_image_bytes).hexdigest()
         file_size = len(raw_image_bytes)
         ext = "png" if "png" in mime_type else "webp" if "webp" in mime_type else "jpg" if "jpeg" in mime_type else "png"
-        file_id = f"9router_{uuid.uuid4().hex[:12]}_{sha256[:8]}.{ext}"
+        file_id = f"muse_image_{uuid.uuid4().hex[:12]}_{sha256[:8]}.{ext}"
         target_path = self.storage_path / file_id
         target_path.write_bytes(raw_image_bytes)
 
         local_url = f"{self.public_url_prefix}/{file_id}"
-        logger.info(
-            "9router_image_generated",
-            model=successful_model,
-            local_path=str(target_path),
-            size=file_size,
-        )
+        logger.info("muse_image_generated", model=model_id, local_path=str(target_path), size=file_size)
 
         return ImageGenerationResult(
             local_path=str(target_path),
@@ -594,11 +591,10 @@ class NineRouterImageProvider(ImageGenerationProvider):
             file_size_bytes=file_size,
             mime_type=mime_type,
             sha256_checksum=sha256,
-            provider="9router",
-            model=successful_model,
-            rate_limit_info=rate_limit_details if rate_limit_details else None,
+            provider="muse_image",
+            model=model_id,
+            rate_limit_info=None,
         )
-
 
 class MockImageProvider(ImageGenerationProvider):
     """Deterministic local mock provider for tests, CI, and zero-downtime offline fallback."""
@@ -638,72 +634,50 @@ class MockImageProvider(ImageGenerationProvider):
 
 
 class DynamicImageProviderRouter(ImageGenerationProvider):
-    """Intelligent router orchestrating dynamic provider switching, combo mapping, and tier fallbacks."""
+    """Strict-scope router: executes exactly one approved provider.
+
+    Approved synchronous providers are ``muse_image`` and the internal
+    ``mock``. ``google_flow`` is executed asynchronously through the
+    Google Flow worker queue at the API layer, so reaching this router
+    with ``google_flow`` is a structured error. There is deliberately
+    no cross-provider fallback: a failed primary provider surfaces its
+    error instead of silently generating through another provider.
+    """
 
     def __init__(
         self,
         providers: dict[str, ImageGenerationProvider],
-        default_provider: str = "9router",
+        default_provider: str = "google_flow",
         fallback_chain: list[str] | None = None,
     ):
         self.providers = providers
         self.default_provider = default_provider
-        self.fallback_chain = fallback_chain or ["9router", "sd35_large_hf", "mock"]
+        # Accepted for signature compatibility; strict scope disables
+        # cross-provider fallback regardless of this value.
+        self.fallback_chain = fallback_chain or []
 
     async def generate(self, request: ImageGenerationRequest) -> ImageGenerationResult:
         req_provider_raw = request.provider or self.default_provider
-        req_provider = resolve_provider_name(req_provider_raw) or (req_provider_raw.lower().strip() if req_provider_raw else self.default_provider)
-        primary_provider = self.providers.get(req_provider)
+        req_provider = resolve_provider_name(req_provider_raw) or (
+            req_provider_raw.lower().strip() if req_provider_raw else self.default_provider
+        )
 
-        execution_order: list[tuple[str, ImageGenerationProvider]] = []
-        if primary_provider:
-            execution_order.append((req_provider, primary_provider))
-        else:
-            def_prov_key = resolve_provider_name(self.default_provider) or self.default_provider
-            def_prov = self.providers.get(def_prov_key)
-            if def_prov:
-                execution_order.append((def_prov_key, def_prov))
+        if req_provider == "google_flow":
+            raise ImageGenerationError(
+                "Google Flow tidak dijalankan pada jalur sinkron. Kirim job melalui "
+                "antrean worker Google Flow (POST /api/flow/images/generate) "
+                "atau pilih muse_image di Settings."
+            )
 
-        if request.enable_fallback:
-            for fallback_name in self.fallback_chain:
-                fb_norm = resolve_provider_name(fallback_name) or fallback_name.lower().strip()
-                if fb_norm in self.providers and not any(p[0] == fb_norm for p in execution_order):
-                    execution_order.append((fb_norm, self.providers[fb_norm]))
+        provider = self.providers.get(req_provider) if req_provider else None
+        if provider is None:
+            raise ImageGenerationError(
+                f"Provider gambar '{req_provider_raw}' tidak didukung. "
+                "Gunakan google_flow atau muse_image."
+            )
 
-        if not execution_order:
-            raise ImageGenerationError(f"No configured image providers available for request: '{req_provider}'")
-
-        last_err: Exception | None = None
-        attempted: list[str] = []
-
-        for p_name, prov in execution_order:
-            attempted.append(p_name)
-            logger.info("router_executing_provider", provider=p_name, prompt=request.prompt[:50])
-            try:
-                result = await prov.generate(request)
-                if len(attempted) > 1:
-                    result.rate_limit_info = {
-                        "fallback_triggered": True,
-                        "primary_provider": req_provider,
-                        "fallback_provider": p_name,
-                        "attempted_chain": attempted,
-                        "primary_error": str(last_err),
-                    }
-                return result
-            except (ZeroGPUQuotaExceededError, RateLimitExceededError, ImageGenerationError, Exception) as err:
-                logger.warning(
-                    "provider_execution_failed",
-                    provider=p_name,
-                    error=str(err),
-                    fallback_available=len(attempted) < len(execution_order),
-                )
-                last_err = err
-                if not request.enable_fallback:
-                    raise
-
-        if last_err:
-            raise last_err
-        raise ImageGenerationError(f"All configured providers failed: {', '.join(attempted)}")
+        logger.info("router_executing_provider", provider=req_provider, prompt=request.prompt[:50])
+        return await provider.generate(request)
 
 
 def get_image_provider(
@@ -714,30 +688,26 @@ def get_image_provider(
     storage_path: Path | None = None,
     public_url_prefix: str | None = None,
 ) -> ImageGenerationProvider:
-    """Factory creating configured ImageGenerationProvider (Dynamic Router or specific provider)."""
-    from backend.app.core.config import get_settings
-    settings = get_settings()
+    """Factory creating the strict-scope image provider (muse_image/mock/router).
 
+    ``space_url``, ``token``, and ``default_steps`` are accepted for
+    backwards-compatible call sites but no longer select a provider:
+    SD3.5 and every other legacy cloud provider were removed from the
+    active image path.
+    """
+    from backend.app.core.config import get_settings
+
+    settings = get_settings()
     effective_storage = storage_path or settings.effective_preview_storage_path
     effective_prefix = public_url_prefix or "/api/v1/assets/previews"
 
-    hf_provider = SD35HuggingFaceProvider(
-        space_url=space_url or settings.sd35_space_url,
-        token=token if token is not None else settings.hf_token,
-        default_steps=default_steps or settings.sd35_default_steps,
+    muse_provider = MuseImageProvider(
+        base_url=settings.effective_muse_image_base_url,
+        api_key=settings.effective_muse_image_api_key,
+        default_model=settings.meta_default_model or "muse-image-1.0",
         storage_path=effective_storage,
         public_url_prefix=effective_prefix,
-    )
-
-    nine_router_provider = NineRouterImageProvider(
-        base_url=settings.effective_ninerouter_base_url,
-        api_key=settings.effective_ninerouter_api_key,
-        default_model=settings.ninerouter_default_model,
-        combo_models=settings.ninerouter_combo_list,
-        storage_path=effective_storage,
-        public_url_prefix=effective_prefix,
-        timeout_seconds=settings.ninerouter_timeout_seconds,
-        max_retries=settings.ninerouter_max_retries,
+        timeout_seconds=settings.muse_image_timeout_seconds,
     )
 
     mock_provider = MockImageProvider(
@@ -747,25 +717,24 @@ def get_image_provider(
 
     router = DynamicImageProviderRouter(
         providers={
-            "9router": nine_router_provider,
-            "sd35_large_hf": hf_provider,
+            "muse_image": muse_provider,
             "mock": mock_provider,
         },
-        default_provider=settings.image_provider_default,
+        default_provider=settings.image_provider,
         fallback_chain=settings.fallback_chain_list,
     )
 
     if provider_type:
-        pt = provider_type.lower().strip()
-        if pt in ("9router", "nine_router"):
-            return nine_router_provider
-        elif pt in ("ag_gemini_flash", "antigravity", "gemini_flash", "ag/gemini-3.8-flash"):
-            return nine_router_provider
-        elif pt in ("sd35", "sd35_large_hf", "hf", "huggingface"):
-            return hf_provider
-        elif pt in ("mock", "offline"):
+        pt = resolve_provider_name(provider_type) or provider_type.lower().strip()
+        if pt == "muse_image":
+            return muse_provider
+        elif pt == "mock":
             return mock_provider
-        elif pt in ("router", "dynamic", "auto"):
+        elif pt in ("google_flow", "router", "dynamic", "auto"):
             return router
+        raise ImageGenerationError(
+            f"Provider gambar '{provider_type}' tidak didukung. "
+            "Gunakan google_flow atau muse_image."
+        )
 
     return router

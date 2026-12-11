@@ -58,6 +58,7 @@ from backend.app.domain.screenwriter import (
     get_style_family,
     sanitize_negative_prompts_for_style,
 )
+from backend.app.core.config import get_settings
 from backend.app.services.character_bank_sync import sync_character_to_bank_async
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, check_socks5_health, get_cached_socks5_health
 from backend.app.infrastructure.database.models.flow import FlowAccountModel, FlowImageJobModel, FlowSettingModel
@@ -215,7 +216,7 @@ class CharacterPreviewRequest(BaseModel):
     role: str = Field(default="PROTAGONIST")
     base_visual_prompt: str = Field(description="Base visual prompt")
     dna_seed: int | None = Field(default=None)
-    image_provider: str = Field(default="ag_gemini_flash", description="Image provider: 'ag_gemini_flash', 'google_flow', '9router', 'sd35_large_hf', 'mock'")
+    image_provider: str = Field(default="google_flow", description="Image provider: 'google_flow', 'muse_image', 'mock'")
     model: str | None = None
     target: str = Field(default="closeup", description="'closeup', 'expression', 'front', 'both', or 'all'")
     aspect_ratio: str | None = Field(default=None, description="Aspect ratio override, e.g. '3:4', '16:9', '1:1'")
@@ -4300,7 +4301,7 @@ class CharacterAssetGenerateRequest(BaseModel):
         description="'closeup', 'front', 'side', 'three_quarter', 'back', 'tpose', 'action', 'expression'",
     )
     state_id: str | None = Field(default=None, description="State ID if target_type is 'state'")
-    provider: str | None = Field(default=None, description="'gemini-direct', '9router', 'google-flow', 'qwen-image-3', etc.")
+    provider: str | None = Field(default=None, description="'google_flow', 'muse_image', 'mock' (default mengikuti Settings)")
     model: str | None = Field(default=None, description="Model identifier")
     prompt_override: str | None = Field(default=None, description="Optional custom prompt")
     aspect_ratio: str | None = Field(default=None, description="Aspect ratio ('3:4', '16:9', '1:1')")
@@ -4447,8 +4448,8 @@ async def generate_character_asset(
         requested_provider=payload.provider,
         requested_model=payload.model,
         ignored_override_values=("ag_gemini_flash", "default", None),
-        default_provider="9router",
-        default_model="ag/gemini-3.8-flash",
+        default_provider=get_settings().image_provider_default,
+        default_model=None,
     )
     prov = resolved_render["provider_id"]
     model_to_use = resolved_render["model_id"]
@@ -4522,7 +4523,7 @@ async def generate_character_asset(
             reference_image_paths=valid_ref_paths,
             base_url_override=base_url_to_use,
             api_key_override=api_key_to_use,
-            enable_fallback=True,
+            enable_fallback=False,
         )
         try:
             gen_res = await adapter.generate_image(req)
@@ -4536,7 +4537,7 @@ async def generate_character_asset(
         res_model = gen_res.model_id or model_to_use
     else:
         model_to_use = payload.model or (
-            "ag/gemini-3.8-flash" if prov in ("ag_gemini_flash", "antigravity") else None
+            "muse-image-1.0" if normalize_provider_id(prov) == "muse_image" else None
         )
         provider_inst = get_image_provider(prov)
         req = ImageGenerationRequest(
@@ -4546,9 +4547,9 @@ async def generate_character_asset(
             randomize_seed=False,
             width=width,
             height=height,
-            provider="9router" if prov in ("ag_gemini_flash", "antigravity") else prov,
+            provider="muse_image" if normalize_provider_id(prov) == "muse_image" else prov,
             model=model_to_use,
-            enable_fallback=True,
+            enable_fallback=False,
             reference_image_paths=valid_ref_paths,
         )
         try:
@@ -5116,8 +5117,8 @@ async def generate_character_preview(
         requested_provider=payload.image_provider,
         requested_model=payload.model,
         ignored_override_values=("ag_gemini_flash", "default", None),
-        default_provider="9router",
-        default_model="gemini-3.1-flash-image",
+        default_provider=get_settings().image_provider_default,
+        default_model=None,
         respect_request_provider=payload.respect_provider_override,
     )
     prov = resolved_render["provider_id"]
@@ -5150,7 +5151,7 @@ async def generate_character_preview(
                 reference_image_paths=ref_paths_val,
                 base_url_override=resolved_base_url,
                 api_key_override=resolved_api_key,
-                enable_fallback=True,
+                enable_fallback=False,
             )
             try:
                 u_res = await adapter.generate_image(u_req)
@@ -5171,7 +5172,7 @@ async def generate_character_preview(
                 )
 
         model_to_use = payload.model or (
-            "gemini-3.1-flash-image" if prov in ("ag_gemini_flash", "antigravity") else None
+            "muse-image-1.0" if normalize_provider_id(prov) == "muse_image" else None
         )
         provider_inst = get_image_provider(prov)
         req_slot = ImageGenerationRequest(
@@ -5181,9 +5182,9 @@ async def generate_character_preview(
             randomize_seed=False,
             width=safe_w,
             height=safe_h,
-            provider="9router" if prov in ("ag_gemini_flash", "antigravity") else prov,
+            provider="muse_image" if normalize_provider_id(prov) == "muse_image" else prov,
             model=model_to_use,
-            enable_fallback=True,
+            enable_fallback=False,
             reference_image_paths=ref_paths_val or [],
         )
         try:
@@ -5502,7 +5503,7 @@ def _resolve_upscale_2k_provider(
     active_prov = (
         (provider_override or "").strip()
         or (render_cfg.get("active_provider_id") if render_cfg else None)
-        or "9router"
+        or get_settings().image_provider_default
     )
     _, active_cfg = _lookup_provider_config(configs, active_prov)
     active_cfg = active_cfg or {}
@@ -5553,7 +5554,7 @@ def _resolve_upscale_2k_provider(
         skipped_hint = f" ({'; '.join(skipped_notes)})" if skipped_notes else ""
         detail_msg = (
             f"Provider aktif '{active_prov}' tidak mendukung Upscale 2K native + reference image ({reason}).{skipped_hint} "
-            "Konfigurasikan endpoint & API key valid untuk Seedream 5.5 (BytePlus ModelArk), FLUX, atau Gemini Direct di Render Settings."
+            "Upscale 2K native tidak tersedia pada scope provider gambar aktif (google_flow/muse_image); keduanya tidak mendukung native 2K + reference image."
         )
     else:
         detail_msg = (

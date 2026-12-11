@@ -306,14 +306,33 @@ export default function StudioPage() {
       setPreviewError(null);
       const res = await api.previews.generateProjectPreview(projectId, {
         aspect_ratio: aspectRatio,
-        provider: "9router",
-        model: "ag/gemini-3.8-flash",
       });
       if (res && res.preview_url) {
         setPreviewUrl(res.preview_url);
         if (res.provider) {
           setPreviewProvider(res.provider);
         }
+        return;
+      }
+      const queuedJobId =
+        res?.job_id || res?.data?.job_id || (res?.status === "queued" ? res?.data?.job_id : undefined);
+      if (queuedJobId) {
+        const deadline = Date.now() + 450_000;
+        let lastStatus = "queued";
+        while (Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          const job = await api.flow.getJob(queuedJobId);
+          lastStatus = job.status;
+          if (job.status === "completed" && job.image_url) {
+            setPreviewUrl(job.image_url);
+            setPreviewProvider("google_flow");
+            return;
+          }
+          if (job.status === "failed") {
+            throw new Error(job.error_message || "Generasi Google Flow gagal.");
+          }
+        }
+        throw new Error(`Waktu tunggu antrean Google Flow habis (status terakhir: ${lastStatus}).`);
       }
     } catch (err: any) {
       console.error("Failed to generate 360p preview", err);

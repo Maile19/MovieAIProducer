@@ -1,7 +1,7 @@
 """Contract tests for the Meta Model API (dev.meta.ai) Muse Image provider.
 
 Covers routing to the OpenAI-compatible Muse endpoints, reference-image editing,
-credential guards, and non-retryable auth failure (no silent 9Router fallback).
+credential guards, and auth/transient failures (no silent cross-provider fallback).
 """
 
 import asyncio
@@ -96,6 +96,11 @@ def test_capability_table_declares_reference_support_without_native_2k():
     assert ok is False
     assert "native 2K" in reason
 
+    cap_muse = get_provider_2k_capability("muse_image", model_id="muse-image-1.0")
+    assert cap_muse["image_reference"] is True
+    assert cap_muse["direct_http_api"] is True
+    assert cap_muse["native_2k"] is False
+
 
 def test_text_to_image_hits_muse_generations_endpoint(adapter, monkeypatch, tmp_path):
     _patch_client(monkeypatch)
@@ -122,7 +127,7 @@ def test_text_to_image_hits_muse_generations_endpoint(adapter, monkeypatch, tmp_
     assert "images" not in call["json"]
     assert call["json"]["size"] == "1024x576"
 
-    assert result.provider_id == "meta-muse"
+    assert result.provider_id == "muse_image"
     assert result.model_id == "muse-image-1.0"
     assert Path(result.local_path).exists()
     assert result.local_url.startswith("/api/v1/assets/previews/")
@@ -153,31 +158,33 @@ def test_reference_images_route_to_muse_edit_endpoint(adapter, monkeypatch, tmp_
     assert call["json"]["size"] == "576x1024"
 
 
-def test_provider_alias_is_normalized_to_meta_muse(adapter, monkeypatch):
+def test_provider_alias_is_normalized_to_muse_image(adapter, monkeypatch):
     _patch_client(monkeypatch)
 
     result = asyncio.run(
         adapter.generate_image(
             UniversalImageRequest(
-                provider_id="muse-image",
+                provider_id="muse_image",
                 prompt="Wide establishing shot of a desert temple",
                 api_key_override="MODEL_API_KEY_TEST",
             )
         )
     )
 
-    assert result.provider_id == "muse-image"
+    assert result.provider_id == "muse_image"
     assert result.model_id == "muse-image-1.0"
     assert _FakeAsyncClient.calls[0]["url"] == "https://api.meta.ai/v1/images/generations"
 
 
 def test_missing_api_key_raises_without_network_call(adapter, monkeypatch):
     _patch_client(monkeypatch)
+    monkeypatch.setattr(adapter.settings, "muse_image_api_key", "")
+    monkeypatch.setattr(adapter.settings, "meta_api_key", "")
 
     with pytest.raises(ValueError, match="Meta Muse Image"):
         asyncio.run(
             adapter.generate_image(
-                UniversalImageRequest(provider_id="meta-muse", prompt="Anything")
+                UniversalImageRequest(provider_id="muse_image", prompt="Anything")
             )
         )
 
@@ -202,6 +209,48 @@ def test_auth_failure_surfaces_instead_of_falling_back(adapter, monkeypatch):
         )
 
     assert "401" in str(excinfo.value)
-    # Only the Muse call was attempted; no 9Router fallback request was issued.
+    # Only the Muse call was attempted; no fallback request was issued.
+    assert len(_FakeAsyncClient.calls) == 1
+    assert "api.meta.ai" in _FakeAsyncClient.calls[0]["url"]
+
+
+def test_missing_base_url_raises_without_network_call(adapter, monkeypatch):
+    _patch_client(monkeypatch)
+    monkeypatch.setattr(adapter.settings, "muse_image_base_url", "")
+    monkeypatch.setattr(adapter.settings, "meta_api_base_url", "")
+
+    with pytest.raises(ValueError, match="base_url"):
+        asyncio.run(
+            adapter.generate_image(
+                UniversalImageRequest(
+                    provider_id="muse_image",
+                    prompt="Anything",
+                    api_key_override="MODEL_API_KEY_TEST",
+                )
+            )
+        )
+
+    assert _FakeAsyncClient.calls == []
+
+
+def test_transient_failure_does_not_fall_back(adapter, monkeypatch):
+    _patch_client(monkeypatch)
+    _FakeAsyncClient.response_status = 500
+    _FakeAsyncClient.response_text = '{"error": {"message": "upstream temporary outage"}}'
+
+    with pytest.raises(RuntimeError, match="500"):
+        asyncio.run(
+            adapter.generate_image(
+                UniversalImageRequest(
+                    provider_id="muse_image",
+                    prompt="Any prompt",
+                    api_key_override="MODEL_API_KEY_TEST",
+                    enable_fallback=True,
+                )
+            )
+        )
+
+    # Exactly one Muse call; a transient failure must not silently
+    # fall back to any other provider.
     assert len(_FakeAsyncClient.calls) == 1
     assert "api.meta.ai" in _FakeAsyncClient.calls[0]["url"]

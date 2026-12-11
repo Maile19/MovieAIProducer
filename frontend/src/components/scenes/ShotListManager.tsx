@@ -264,7 +264,7 @@ export default function ShotListManager({
   initialShots,
   refreshKey = 0,
   selectedProvider = "google_flow",
-  selectedModel = "gemini-3.1-flash-image",
+  selectedModel = "muse-image-1.0",
   isBatchGenerating = false,
   batchShotStatuses,
   batchShotErrors,
@@ -542,9 +542,9 @@ export default function ShotListManager({
       const res = await api.scenes.generateShotPreview(shotId, {
         aspect_ratio: "16:9",
         provider: selectedProvider,
-        model: selectedProvider === "9router" ? selectedModel : undefined,
+        model: selectedProvider === "muse_image" ? selectedModel : undefined,
         respect_provider_override: true,
-        enable_fallback: true,
+        enable_fallback: false,
       });
 
       const queuedJobId =
