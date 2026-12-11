@@ -265,6 +265,10 @@ async def transpile_prompt(
                 "fg_bg_layers": s.fg_bg_layers if isinstance(s.fg_bg_layers, dict) else {},
                 "dialogue": s.dialogue,
                 "transition_type": s.transition_type,
+                "speed_code": s.speed_code,
+                "camera_code": s.camera_code,
+                "lens_code": s.lens_code,
+                "act_code": s.act_code,
             }
 
         try:
@@ -316,7 +320,7 @@ async def transpile_prompt(
                             for d in shot_dicts
                         ]
                         resolved_segments = cumulative_time_segments(stripped)
-                    if scene and "shot_id" not in fields_set and len(segment_shots) > 1:
+                    if scene and "shot_id" not in fields_set and segment_shots:
                         shots_total = round(
                             sum(float(s.duration_seconds or 0.0) for s in segment_shots), 4
                         )

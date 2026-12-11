@@ -182,8 +182,8 @@ def test_transpile_timecoded_scene_level_is_cumulative(client: TestClient, auth_
     assert data["metadata"]["compile_mode"] == "timecoded"
     assert data["metadata"]["engine_params"]["duration_seconds"] == 10.0
     # Shot-relative storage, scene-cumulative render: shot 2 starts at 00:05.
-    assert "[00:00-00:02]" in data["positive_prompt"]
-    assert "[00:05-00:10]" in data["positive_prompt"]
+    assert "[00:00.0-00:02.0]" in data["positive_prompt"]
+    assert "[00:05.0-00:10.0]" in data["positive_prompt"]
     assert "reaction hold" in data["positive_prompt"]
     assert data["metadata"]["segment_count"] == 3
 

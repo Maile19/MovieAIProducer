@@ -4818,8 +4818,9 @@ Return valid JSON in this exact structure:
             "transition_type ('J_CUT' | 'L_CUT' | 'HARD_CUT' | 'NONE'). Ensure varied camera_codes across shots.\n"
             "Each shot MUST also include 'time_segments': a contiguous list of beats covering the shot "
             "duration exactly (first start_sec=0.0, last end_sec=duration_seconds, no gaps/overlaps, each "
-            "segment >= 1.0s). Each segment: start_sec, end_sec, action, camera_motion, speed_code, dialogue, "
-            "transition_type. "
+            "segment >= 1.0s). Each segment: start_sec, end_sec, action (visual beat; never copy the dialogue line here), "
+            "atmosphere, fg_description, bg_description, camera_motion, framing, speed_code, ambience, foley, sfx, dialogue "
+            "with optional dialogue_start_sec/dialogue_end_sec offsets inside the segment, continuity_delta, transition_type. "
             + (
                 "This is an ONER shot: segments MAY also override camera_code and lens_code per beat."
                 if is_oner_split
@@ -4879,7 +4880,7 @@ Return valid JSON in this exact structure:
                 shot_durations[idx],
                 is_oner=shot_is_oner,
                 fallback_action=str(
-                    llm_shot.get("action") or shot_dialogue or narrative_goal or ""
+                    llm_shot.get("action") or narrative_goal or ""
                 ).strip(),
                 fallback_dialogue=str(shot_dialogue) if shot_dialogue else None,
             )

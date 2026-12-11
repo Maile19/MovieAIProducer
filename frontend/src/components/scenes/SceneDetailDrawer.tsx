@@ -88,6 +88,7 @@ function getHeaderStatusPillClass(status: string): string {
 }
 
 export type CompileMode = "single_block" | "timecoded";
+export type CompileScope = "scene" | "shot";
 
 export interface CompiledTimeSegment {
   start_sec: number;
@@ -100,13 +101,24 @@ export interface CompiledTimeSegment {
   dialogue?: string | null;
   transition_type?: string | null;
   shot_number?: number | null;
+  atmosphere?: string | null;
+  fg_description?: string | null;
+  bg_description?: string | null;
+  framing?: string | null;
+  sfx?: string | null;
+  ambience?: string | null;
+  foley?: string | null;
+  dialogue_start_sec?: number | null;
+  dialogue_end_sec?: number | null;
+  continuity_delta?: string | null;
 }
 
 function formatSegmentTimestamp(sec: number): string {
-  const total = Math.round(Number(sec) || 0);
-  const mm = Math.floor(total / 60).toString().padStart(2, "0");
-  const ss = (total % 60).toString().padStart(2, "0");
-  return `${mm}:${ss}`;
+  const totalTenths = Math.round((Number(sec) || 0) * 10);
+  const mm = Math.floor(totalTenths / 600).toString().padStart(2, "0");
+  const ss = Math.floor((totalTenths % 600) / 10).toString().padStart(2, "0");
+  const tenth = Math.abs(totalTenths % 10);
+  return `${mm}:${ss}.${tenth}`;
 }
 
 function formatSegmentRange(seg: CompiledTimeSegment): string {
@@ -114,17 +126,42 @@ function formatSegmentRange(seg: CompiledTimeSegment): string {
 }
 
 function segmentCopyText(seg: CompiledTimeSegment): string {
-  const bits: string[] = [];
-  if (seg.action?.trim()) bits.push(seg.action.trim());
-  if (seg.camera_motion?.trim()) bits.push(`camera motion: ${seg.camera_motion.trim()}`);
-  if (seg.camera_code) bits.push(`camera: ${seg.camera_code}`);
-  if (seg.lens_code) bits.push(`lens: ${seg.lens_code}`);
-  if (seg.speed_code) bits.push(`speed: ${seg.speed_code}`);
-  if (seg.dialogue?.trim()) bits.push(`dialogue: ${seg.dialogue.trim()}`);
-  if (seg.transition_type && seg.transition_type !== "NONE") {
-    bits.push(`transition: ${seg.transition_type}`);
+  const lanes: string[] = [];
+  if (seg.action?.trim()) lanes.push(`VISUAL: ${seg.action.trim()}`);
+  const atmos: string[] = [];
+  if (seg.atmosphere?.trim()) atmos.push(seg.atmosphere.trim());
+  if (seg.fg_description?.trim()) atmos.push(`foreground: ${seg.fg_description.trim()}`);
+  if (seg.bg_description?.trim()) atmos.push(`background: ${seg.bg_description.trim()}`);
+  if (atmos.length) lanes.push(`ATMOS: ${atmos.join("; ")}`);
+  const camera: string[] = [];
+  if (seg.camera_motion?.trim()) camera.push(seg.camera_motion.trim());
+  if (seg.framing?.trim()) camera.push(seg.framing.trim());
+  if (seg.camera_code) camera.push(`camera: ${seg.camera_code}`);
+  if (seg.lens_code) camera.push(`lens: ${seg.lens_code}`);
+  if (seg.speed_code) camera.push(`speed: ${seg.speed_code}`);
+  if (camera.length) lanes.push(`CAMERA: ${camera.join("; ")}`);
+  const audio: string[] = [];
+  if (seg.ambience?.trim()) audio.push(seg.ambience.trim());
+  if (seg.foley?.trim()) audio.push(`foley: ${seg.foley.trim()}`);
+  if (seg.sfx?.trim()) audio.push(`SFX: ${seg.sfx.trim()}`);
+  if (seg.dialogue?.trim()) {
+    const segDur = seg.end_sec - seg.start_sec;
+    const ds = seg.dialogue_start_sec;
+    const de = seg.dialogue_end_sec;
+    if (ds != null && de != null && 0 <= ds && ds < de && de <= segDur + 0.1) {
+      audio.push(
+        `dialogue "${seg.dialogue.trim()}" @${formatSegmentTimestamp(seg.start_sec + ds)}-${formatSegmentTimestamp(seg.start_sec + de)}`
+      );
+    } else {
+      audio.push(`dialogue "${seg.dialogue.trim()}"`);
+    }
   }
-  return `${formatSegmentRange(seg)} ${bits.join("; ")}`.trim();
+  if (audio.length) lanes.push(`AUDIO: ${audio.join("; ")}`);
+  if (seg.continuity_delta?.trim()) lanes.push(`CONTINUITY_DELTA: ${seg.continuity_delta.trim()}`);
+  if (seg.transition_type && seg.transition_type !== "NONE") {
+    lanes.push(`TRANSITION: ${seg.transition_type}`);
+  }
+  return `${formatSegmentRange(seg)} ${lanes.join(" | ")}`.trim();
 }
 
 interface SceneDetailDrawerProps {
@@ -305,6 +342,7 @@ export default function SceneDetailDrawer({
   } | null>(null);
   const [compileTrigger, setCompileTrigger] = useState<number>(0);
   const [compileMode, setCompileMode] = useState<CompileMode>("single_block");
+  const [compileScope, setCompileScope] = useState<CompileScope>("scene");
   const [copiedSegmentIndex, setCopiedSegmentIndex] = useState<number | null>(null);
 
   useEffect(() => {
@@ -420,12 +458,17 @@ export default function SceneDetailDrawer({
         setIsCompilingPrompt(true);
         const targetShot =
           sceneShots.find((s) => s.id === advisorShotId) || sceneShots[0];
+        // Time-coded scene scope spans the full scene target (no shot_id);
+        // shot scope and single-block keep the explicit target shot.
+        const sceneScopeTimecoded = compileMode === "timecoded" && compileScope === "scene";
         const res = await api.transpile.transpilePrompt({
           provider_target: compilerEngine,
           project_id: scene.project_id,
           scene_id: scene.id,
-          ...(targetShot?.id ? { shot_id: targetShot.id } : {}),
-          duration_seconds: targetShot?.duration_seconds ?? durationTarget,
+          ...(!sceneScopeTimecoded && targetShot?.id ? { shot_id: targetShot.id } : {}),
+          duration_seconds: sceneScopeTimecoded
+            ? durationTarget
+            : (targetShot?.duration_seconds ?? durationTarget),
           compile_mode: compileMode,
           style_code: styleCode,
           camera_code: cameraCode,
@@ -488,6 +531,7 @@ export default function SceneDetailDrawer({
     advisorShotId,
     durationTarget,
     compileMode,
+    compileScope,
   ]);
 
   const statusDropdownOptions = React.useMemo<ObsidianDropdownOption[]>(() => {
@@ -2337,6 +2381,45 @@ export default function SceneDetailDrawer({
                     </button>
                   ))}
                 </div>
+                {compileMode === "timecoded" && (
+                  <>
+                    <span className="text-[9px] uppercase font-bold text-obsidian-muted tracking-wide">
+                      Scope
+                    </span>
+                    <div className="flex items-center p-0.5 bg-canvas rounded-lg border border-border" role="group" aria-label="Compile scope">
+                      {(
+                        [
+                          { id: "scene", label: "Scene Scope" },
+                          { id: "shot", label: "Shot Scope" },
+                        ] as Array<{ id: CompileScope; label: string }>
+                      ).map((scope) => (
+                        <button
+                          key={scope.id}
+                          type="button"
+                          aria-pressed={compileScope === scope.id}
+                          title={
+                            scope.id === "scene"
+                              ? `Full scene span 00:00.0-00:${String(durationTarget).padStart(2, "0")}.0`
+                              : "Only the advisor/first shot span"
+                          }
+                          onClick={() => {
+                            setCompileScope(scope.id);
+                            setCompiledMeta(null);
+                            setCopiedSegmentIndex(null);
+                          }}
+                          className={cn(
+                            "px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all",
+                            compileScope === scope.id
+                              ? "bg-amber-500 text-canvas font-bold"
+                              : "text-obsidian-muted hover:text-obsidian-primary"
+                          )}
+                        >
+                          {scope.label}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
 
               {compiledMeta && (
@@ -2461,11 +2544,23 @@ export default function SceneDetailDrawer({
                         </span>
                         <span className="flex-1 min-w-0 text-obsidian-primary">
                           <span className="break-words">{seg.action || "(no action)"}</span>
-                          {(seg.camera_motion || seg.speed_code || seg.dialogue) && (
+                          {(seg.camera_motion ||
+                            seg.framing ||
+                            seg.atmosphere ||
+                            seg.speed_code ||
+                            seg.sfx ||
+                            seg.ambience ||
+                            seg.foley ||
+                            seg.dialogue) && (
                             <span className="block text-[10px] text-obsidian-muted mt-0.5">
                               {[
                                 seg.camera_motion ? `motion: ${seg.camera_motion}` : null,
+                                seg.framing ? `framing: ${seg.framing}` : null,
+                                seg.atmosphere ? `atmos: ${seg.atmosphere}` : null,
                                 seg.speed_code ? `speed: ${seg.speed_code}` : null,
+                                seg.ambience ? `ambience: ${seg.ambience}` : null,
+                                seg.foley ? `foley: ${seg.foley}` : null,
+                                seg.sfx ? `SFX: ${seg.sfx}` : null,
                                 seg.dialogue ? `dialogue: ${seg.dialogue}` : null,
                               ]
                                 .filter(Boolean)

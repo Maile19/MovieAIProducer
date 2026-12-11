@@ -38,6 +38,15 @@ class TimeSegment(BaseModel):
     fg_description: str | None = None
     bg_description: str | None = None
     shot_number: int | None = None
+    # Schema v2 lanes (additive; legacy segments simply leave them empty).
+    atmosphere: str | None = None
+    framing: str | None = None
+    sfx: str | None = None
+    ambience: str | None = None
+    foley: str | None = None
+    dialogue_start_sec: float | None = Field(default=None, ge=0.0)
+    dialogue_end_sec: float | None = Field(default=None, gt=0.0)
+    continuity_delta: str | None = None
 
     @property
     def duration_sec(self) -> float:
@@ -155,11 +164,12 @@ def cumulative_time_segments(shots: Iterable[dict[str, Any]]) -> list[TimeSegmen
                     )
                 )
         else:
+            # v2 fallback enrichment: visual action comes from the prompt
+            # override (never the dialogue, which belongs to the AUDIO
+            # lane); atmosphere comes from fg/bg layer descriptions.
             action = (
-                str(layers.get("prompt_override") or "").strip()
-                if layers
-                else ""
-            ) or str(shot.get("dialogue") or "").strip()
+                str(layers.get("prompt_override") or "").strip() if layers else ""
+            )
             out.append(
                 TimeSegment(
                     start_sec=round(offset, 4),
@@ -167,6 +177,17 @@ def cumulative_time_segments(shots: Iterable[dict[str, Any]]) -> list[TimeSegmen
                     action=action,
                     dialogue=shot.get("dialogue"),
                     transition_type=shot.get("transition_type"),
+                    speed_code=shot.get("speed_code"),
+                    fg_description=(
+                        str(layers.get("foreground_description") or "").strip() or None
+                    )
+                    if layers
+                    else None,
+                    bg_description=(
+                        str(layers.get("background_description") or "").strip() or None
+                    )
+                    if layers
+                    else None,
                     shot_number=shot_number,
                 )
             )
@@ -182,3 +203,15 @@ def format_timestamp(sec: float) -> str:
 
 def format_time_range(start_sec: float, end_sec: float) -> str:
     return f"[{format_timestamp(start_sec)}-{format_timestamp(end_sec)}]"
+
+
+def format_timestamp_tenths(sec: float) -> str:
+    """Schema v2 timestamp with tenths precision, e.g. 3.3 -> '00:03.3'."""
+    total_tenths = int(round(float(sec) * 10))
+    minutes, remainder = divmod(total_tenths, 600)
+    seconds, tenths = divmod(remainder, 10)
+    return f"{minutes:02d}:{seconds:02d}.{tenths}"
+
+
+def format_time_range_v2(start_sec: float, end_sec: float) -> str:
+    return f"[{format_timestamp_tenths(start_sec)}-{format_timestamp_tenths(end_sec)}]"

@@ -53,7 +53,7 @@ Rules:
 3. Enforce editorial continuity: apply J_CUT (negative audio_lead_seconds), L_CUT (positive audio_lead_seconds), MATCH_CUT (visual geometry/motif continuity), or HARD_CUT per transition_rules.
 4. If spoken_dialogue_allowed is false (Non-Verbal mode), emit ZERO spoken words; write expressive [SFX: ...] or [VOCALIZATION: ...] cues only.
 5. Output STRICT valid JSON only. No markdown prose outside JSON.
-6. Every shot MUST include time_segments: contiguous beats covering duration_seconds exactly (first start_sec=0.0, last end_sec=duration_seconds, no gaps/overlaps, each segment >= 1.0s). Segment fields: start_sec, end_sec, action, camera_motion, speed_code, dialogue, transition_type.
+6. Every shot MUST include time_segments: contiguous beats covering duration_seconds exactly (first start_sec=0.0, last end_sec=duration_seconds, no gaps/overlaps, each segment >= 1.0s). Segment fields: start_sec, end_sec, action (required visual beat, never copy the dialogue line here), atmosphere (environment motion), fg_description, bg_description, camera_motion, framing (shot-size/lens/DOF progression), speed_code, ambience, foley, sfx, dialogue with optional dialogue_start_sec/dialogue_end_sec offsets inside the segment, continuity_delta (only when wardrobe/state changes mid-shot), transition_type.
 7. Standard-shot camera lock: segments must NOT override camera_code/lens_code/comp_code/light_code/act_code; only action, camera_motion, speed_code, dialogue, and transition_type may vary per beat. ONER scenes (is_oner / visceral_oner) MAY override camera_code and lens_code per segment."""
 
 
@@ -250,7 +250,24 @@ class ForensicBlueprintLinter:
                                 )
                             else:
                                 for seg_idx, seg in enumerate(normalized_segs, start=1):
+                                    if not (seg.action or "").strip():
+                                        soft_warnings.append(
+                                            f"Scene {s_num} Shot {idx} segment {seg_idx}: empty visual action."
+                                        )
                                     seg_words = _count_spoken_words(seg.dialogue)
+                                    effective_dur = seg.duration_sec
+                                    ds, de = seg.dialogue_start_sec, seg.dialogue_end_sec
+                                    if ds is not None or de is not None:
+                                        if (
+                                            ds is None
+                                            or de is None
+                                            or not (0.0 <= ds < de <= seg.duration_sec + 0.1)
+                                        ):
+                                            soft_warnings.append(
+                                                f"Scene {s_num} Shot {idx} segment {seg_idx}: dialogue window ({ds}-{de}) outside segment window (0.0-{seg.duration_sec:.1f}s)."
+                                            )
+                                        else:
+                                            effective_dur = round(float(de) - float(ds), 4)
                                     if seg_words == 0:
                                         continue
                                     if not dlg_cfg.spoken_dialogue_allowed:
@@ -260,11 +277,11 @@ class ForensicBlueprintLinter:
                                     else:
                                         seg_allowed = max(
                                             2,
-                                            int(math.ceil(seg.duration_sec * dlg_cfg.wps_max)),
+                                            int(math.ceil(effective_dur * dlg_cfg.wps_max)),
                                         )
                                         if seg_words > seg_allowed:
                                             soft_warnings.append(
-                                                f"Scene {s_num} Shot {idx} segment {seg_idx}: spoken words ({seg_words}w) exceed {dlg_cfg.wps_max:.1f} WPS envelope for {seg.duration_sec:.1f}s range ({seg_allowed}w)."
+                                                f"Scene {s_num} Shot {idx} segment {seg_idx}: spoken words ({seg_words}w) exceed {dlg_cfg.wps_max:.1f} WPS envelope for {effective_dur:.1f}s range ({seg_allowed}w)."
                                             )
 
             if dlg_cfg.spoken_dialogue_allowed and scene_spoken_words > 0:
@@ -506,7 +523,7 @@ class PolyaDirectorBlueprintEngine:
                     dur_sec,
                     is_oner=repair_is_oner,
                     fallback_action=str(
-                        cand.get("action") or shot_dlg or sc.get("narrative_goal") or ""
+                        cand.get("action") or sc.get("narrative_goal") or ""
                     ).strip(),
                     fallback_dialogue=str(shot_dlg) if shot_dlg else None,
                 )
@@ -635,7 +652,7 @@ class PolyaDirectorBlueprintEngine:
                 '          "light_code": "#Light 03", "act_code": "#Act 01", "speed_code": "#Speed 03",\n'
                 '          "dialogue": "...", "transition_type": "J_CUT|L_CUT|HARD_CUT|MATCH_CUT|NONE",\n'
                 '          "audio_lead_seconds": -1.2, "visual_motif_cue": "...",\n'
-                '          "time_segments": [{"start_sec": 0.0, "end_sec": 5.0, "action": "...", "camera_motion": "...", "speed_code": "#Speed 03", "dialogue": "...", "transition_type": "NONE"}]\n'
+                '          "time_segments": [{"start_sec": 0.0, "end_sec": 5.0, "action": "...", "atmosphere": "...", "camera_motion": "...", "framing": "...", "speed_code": "#Speed 03", "ambience": "...", "sfx": "...", "dialogue": "...", "dialogue_start_sec": 0.5, "dialogue_end_sec": 2.5, "transition_type": "NONE"}]\n'
                 "        }\n"
                 "      ]\n"
                 "    }\n"
@@ -733,7 +750,7 @@ class PolyaDirectorBlueprintEngine:
                             shot_duration,
                             is_oner=shot_is_oner,
                             fallback_action=str(
-                                sh.get("action") or sh.get("dialogue") or sc.get("narrative_goal") or ""
+                                sh.get("action") or sc.get("narrative_goal") or ""
                             ).strip(),
                             fallback_dialogue=str(sh.get("dialogue")) if sh.get("dialogue") else None,
                         )

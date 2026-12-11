@@ -35,29 +35,30 @@ def _transpile(target, **kw):
 
 def test_default_profile_preserves_bracket_format_and_reports_it():
     res = _transpile("veo", time_segments=SEGS_10, compile_mode="timecoded", duration_seconds=10.0)
-    assert "[00:00-00:03]" in res["positive_prompt"]
+    assert "[00:00.0-00:03.0]" in res["positive_prompt"]
     assert res["metadata"]["segment_syntax"] == {
-        "timestamp_style": "bracket_mmss",
+        "timestamp_style": "bracket_tenths",
         "joiner": ". ",
         "intro": "",
     }
+    assert res["metadata"]["format_version"] == 2
 
 
 def test_syntax_override_changes_only_the_target_engine():
-    overrides = {"veo": {"timestamp_style": "paren_sec"}}
+    overrides = {"veo": {"timestamp_style": "paren_tenths"}}
     veo = _transpile(
         "veo", time_segments=SEGS_10, compile_mode="timecoded",
         duration_seconds=10.0, segment_syntax_overrides=overrides,
     )
-    assert "(0-3s)" in veo["positive_prompt"]
+    assert "(00:00.0-00:03.0)" in veo["positive_prompt"]
     assert "[00:" not in veo["positive_prompt"]
-    assert veo["metadata"]["segment_syntax"]["timestamp_style"] == "paren_sec"
+    assert veo["metadata"]["segment_syntax"]["timestamp_style"] == "paren_tenths"
 
     kling = _transpile(
         "kling", time_segments=SEGS_10, compile_mode="timecoded",
         duration_seconds=10.0, segment_syntax_overrides=overrides,
     )
-    assert "[00:00-00:03]" in kling["positive_prompt"]
+    assert "[00:00.0-00:03.0]" in kling["positive_prompt"]
 
 
 def test_syntax_override_intro_and_joiner():
@@ -65,8 +66,8 @@ def test_syntax_override_intro_and_joiner():
         "veo", time_segments=SEGS_10, compile_mode="timecoded", duration_seconds=10.0,
         segment_syntax_overrides={"veo": {"intro": "Timeline:", "joiner": " | "}},
     )
-    assert "Timeline: [00:00-00:03]" in res["positive_prompt"]
-    assert " | [00:03-00:10]" in res["positive_prompt"]
+    assert "Timeline: [00:00.0-00:03.0]" in res["positive_prompt"]
+    assert " | [00:03.0-00:10.0]" in res["positive_prompt"]
 
 
 def test_rag_compiled_engines_still_no_timestamps_video_engines_have():
@@ -97,7 +98,10 @@ def test_rag_compiled_engines_still_no_timestamps_video_engines_have():
     for still in ("flux", "sd35", "comfyui"):
         assert "[00:" not in engines[still]["positive_prompt"], still
     for video in ("veo", "google_flow", "kling", "seedance", "runway", "sora"):
-        assert "[00:00-00:03]" in engines[video]["positive_prompt"], video
+        if video == "runway":
+            assert "(00:00.0-00:03.0)" in engines[video]["positive_prompt"], video
+        else:
+            assert "[00:00.0-00:03.0]" in engines[video]["positive_prompt"], video
 
 
 # --- edge contracts ------------------------------------------------------------
@@ -130,7 +134,7 @@ def test_malformed_segments_raise_value_error_in_domain():
 
 def test_duration_none_derives_engine_duration_from_last_segment_end():
     res = _transpile("veo", time_segments=SEGS_7, compile_mode="timecoded")
-    assert "[00:03-00:07]" in res["positive_prompt"]
+    assert "[00:03.0-00:07.0]" in res["positive_prompt"]
     assert res["metadata"]["engine_params"]["duration_seconds"] == 7.0
 
 

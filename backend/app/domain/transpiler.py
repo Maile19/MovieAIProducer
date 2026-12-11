@@ -25,6 +25,8 @@ from backend.app.domain.screenwriter import (
 from backend.app.domain.time_segments import (
     TimeSegment,
     format_time_range,
+    format_time_range_v2,
+    format_timestamp_tenths,
     normalize_time_segments,
 )
 from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
@@ -67,15 +69,15 @@ COMPILE_MODES = ("single_block", "timecoded")
 # the new expectation in tests; no template code changes are needed.
 # timestamp_style: "bracket_mmss" | "paren_sec" | "none".
 SEGMENT_SYNTAX_PROFILES: dict[str, dict[str, str]] = {
-    "veo": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
-    "kling": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
-    "seedance": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
-    "runway": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
-    "sora": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
-    "9router": {"timestamp_style": "bracket_mmss", "joiner": ". ", "intro": ""},
+    "veo": {"timestamp_style": "bracket_tenths", "joiner": ". ", "intro": ""},
+    "kling": {"timestamp_style": "bracket_tenths", "joiner": ". ", "intro": ""},
+    "seedance": {"timestamp_style": "bracket_tenths", "joiner": ". ", "intro": ""},
+    "runway": {"timestamp_style": "paren_tenths", "joiner": ". ", "intro": ""},
+    "sora": {"timestamp_style": "bracket_tenths", "joiner": ". ", "intro": "Timeline:"},
+    "9router": {"timestamp_style": "bracket_tenths", "joiner": ". ", "intro": ""},
 }
 DEFAULT_SEGMENT_SYNTAX_PROFILE: dict[str, str] = {
-    "timestamp_style": "bracket_mmss",
+    "timestamp_style": "bracket_tenths",
     "joiner": ". ",
     "intro": "",
 }
@@ -110,8 +112,14 @@ def _resolve_segment_syntax(
         merged = overrides.get(target) or overrides.get(_segment_profile_key(target))
         if isinstance(merged, dict):
             profile.update({k: str(v) for k, v in merged.items()})
-    if profile.get("timestamp_style") not in ("bracket_mmss", "paren_sec", "none"):
-        profile["timestamp_style"] = "bracket_mmss"
+    if profile.get("timestamp_style") not in (
+        "bracket_tenths",
+        "paren_tenths",
+        "bracket_mmss",
+        "paren_sec",
+        "none",
+    ):
+        profile["timestamp_style"] = "bracket_tenths"
     return profile
 
 
@@ -121,11 +129,15 @@ def _fmt_sec(value: float) -> str:
 
 
 def _segment_prefix(seg: TimeSegment, style: str) -> str:
+    if style == "paren_tenths":
+        return f"({format_timestamp_tenths(seg.start_sec)}-{format_timestamp_tenths(seg.end_sec)})"
     if style == "paren_sec":
         return f"({_fmt_sec(seg.start_sec)}-{_fmt_sec(seg.end_sec)}s)"
     if style == "none":
         return ""
-    return format_time_range(seg.start_sec, seg.end_sec)
+    if style == "bracket_mmss":
+        return format_time_range(seg.start_sec, seg.end_sec)
+    return format_time_range_v2(seg.start_sec, seg.end_sec)
 
 
 def _normalize_compile_mode(compile_mode: str | None) -> str:
@@ -135,31 +147,103 @@ def _normalize_compile_mode(compile_mode: str | None) -> str:
     return "single_block"
 
 
+def _dialogue_subwindow_valid(seg: TimeSegment) -> bool:
+    ds, de = seg.dialogue_start_sec, seg.dialogue_end_sec
+    if ds is None and de is None:
+        return False
+    if ds is None or de is None:
+        return False
+    return 0.0 <= ds < de <= seg.duration_sec + 0.1
+
+
 def _render_segment_lines(
     segments: list[TimeSegment],
     *,
     timestamps: bool,
     profile: dict[str, str] | None = None,
+    fallback_fg: str = "",
+    fallback_bg: str = "",
+    fallback_camera_code: str = "",
+    fallback_lens_code: str = "",
+    fallback_speed_code: str = "",
 ) -> str:
+    """Schema v2 lanes: VISUAL | ATMOS | CAMERA | AUDIO | CONTINUITY_DELTA | TRANSITION."""
     profile = profile or DEFAULT_SEGMENT_SYNTAX_PROFILE
     lines: list[str] = []
     for seg in segments:
-        bits = [seg.action.strip()] if seg.action and seg.action.strip() else []
+        lanes: list[str] = []
+
+        visual = seg.action.strip() if seg.action else ""
+        if visual:
+            lanes.append(f"VISUAL: {visual}")
+
+        atmos_parts: list[str] = []
+        if seg.atmosphere and seg.atmosphere.strip():
+            atmos_parts.append(seg.atmosphere.strip())
+        if seg.fg_description and seg.fg_description.strip():
+            atmos_parts.append(f"foreground: {seg.fg_description.strip()}")
+        if seg.bg_description and seg.bg_description.strip():
+            atmos_parts.append(f"background: {seg.bg_description.strip()}")
+        if not atmos_parts:
+            # Shot-level fg/bg map into ATMOS for segments without their own.
+            if fallback_fg and fallback_fg.strip():
+                atmos_parts.append(f"foreground: {fallback_fg.strip()}")
+            if fallback_bg and fallback_bg.strip():
+                atmos_parts.append(f"background: {fallback_bg.strip()}")
+        if atmos_parts:
+            lanes.append(f"ATMOS: {'; '.join(atmos_parts)}")
+
+        camera_parts: list[str] = []
         if seg.camera_motion:
-            bits.append(f"camera motion: {seg.camera_motion}")
+            camera_parts.append(seg.camera_motion.strip())
+        if seg.framing and seg.framing.strip():
+            camera_parts.append(seg.framing.strip())
         if seg.camera_code:
-            bits.append(f"camera: {_lookup_name(CAMERA_MATRIX, seg.camera_code)} ({seg.camera_code})")
+            camera_parts.append(f"camera: {_lookup_name(CAMERA_MATRIX, seg.camera_code)} ({seg.camera_code})")
         if seg.lens_code:
-            bits.append(f"lens: {_lookup_name(LENS_MATRIX, seg.lens_code)} ({seg.lens_code})")
+            camera_parts.append(f"lens: {_lookup_name(LENS_MATRIX, seg.lens_code)} ({seg.lens_code})")
         if seg.speed_code:
-            bits.append(f"speed: {_lookup_name(SPEED_MATRIX, seg.speed_code)} ({seg.speed_code})")
-        if seg.dialogue:
-            bits.append(f"dialogue: {seg.dialogue}")
+            camera_parts.append(f"speed: {_lookup_name(SPEED_MATRIX, seg.speed_code)} ({seg.speed_code})")
+        if not camera_parts:
+            # Shot-level camera/lens/speed fill segments without their own.
+            if fallback_camera_code:
+                camera_parts.append(f"camera: {_lookup_name(CAMERA_MATRIX, fallback_camera_code)} ({fallback_camera_code})")
+            if fallback_lens_code:
+                camera_parts.append(f"lens: {_lookup_name(LENS_MATRIX, fallback_lens_code)} ({fallback_lens_code})")
+            if fallback_speed_code:
+                camera_parts.append(f"speed: {_lookup_name(SPEED_MATRIX, fallback_speed_code)} ({fallback_speed_code})")
+        if camera_parts:
+            lanes.append(f"CAMERA: {'; '.join(camera_parts)}")
+
+        audio_parts: list[str] = []
+        if seg.ambience and seg.ambience.strip():
+            audio_parts.append(seg.ambience.strip())
+        if seg.foley and seg.foley.strip():
+            audio_parts.append(f"foley: {seg.foley.strip()}")
+        if seg.sfx and seg.sfx.strip():
+            audio_parts.append(f"SFX: {seg.sfx.strip()}")
+        if seg.dialogue and seg.dialogue.strip():
+            if timestamps and _dialogue_subwindow_valid(seg):
+                abs_start = seg.start_sec + float(seg.dialogue_start_sec or 0.0)
+                abs_end = seg.start_sec + float(seg.dialogue_end_sec or 0.0)
+                audio_parts.append(
+                    f'dialogue "{seg.dialogue.strip()}" '
+                    f"@{format_timestamp_tenths(abs_start)}-{format_timestamp_tenths(abs_end)}"
+                )
+            else:
+                audio_parts.append(f'dialogue "{seg.dialogue.strip()}"')
+        if audio_parts:
+            lanes.append(f"AUDIO: {'; '.join(audio_parts)}")
+
+        if seg.continuity_delta and seg.continuity_delta.strip():
+            lanes.append(f"CONTINUITY_DELTA: {seg.continuity_delta.strip()}")
+
         if seg.transition_type and seg.transition_type.upper() != "NONE":
-            bits.append(f"transition: {seg.transition_type.upper()}")
-        body = "; ".join(bits)
+            lanes.append(f"TRANSITION: {seg.transition_type.upper()}")
+
+        body = " | ".join(lanes)
         if timestamps:
-            prefix = _segment_prefix(seg, profile.get("timestamp_style", "bracket_mmss"))
+            prefix = _segment_prefix(seg, profile.get("timestamp_style", "bracket_tenths"))
             lines.append(f"{prefix} {body}".strip())
         elif body:
             lines.append(body)
@@ -366,7 +450,29 @@ class LivePromptTranspiler:
                 normalized_segments,
                 timestamps=target in VIDEO_PROVIDER_TARGETS,
                 profile=segment_profile,
+                fallback_fg=fg_description,
+                fallback_bg=bg_description,
+                fallback_camera_code=camera_code,
+                fallback_lens_code=lens_code,
+                fallback_speed_code=speed_code,
             )
+            if segment_action_part:
+                # Schema v2 CONTINUITY header: rendered once per block.
+                # Character DNA itself stays only in the template subject
+                # (char_part) so it is never duplicated per segment.
+                continuity_parts: list[str] = []
+                if character_name and character_name.strip():
+                    continuity_parts.append(character_name.strip())
+                if state_code:
+                    continuity_parts.append(f"state {state_code}")
+                if wardrobe and wardrobe.strip():
+                    continuity_parts.append(wardrobe.strip())
+                if physical_damage and physical_damage.strip():
+                    continuity_parts.append(f"damage: {physical_damage.strip()}")
+                if continuity_parts:
+                    segment_action_part = (
+                        f"CONTINUITY: {'; '.join(continuity_parts)}. {segment_action_part}"
+                    )
 
         beat_parts = [p.strip() for p in (slugline, narrative_goal) if p and p.strip()]
         if segment_action_part:
@@ -633,6 +739,7 @@ class LivePromptTranspiler:
             "engine_params": engine_params,
             "compile_mode": effective_compile_mode if normalized_segments else "single_block",
             "segment_syntax": segment_profile,
+            "format_version": 2 if normalized_segments else 1,
             "segment_count": len(normalized_segments),
             "time_segments": [s.model_dump() for s in normalized_segments],
             "is_oner": bool(is_oner),

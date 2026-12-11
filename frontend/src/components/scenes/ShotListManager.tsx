@@ -76,6 +76,16 @@ export interface ShotSegmentDraft {
   camera_code: string;
   lens_code: string;
   transition_type: string;
+  // Schema v2 lanes preserved round-trip when editing legacy shots;
+  // the mini editor does not add inputs for them yet.
+  atmosphere?: string;
+  framing?: string;
+  sfx?: string;
+  ambience?: string;
+  foley?: string;
+  continuity_delta?: string;
+  dialogue_start_sec?: number | null;
+  dialogue_end_sec?: number | null;
 }
 
 function round2(value: number): number {
@@ -84,10 +94,11 @@ function round2(value: number): number {
 
 export function formatShotSegmentRange(start: number, end: number): string {
   const fmt = (sec: number) => {
-    const total = Math.round(sec);
-    const mm = Math.floor(total / 60).toString().padStart(2, "0");
-    const ss = (total % 60).toString().padStart(2, "0");
-    return `${mm}:${ss}`;
+    const totalTenths = Math.round((Number(sec) || 0) * 10);
+    const mm = Math.floor(totalTenths / 600).toString().padStart(2, "0");
+    const ss = Math.floor((totalTenths % 600) / 10).toString().padStart(2, "0");
+    const tenth = Math.abs(totalTenths % 10);
+    return `${mm}:${ss}.${tenth}`;
   };
   return `[${fmt(start)}-${fmt(end)}]`;
 }
@@ -135,6 +146,15 @@ export function draftSegmentsFromShot(shot: Shot, fallbackAction: string): ShotS
     camera_code: String(seg.camera_code || shot.camera_code || "#Cam 01"),
     lens_code: String(seg.lens_code || shot.lens_code || "#Lens 01"),
     transition_type: String(seg.transition_type || "NONE"),
+    atmosphere: String(seg.atmosphere || ""),
+    framing: String(seg.framing || ""),
+    sfx: String(seg.sfx || ""),
+    ambience: String(seg.ambience || ""),
+    foley: String(seg.foley || ""),
+    continuity_delta: String(seg.continuity_delta || ""),
+    dialogue_start_sec:
+      seg.dialogue_start_sec != null ? Number(seg.dialogue_start_sec) : null,
+    dialogue_end_sec: seg.dialogue_end_sec != null ? Number(seg.dialogue_end_sec) : null,
   }));
 }
 
@@ -187,6 +207,14 @@ export function chainSegmentDrafts(
       seg.camera_code = draft.camera_code || null;
       seg.lens_code = draft.lens_code || null;
     }
+    if (draft.atmosphere?.trim()) seg.atmosphere = draft.atmosphere.trim();
+    if (draft.framing?.trim()) seg.framing = draft.framing.trim();
+    if (draft.sfx?.trim()) seg.sfx = draft.sfx.trim();
+    if (draft.ambience?.trim()) seg.ambience = draft.ambience.trim();
+    if (draft.foley?.trim()) seg.foley = draft.foley.trim();
+    if (draft.continuity_delta?.trim()) seg.continuity_delta = draft.continuity_delta.trim();
+    if (draft.dialogue_start_sec != null) seg.dialogue_start_sec = draft.dialogue_start_sec;
+    if (draft.dialogue_end_sec != null) seg.dialogue_end_sec = draft.dialogue_end_sec;
     return seg;
   });
   return { segments, ranges, error: null };

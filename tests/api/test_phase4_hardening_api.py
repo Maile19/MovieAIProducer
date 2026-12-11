@@ -75,5 +75,5 @@ def test_transpile_cumulative_duration_follows_shot_sum_not_scene_target(
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
     assert data["metadata"]["engine_params"]["duration_seconds"] == 6.0
-    assert "[00:03-00:06]" in data["positive_prompt"]
+    assert "[00:03.0-00:06.0]" in data["positive_prompt"]
     assert data["metadata"]["segment_count"] == 2

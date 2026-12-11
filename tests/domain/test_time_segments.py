@@ -145,8 +145,8 @@ def test_single_block_is_default_without_timestamps():
 def test_timecoded_veo_has_timestamps_and_dna_once():
     res = _transpile("veo", time_segments=SEGS, compile_mode="timecoded")
     pos = res["positive_prompt"]
-    assert "[00:00-00:03]" in pos
-    assert "[00:03-00:10]" in pos
+    assert "[00:00.0-00:03.0]" in pos
+    assert "[00:03.0-00:10.0]" in pos
     assert "enters frame left" in pos
     assert pos.count("silver-rimmed glasses") == 1
     assert res["metadata"]["segment_count"] == 2
@@ -156,12 +156,18 @@ def test_timecoded_veo_has_timestamps_and_dna_once():
 @pytest.mark.parametrize("target", ["kling", "seedance", "runway", "sora", "google_flow"])
 def test_timecoded_video_engines_have_timestamps(target):
     res = _transpile(target, time_segments=SEGS, compile_mode="timecoded")
-    assert "[00:00-00:03]" in res["positive_prompt"]
+    if target == "runway":
+        assert "(00:00.0-00:03.0)" in res["positive_prompt"]
+        assert "[00:" not in res["positive_prompt"]
+    else:
+        assert "[00:00.0-00:03.0]" in res["positive_prompt"]
+    if target == "sora":
+        assert "Timeline:" in res["positive_prompt"]
 
 
 def test_timecoded_9router_has_timestamps_per_spec():
     res = _transpile("9router", time_segments=SEGS, compile_mode="timecoded")
-    assert "[00:00-00:03]" in res["positive_prompt"]
+    assert "[00:00.0-00:03.0]" in res["positive_prompt"]
 
 
 @pytest.mark.parametrize("target", ["flux", "sd35", "comfyui"])
@@ -220,7 +226,7 @@ def test_transpile_with_rag_footer_once_per_prompt():
     assert res["positive_prompt"].count("silver-rimmed glasses") == 1
     veo = res["compiled_engines"]["veo"]["positive_prompt"]
     assert veo.count("Wet asphalt reflections") == 1
-    assert "[00:00-00:03]" in veo
+    assert "[00:00.0-00:03.0]" in veo
     flux = res["compiled_engines"]["flux"]["positive_prompt"]
     assert "[00:" not in flux
 
