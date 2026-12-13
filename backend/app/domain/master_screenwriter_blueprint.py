@@ -12,6 +12,8 @@ blueprint_presets.resolve_blueprint_contract() dan prompt engine screenwriter.
 
 from __future__ import annotations
 
+import math
+import re
 from typing import Any, Literal
 
 MASTER_BLUEPRINT_ID = "master_screenwriter_blueprint"
@@ -495,6 +497,185 @@ def detect_adjacent_beat_repetitions(scenes: list[dict[str, Any]], window: int =
                     hits.append({"mechanic": mech, "scenes": [uniq[i], uniq[j]], "span": uniq[j] - uniq[i]})
                     break
     return hits
+
+
+def format_scene_metadata_for_downstream(metadata: Any) -> str:
+    """One-line deterministic downstream summary of scene_metadata.
+
+    Used by the Director planner and ContinuousCompiler so canonical plant
+    phrases, payoff targets, and retention mechanics reach shot/clip
+    compilation explicitly instead of only sitting in the DB.
+    """
+    if not isinstance(metadata, dict):
+        return ""
+    parts: list[str] = []
+    plants = [str(x).strip() for x in (metadata.get("plant_phrases") or []) if str(x).strip()]
+    if plants:
+        parts.append("PLANTS=" + "; ".join(plants))
+    payoffs: list[str] = []
+    for item in metadata.get("payoff_targets") or []:
+        if isinstance(item, dict):
+            txt = str(item.get("payoff_action") or item.get("payoff") or item.get("action") or "").strip()
+        else:
+            txt = str(item or "").strip()
+        if txt:
+            payoffs.append(txt)
+    if payoffs:
+        parts.append("PAYOFFS=" + "; ".join(payoffs))
+    mechanics = [str(x).strip() for x in (metadata.get("retention_mechanisms") or metadata.get("mechanic_labels") or []) if str(x).strip()]
+    if mechanics:
+        parts.append("MECHANICS=" + ",".join(mechanics))
+    micro = str(metadata.get("micro_beat") or "").strip()
+    if micro:
+        parts.append(f"MICRO_BEAT={micro}")
+    return " | ".join(parts)
+
+
+def spoken_word_tokens(text: str) -> list[str]:
+    """Spoken tokens only (bracketed cues stripped), matching pacing metrics."""
+    spoken = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", str(text or "")).strip()
+    return re.findall(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*", spoken)
+
+
+def count_spoken_words(text: str | None) -> int:
+    return len(spoken_word_tokens(text or ""))
+
+
+def max_words_for_shot(duration_seconds: float, wps: float = 2.8) -> int:
+    """Deterministic per-shot word cap: floor(duration * wps). 5.0s @2.8 -> 14."""
+    try:
+        return max(1, int(math.floor(float(duration_seconds or 0.0) * float(wps or 2.8))))
+    except (TypeError, ValueError):
+        return 1
+
+
+def clamp_shot_dialogue(text: str | None, duration_seconds: float, wps: float = 2.8) -> str | None:
+    """Clamp one shot's spoken dialogue to its floor-WPS envelope.
+
+    Sentence-aware when possible (keep whole early sentences that fit), else
+    a hard word prefix. Non-spoken cues pass through untouched.
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    spoken_count = len(spoken_word_tokens(raw))
+    cap = max_words_for_shot(duration_seconds, wps)
+    if spoken_count <= cap:
+        return raw
+    if raw.lstrip().startswith("[") and not spoken_word_tokens(raw):
+        return raw
+    sentences = [c.strip() for c in re.split(r"(?<=[.!?])\s+", raw) if c.strip()]
+    kept: list[str] = []
+    used = 0
+    for sent in sentences:
+        n = len(spoken_word_tokens(sent))
+        if used + n <= cap:
+            kept.append(sent)
+            used += n
+        else:
+            break
+    if kept:
+        out = " ".join(kept).strip()
+        return out or None
+    words = raw.split()
+    out_words: list[str] = []
+    ws = 0
+    for w in words:
+        if re.fullmatch(r"\[[^\]]*\]", w):
+            continue
+        ws += len(spoken_word_tokens(w)) or 1
+        if ws > cap:
+            break
+        out_words.append(w)
+    out = " ".join(out_words).strip().rstrip(",;:—-")
+    if out and out[-1] not in ".!?":
+        out += "."
+    return out or None
+
+
+def split_dialogue_by_shot_caps(raw_text: str, shot_durations: list[float], wps: float = 2.8, *, distribute: bool = False) -> list[str | None]:
+    """Split dialogue across shots under each shot's floor WPS cap.
+
+    Hard guarantee: no shot exceeds ``floor(duration*wps)`` spoken words
+    (14w on a 5s shot). ``distribute=True`` spreads tokens evenly as the
+    legacy director splitter did (even for 2-word lines), then clamps.
+    ``distribute=False`` (default) packs whole clauses forward intact: a
+    clause moves to the next shot when it does not fit the remaining room;
+    only a clause longer than a full empty shot's cap is split at the
+    boundary, tail carrying forward; a lone over-cap clause falls back to
+    even distribution. A final safety clamp always enforces the cap.
+    """
+    raw = str(raw_text or "").strip()
+    durations = list(shot_durations or [10.0])
+    n = max(1, len(durations))
+    if not raw:
+        return [None] * n
+    caps = [max_words_for_shot(d, wps) for d in durations]
+    if n == 1:
+        return [clamp_shot_dialogue(raw, durations[0], wps)]
+    chunks: list[str | None] = [None] * n
+    if distribute:
+        all_tokens = spoken_word_tokens(raw)
+        if len(all_tokens) <= 2:
+            chunks[0] = clamp_shot_dialogue(raw, durations[0], wps)
+            return chunks
+        per = max(1, math.ceil(len(all_tokens) / n))
+        for i in range(n):
+            start_i = i * per
+            if start_i >= len(all_tokens):
+                chunks[i] = None
+            else:
+                piece = " ".join(all_tokens[start_i:min(len(all_tokens), (i + 1) * per)])
+                chunks[i] = clamp_shot_dialogue(piece, durations[i], wps)
+        return chunks
+    clauses = [c.strip() for c in re.split(r"(?<=[.!?;,])\s+", raw) if c.strip()] or [raw]
+    if len(clauses) == 1 and len(spoken_word_tokens(raw)) > caps[0]:
+        return split_dialogue_by_shot_caps(raw, durations, wps, distribute=True)
+    idx = 0
+    used_words = 0
+
+    def _append(i: int, text: str) -> None:
+        chunks[i] = (chunks[i] + " " + text).strip() if chunks[i] else text
+
+    for clause in clauses:
+        text = clause
+        while text and idx < n:
+            words_here = len(spoken_word_tokens(text))
+            room = caps[idx] - used_words
+            if words_here <= room:
+                _append(idx, text)
+                used_words += words_here
+                text = ""
+                break
+            if room <= 0:
+                idx += 1
+                used_words = 0
+                continue
+            if used_words > 0 and idx < n - 1:
+                idx += 1
+                used_words = 0
+                continue
+            if idx >= n - 1:
+                prefix = clamp_shot_dialogue(text, room / wps, wps) if room > 0 else None
+                if prefix:
+                    _append(idx, prefix)
+                    used_words += len(spoken_word_tokens(prefix))
+                text = ""
+                break
+            clamped = clamp_shot_dialogue(text, durations[idx], wps)
+            if not clamped:
+                idx += 1
+                used_words = 0
+                continue
+            _append(idx, clamped)
+            tail_words = spoken_word_tokens(text)[len(spoken_word_tokens(clamped)):]
+            text = " ".join(tail_words)
+            idx += 1
+            used_words = 0
+    for i in range(n):
+        if chunks[i]:
+            chunks[i] = clamp_shot_dialogue(chunks[i], durations[i], wps)
+    return chunks
 
 def build_scene_metadata(
     *,

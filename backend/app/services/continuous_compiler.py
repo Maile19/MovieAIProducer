@@ -17,6 +17,7 @@ from backend.app.services.audio_timeline import AudioTimelinePlanner
 from backend.app.services.seamless_template_loader import load_seamless_template, get_template_content
 from backend.app.core.config import get_settings
 from backend.app.core.sanitization import load_sanitization_rules
+from backend.app.domain.master_screenwriter_blueprint import format_scene_metadata_for_downstream
 
 class ContinuousCompiler:
     """Compiles deterministic multi-segment continuous flow chains from DNA Freeze + Dual-RAG."""
@@ -175,18 +176,59 @@ class ContinuousCompiler:
         finally:
             conn.close()
 
-    async def get_scene_beats(self, project_id: str) -> List[str]:
+    @staticmethod
+    def _format_scene_beat(slugline: str, narrative_goal: str, scene_metadata: Any = None) -> str:
+        """Slugline + goal + explicit scene_metadata summary for one beat."""
+        base = f"{slugline or ''}: {narrative_goal or ''}".strip()
+        summary = format_scene_metadata_for_downstream(scene_metadata if isinstance(scene_metadata, dict) else {})
+        return f"{base} | {summary}" if summary else base
+
+    @staticmethod
+    def _parse_placement_scene(placement: str) -> int:
+        """Scene number anchored by a placement string (PRE_SCENE_19 -> 19)."""
+        m = re.search(r"(\d+)", str(placement or ""))
+        return int(m.group(1)) if m else 0
+
+    async def get_scene_beats(self, project_id: str, placement: str = "PRE_SCENE_1", total_segments: int = 5, limit: int | None = None) -> List[str]:
+        """Ordered scene beats with scene_metadata forwarded explicitly.
+
+        When placement anchors a scene (e.g. PRE_SCENE_19), beats are ordered
+        so the anchor scene and its payoff window (anchor +/-1) come first,
+        so plant/payoff metadata locks every segment prompt. The default
+        PRE_SCENE_1 keeps plain scene_number order (scene 1-2 window first,
+        which is the same set a sequential chain starts from).
+        """
+        safe_limit = int(limit) if limit else max(12, int(total_segments or 5) + 2)
         async with self.db_engine.connect() as conn:
             try:
                 rows = (
                     await conn.execute(
-                        text("SELECT summary FROM scenes WHERE project_id = :pid ORDER BY scene_number ASC LIMIT 12"),
+                        text(
+                            "SELECT scene_number, slugline, narrative_goal, scene_metadata "
+                            "FROM scenes WHERE project_id = :pid ORDER BY scene_number ASC"
+                        ),
                         {"pid": project_id},
                     )
                 ).fetchall()
-                return [r[0] for r in rows if r[0]]
             except Exception:
                 return []
+        beats: list[tuple[int, str]] = []
+        for row in rows:
+            num, slug, goal, meta = row[0], row[1], row[2], row[3]
+            raw_meta: Any = meta
+            if isinstance(raw_meta, str):
+                try:
+                    raw_meta = json.loads(raw_meta)
+                except (TypeError, ValueError):
+                    raw_meta = {}
+            beats.append((int(num or 0), self._format_scene_beat(str(slug or ""), str(goal or ""), raw_meta)))
+        anchor = self._parse_placement_scene(placement)
+        if anchor and beats:
+            window = {anchor - 1, anchor, anchor + 1}
+            ordered = sorted(beats, key=lambda b: (0 if b[0] in window else 1, b[0]))
+        else:
+            ordered = beats
+        return [b for _, b in ordered[:safe_limit]]
 
     async def compile_manifest(
         self,
@@ -210,7 +252,7 @@ class ContinuousCompiler:
         
         dna_ctx = await self.confirm_dna_freeze(project_id)
         proj = dna_ctx["project"]
-        scene_beats = await self.get_scene_beats(project_id)
+        scene_beats = await self.get_scene_beats(project_id, placement=placement, total_segments=total_segments)
 
         # 1. Deterministic Invariance Lock
         invariance_spec = {
@@ -300,8 +342,8 @@ class ContinuousCompiler:
 
                 await conn.execute(
                     text(
-                        "INSERT INTO chain_segments (segment_id, chain_id, segment_index, compiled_prompt, negative_prompt, status, audio_start_sec, audio_end_sec) "
-                        "VALUES (:segment_id, :chain_id, :segment_index, :compiled_prompt, :negative_prompt, 'PENDING', :audio_start_sec, :audio_end_sec)"
+                        "INSERT INTO chain_segments (segment_id, chain_id, segment_index, compiled_prompt, negative_prompt, status, audio_start_sec, audio_end_sec, dna_anchor_refs) "
+                        "VALUES (:segment_id, :chain_id, :segment_index, :compiled_prompt, :negative_prompt, 'PENDING', :audio_start_sec, :audio_end_sec, :dna_anchor_refs)"
                     ),
                     {
                         "segment_id": seg_id,
@@ -311,6 +353,7 @@ class ContinuousCompiler:
                         "negative_prompt": self.NEGATIVE_GUARDRAIL,
                         "audio_start_sec": win["audio_start_sec"],
                         "audio_end_sec": win["audio_end_sec"],
+                        "dna_anchor_refs": json.dumps(dna_ctx["dna_anchor_refs"]),
                     },
                 )
                 segments_out.append({
@@ -330,6 +373,7 @@ class ContinuousCompiler:
             "mode": mode,
             "total_segments": total_segments,
             "prompt_strategy": prompt_strategy,
+            "scene_beats": scene_beats,
             "source_metadata": source_metadata,
             "audio_timeline": audio_plan,
             "segments": segments_out,

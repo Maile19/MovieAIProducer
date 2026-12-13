@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from starlette.concurrency import run_in_threadpool
 
 from backend.app.services.ffmpeg_chainer import FFmpegChainer
+from backend.app.services.provider_vault import list_configured_provider_keys
 from backend.app.services.video_orchestrator import get_job_status, start_render_job
 from backend.app.services.worker_pool import WorkerPoolService
 
@@ -20,6 +21,31 @@ class ChainOrchestrator:
     def __init__(self, db_engine: AsyncEngine) -> None:
         self.db_engine = db_engine
         self.pool = WorkerPoolService(db_engine)
+
+    @staticmethod
+    def _resolve_chain_provider(worker_provider: Optional[str]) -> str:
+        """Resolve the adapter provider_key for a continuous segment.
+
+        The worker pool label is not an adapter key: seeded accounts carry
+        provider='google_flow' (a Flow browser-session label) and operators
+        may register engine labels ('magi_2', 'seedance_2_5'). Vault keys are
+        adapter keys (sand_ai / byteplus_modelark / wavespeed / kie_ai /
+        fal_ai). Resolution order:
+
+        1. The worker label itself, when it is a configured adapter key.
+        2. 'auto_best' — the video orchestrator picks the cheapest
+           configured adapter across engines, so a configured Magi 2 /
+           Seedance 2.5 credential always wins over the label mismatch.
+        3. The raw label (legacy behavior) when no vault credential exists
+           at all; start_render_job then raises the honest
+           ProviderNotConfigured-style error instead of 'Unknown provider'.
+        """
+        configured = set(list_configured_provider_keys())
+        if worker_provider and worker_provider in configured:
+            return worker_provider
+        if configured:
+            return "auto_best"
+        return worker_provider or "auto_best"
 
     async def _render_single_segment(
         self,
@@ -41,6 +67,8 @@ class ChainOrchestrator:
             raise RuntimeError("No idle workers available in pool.")
 
         worker_id = worker["worker_id"]
+        # Stored in chain_segments.provider_used for audit; the adapter
+        # provider_key is resolved separately in the payload below.
         provider = worker["provider"]
         seg_id = seg["segment_id"]
         seg_idx = seg["segment_index"]
@@ -58,8 +86,10 @@ class ChainOrchestrator:
                 )
 
             dna_refs = json.loads(seg["dna_anchor_refs"]) if seg.get("dna_anchor_refs") else []
+            adapter_provider = self._resolve_chain_provider(provider)
             payload = {
-                "provider_key": provider,
+                "provider_key": adapter_provider,
+                "engine": provider if provider in ("magi_2", "seedance_2_5") else None,
                 "prompt": seg["compiled_prompt"],
                 "negative_prompt": seg["negative_prompt"],
                 "duration": 10,

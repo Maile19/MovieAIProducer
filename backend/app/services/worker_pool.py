@@ -85,14 +85,30 @@ class WorkerPoolService:
     async def acquire_next_worker(
         self, preferred_provider: str = "google_flow"
     ) -> Optional[Dict[str, Any]]:
-        """Atomically acquire the next available worker using Round-Robin within BEGIN IMMEDIATE."""
-        providers_to_try = [preferred_provider] + [
-            p for p in self.FALLBACK_PROVIDERS if p != preferred_provider
-        ]
+        """Atomically acquire the next available worker using Round-Robin within BEGIN IMMEDIATE.
 
+        Provider order is label-agnostic: the preferred label first, then
+        every other distinct provider present in the pool (engine labels
+        such as 'magi_2'/'seedance_2_5' included), so acquiring never
+        depends on a single hardcoded label matching the seeded rows.
+        """
         async with self.db_engine.connect() as conn:
             await conn.execute(text("BEGIN IMMEDIATE"))
             try:
+                # Distinct labels actually present, preferred first.
+                label_rows = (
+                    await conn.execute(
+                        text("SELECT DISTINCT provider FROM worker_accounts")
+                    )
+                ).fetchall()
+                present = [r[0] for r in label_rows if r[0]]
+                providers_to_try = [preferred_provider] + [
+                    p for p in present if p != preferred_provider
+                ] + [
+                    p for p in self.FALLBACK_PROVIDERS
+                    if p != preferred_provider and p not in present
+                ]
+
                 selected = None
                 for provider in providers_to_try:
                     row = (

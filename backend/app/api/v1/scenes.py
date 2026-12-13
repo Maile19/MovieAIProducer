@@ -281,6 +281,7 @@ async def _perform_auto_split(
         active_state=ctx_info["active_state"],
         speaking_character=ctx_info["speaker_name"],
         cinematic_techniques=ctx_info.get("cinematic_techniques"),
+        scene_metadata=dict(getattr(scene, "scene_metadata", None) or {}),
     )
 
     now = datetime.now(timezone.utc)

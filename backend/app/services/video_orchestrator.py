@@ -35,6 +35,25 @@ ADAPTERS: Dict[str, Type[BaseVideoAdapter]] = {
     "fal_ai": FalAIAdapter,
 }
 
+# Worker-account labels that are NOT video adapter keys. The continuous
+# worker pool seeds accounts with provider='google_flow' (a Flow browser
+# session label) and also accepts engine labels whose name never appears as
+# an adapter key. Mapping such a label straight into provider_key produced
+# "Unknown provider: google_flow" before any credential check. A payload
+# carrying one of these labels is resolved through auto_best instead.
+CONTINUOUS_WORKER_ALIASES = frozenset({
+    "google_flow",
+    "google-flow",
+    "flow",
+    "magi_2",
+    "magi-2",
+    "seedance_2_5",
+    "seedance-2-5",
+    "seedance_2.5",
+})
+
+CONTINUOUS_WORKER_ALIAS_PREFIX = "__worker_label__:"
+
 VIDEO_STORAGE_ROOT = "/home/ubuntu/storage/projects"
 EXPORT_OUTPUT_ROOT = "/home/ubuntu/storage/projects"
 AUDIO_STORAGE_ROOT = "/home/ubuntu/storage/projects"
@@ -100,6 +119,8 @@ def _engine_for_provider(provider_key: Optional[str], engine_key: Optional[str])
 def _resolve_provider_key(payload: Dict[str, Any]) -> str:
     provider_key = payload.get("provider_key")
     if provider_key != "auto_best":
+        if isinstance(provider_key, str) and provider_key.strip().lower() in CONTINUOUS_WORKER_ALIASES:
+            return CONTINUOUS_WORKER_ALIAS_PREFIX + provider_key.strip().lower()
         return provider_key
 
     engine_key = _engine_for_provider(None, payload.get("engine")) or next(iter(VIDEO_ENGINES))
@@ -285,7 +306,10 @@ def _prepare_audio(
     scene_id: str,
     context: Dict[str, Any],
 ) -> Dict[str, Any]:
-    if not payload.get("use_elevenlabs_audio", True):
+    # ElevenLabs runs ONLY when use_elevenlabs_audio is explicitly True.
+    # Missing/False flag (continuous chains always pass False) skips audio
+    # generation entirely. Pre-attached audio_url/audio_path pass through.
+    if payload.get("use_elevenlabs_audio") is not True:
         return payload
     if payload.get("audio_url") or payload.get("audio_path"):
         return payload
@@ -366,6 +390,24 @@ def start_render_job(project_id: str, scene_id: str, payload: Dict[str, Any]) ->
         raise VideoPipelineError("provider_key is required")
 
     engine_key = _engine_for_provider(provider_key, payload.get("engine"))
+    if not engine_key:
+        # A worker-account label (google_flow) is not an adapter key. Continuous
+        # orchestration resolves engine/worker labels before this point; if a
+        # labeled payload reaches the adapter layer, fall back to auto_best for
+        # the selected engine, or to the first registered engine. The resolved
+        # key then passes the credential check in get_adapter instead of the
+        # misleading Unknown provider error.
+        if isinstance(provider_key, str) and provider_key.startswith(CONTINUOUS_WORKER_ALIAS_PREFIX):
+            # Worker label (e.g. google_flow): route via auto_best for the
+            # label's engine. With no credential configured anywhere this
+            # still surfaces the honest ProviderNotConfigured-style error
+            # (with portal details) instead of Unknown provider.
+            label = provider_key[len(CONTINUOUS_WORKER_ALIAS_PREFIX):]
+            engine_hint = payload.get("engine") or label
+            provider_key = _resolve_provider_key({"provider_key": "auto_best", "engine": engine_hint})
+        else:
+            raise VideoPipelineError(f"Unknown provider: {provider_key}")
+        engine_key = _engine_for_provider(provider_key, payload.get("engine"))
     if not engine_key:
         raise VideoPipelineError(f"Unknown provider: {provider_key}")
 

@@ -230,12 +230,24 @@ class QCEvaluationEngine:
         # ------------------------------------------------------------------
         continuity_pts = 0
         matched_char = None
+        cast_known = bool(chars)
         if chars:
-            goal_lower = narrative_goal.lower()
-            dlg_lower = scene_dialogue.lower()
+            haystack = f"{narrative_goal.lower()} {scene_dialogue.lower()}"
+            haystack_tokens = {
+                tok.strip(".,:;!?\"'()[]{}")
+                for tok in haystack.replace("/", " ").replace("-", " ").split()
+            }
             for ch in chars:
                 c_name = str(getattr(ch, "name", "") or "").strip()
-                if c_name and (c_name.lower() in goal_lower or c_name.lower() in dlg_lower):
+                c_role_tokens = {
+                    tok.strip(".,:;!?\"'()[]{}")
+                    for tok in str(getattr(ch, "role", "") or "").strip().lower().replace("/", " ").replace("-", " ").split()
+                }
+                # Master Blueprint generation normally names dramatic roles
+                # (Protagonist/Antagonist) before cast names are locked. A
+                # matching role token is a valid cast anchor; it does not
+                # waive Voice DNA/state checks below.
+                if (c_name and c_name.lower() in haystack) or (c_role_tokens & haystack_tokens):
                     matched_char = ch
                     break
             if matched_char:
@@ -278,13 +290,11 @@ class QCEvaluationEngine:
                     f"Configure {target_state_code} wardrobe & expression anchor in Character Matrix.",
                 )
         else:
+            # Project-level pending state: do not repeat this one global gap as
+            # a scene warning on every audit. It remains visible through the
+            # project summary's top_gaps / pending flags (summarize_project_qc),
+            # and scene scores still reflect the missing DNA points.
             continuity_pts += 25
-            _add_issue(
-                "continuity_dna",
-                "WARNING",
-                "Project has no cast characters locked in Master Production Bible.",
-                "Generate or add at least one character with Voice DNA & 5-State progression.",
-            )
 
         has_cut_bridge = any(
             str(getattr(sh, "transition_type", "NONE") or "NONE").upper() in ("J_CUT", "L_CUT", "HARD_CUT")
@@ -477,15 +487,26 @@ class QCEvaluationEngine:
             "optical_coverage": int(min(100, max(0, optical_pts))),
             "asset_readiness": int(min(100, max(0, asset_pts))),
         }
-        overall_score_100 = round(sum(sub_scores.values()) / 4.0, 1)
+        # Calibration (Master Blueprint): continuum_score measures screenplay /
+        # shot-plan continuity. Asset readiness is production readiness (rendered
+        # character sheets and keyframes), reported separately below; pending
+        # media must not masquerade as narrative discontinuity. Hard-gate
+        # failures remain CRITICAL regardless of this averaging change.
+        continuum_subscores = {
+            "narrative_pacing": sub_scores["narrative_pacing"],
+            "continuity_dna": sub_scores["continuity_dna"],
+            "optical_coverage": sub_scores["optical_coverage"],
+        }
+        overall_score_100 = round(sum(continuum_subscores.values()) / 3.0, 1)
         overall_score = round(overall_score_100 / 100.0, 3)
+        production_readiness_score_100 = float(sub_scores["asset_readiness"])
 
         if critical_defects or overall_score_100 < 55.0:
             audit_status = "FAIL"
         elif overall_score_100 >= 80.0 and len(warnings) == 0:
             audit_status = "PASS"
         elif overall_score_100 >= 75.0 and len(critical_defects) == 0:
-            audit_status = "PASS" if len(warnings) <= 1 and asset_status != "pending_asset" else "WARN"
+            audit_status = "PASS" if len(warnings) <= 1 else "WARN"
         else:
             audit_status = "WARN"
 
@@ -498,6 +519,9 @@ class QCEvaluationEngine:
             "scene_number": getattr(scene, "scene_number", None),
             "overall_score": overall_score,
             "overall_score_100": overall_score_100,
+            "continuum_score_100": overall_score_100,
+            "production_readiness_score_100": production_readiness_score_100,
+            "cast_known": cast_known,
             "passed": audit_status == "PASS",
             "status": audit_status,
             "asset_status": asset_status,
@@ -538,6 +562,8 @@ class QCEvaluationEngine:
             return {
                 "project_id": project_id,
                 "continuum_score": 0.0,
+                "production_readiness_score": 0.0,
+                "cast_known": False,
                 "total_scenes": 0,
                 "pass_count": 0,
                 "warn_count": 0,
@@ -567,8 +593,13 @@ class QCEvaluationEngine:
                 _scene_index[_rec["scene_number"]] = _rec
         _beat_repetitions = detect_adjacent_beat_repetitions(list(_scene_index.values()))
 
+        has_cast = bool(characters)
         audits: list[dict[str, Any]] = []
         gap_counter: Counter[str] = Counter()
+        if not has_cast:
+            gap_counter[
+                "Project has no cast characters locked in Master Production Bible."
+            ] += 1
         pass_count = 0
         warn_count = 0
         fail_count = 0
@@ -591,6 +622,8 @@ class QCEvaluationEngine:
                 "scene_id": audit["scene_id"],
                 "scene_number": audit["scene_number"],
                 "overall_score_100": audit["overall_score_100"],
+                "production_readiness_score_100": audit.get("production_readiness_score_100", 0.0),
+                "cast_known": audit.get("cast_known", has_cast),
                 "status": audit["status"],
                 "asset_status": audit["asset_status"],
                 "hard_gate_failures": list(audit.get("hard_gate_failures") or []),
@@ -642,12 +675,17 @@ class QCEvaluationEngine:
                 ] += 1
 
         continuum_score = round(sum(a["overall_score_100"] for a in audits) / len(audits), 1)
+        production_readiness_score = round(
+            sum(a.get("production_readiness_score_100", 0.0) for a in audits) / len(audits), 1
+        ) if audits else 0.0
         overall_status = "FAIL" if fail_count > 0 else ("PASS" if warn_count == 0 and continuum_score >= 80.0 else "WARN")
         top_gaps = [{"message": msg, "affected_scenes": cnt} for msg, cnt in gap_counter.most_common(5)]
 
         return {
             "project_id": project_id,
             "continuum_score": continuum_score,
+            "production_readiness_score": production_readiness_score,
+            "cast_known": has_cast,
             "total_scenes": len(audits),
             "pass_count": pass_count,
             "warn_count": warn_count,

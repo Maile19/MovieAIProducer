@@ -39,6 +39,10 @@ from backend.app.domain.master_screenwriter_blueprint import (  # STEP 2 core dr
     default_scale_mode,
     detect_adjacent_beat_repetitions,
     extract_mechanic_labels,
+    format_scene_metadata_for_downstream,
+    clamp_shot_dialogue,
+    max_words_for_shot,
+    split_dialogue_by_shot_caps,
     normalize_plant_phrase,
     scale_directive,
 )
@@ -4257,6 +4261,7 @@ Return valid JSON in this exact structure:
         active_state: dict[str, Any] | str | None = None,
         speaking_character: str | None = None,
         cinematic_techniques: list[str] | None = None,
+        scene_metadata: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         """STEP 2 shot split: master cinematography directive drives the split.
 
@@ -4276,6 +4281,8 @@ Return valid JSON in this exact structure:
 
         parsed_shots: list[dict[str, Any]] | None = None
         try:
+            _meta_line = format_scene_metadata_for_downstream(scene_metadata or {})
+            _shot_caps = [max_words_for_shot(d) for d in shot_durations]
             prompt = (
                 f"Decompose Scene #{scene_number} ({safe_target:.1f}s) into EXACTLY {needed_shots} shot(s). "
                 f"Return JSON with key 'shots'; each shot: shot_number, duration_seconds {shot_durations}, "
@@ -4283,7 +4290,10 @@ Return valid JSON in this exact structure:
                 "MASTER CINEMATOGRAPHY (STEP 2): fast subtext dialogue must trigger blocking shifts, reframing, "
                 "angle changes, and DYNAMIC camera movement. Prefer tracking/pan/tilt/handheld codes over static locked shots; "
                 "consecutive shots must vary camera code. "
+                f"WPS WORD CAPS PER SHOT @2.8wps (hard limit, floor(duration*2.8)): {_shot_caps} words for durations {shot_durations}s. "
+                "Each shot dialogue MUST be <= its cap; split the scene line across shots, never exceed one shot's cap. "
                 f"Slugline: {slugline}. Goal: {narrative_goal}. Dialogue: {dialogue or ''}"
+                + (f" SCENE_METADATA (canonical plants/payoffs must stay literally visible/in action in the relevant shot): {_meta_line}" if _meta_line else "")
             )
             res = await asyncio.wait_for(
                 self._call_llm(
@@ -4301,17 +4311,9 @@ Return valid JSON in this exact structure:
             logger.info("plan_scene_shot_split_neutral_fallback: %s", exc)
 
         raw_dlg = (dialogue or "").strip()
-        dlg_chunks: list[str] = []
-        if raw_dlg and needed_shots > 1:
-            clauses = [c.strip() for c in re.split(r"(?<=[.!?;,])\s+", raw_dlg) if c.strip()]
-            if len(clauses) >= needed_shots:
-                dlg_chunks = clauses[: needed_shots - 1] + [" ".join(clauses[needed_shots - 1 :])]
-            else:
-                words = raw_dlg.split()
-                step = max(1, math.ceil(len(words) / needed_shots))
-                dlg_chunks = [" ".join(words[k * step : (k + 1) * step]).strip() for k in range(needed_shots)]
-        elif raw_dlg:
-            dlg_chunks = [raw_dlg]
+        # Deterministic WPS-capped packing: each shot gets at most
+        # floor(duration*2.8) spoken words (e.g. 14w on a 5s shot).
+        dlg_chunks = split_dialogue_by_shot_caps(raw_dlg, shot_durations) if raw_dlg else []
 
         valid_cuts = {"NONE", "J_CUT", "L_CUT", "HARD_CUT"}
         planned: list[dict[str, Any]] = []
@@ -4324,6 +4326,10 @@ Return valid JSON in this exact structure:
             if cut not in valid_cuts:
                 cut = "NONE"
             shot_dialogue = llm_shot.get("dialogue") if llm_shot.get("dialogue") is not None else fb_dlg
+            # Hard WPS cap per shot (floor(duration*2.8)); LLM overflow is
+            # deterministically clamped so a 5s shot never ships >14 words.
+            if shot_dialogue:
+                shot_dialogue = clamp_shot_dialogue(str(shot_dialogue), shot_durations[idx])
             # Act 2-4 quality patch: never repeat a previous shot's dialogue chunk
             # verbatim inside the same scene; fall back to the deterministic
             # non-overlapping chunk (or None) instead of duplicating text.
@@ -4358,6 +4364,7 @@ Return valid JSON in this exact structure:
                 "dialogue": shot_dialogue,
                 "transition_type": cut,
                 "coverage_style": str(coverage_style or "classic_coverage"),
+                "scene_metadata_summary": format_scene_metadata_for_downstream(scene_metadata or {}),
                 "time_segments": shot_segments,
                 "is_oner": False,
             })

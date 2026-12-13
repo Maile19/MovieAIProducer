@@ -34,6 +34,12 @@ from backend.app.domain.time_segments import (
     is_oner_marker,
     normalize_time_segments,
 )
+from backend.app.domain.master_screenwriter_blueprint import (
+    clamp_shot_dialogue,
+    format_scene_metadata_for_downstream,
+    max_words_for_shot,
+    split_dialogue_by_shot_caps,
+)
 
 logger = logging.getLogger("polya.director_blueprint")
 
@@ -212,6 +218,13 @@ class ForensicBlueprintLinter:
                 dlg = sh.get("dialogue")
                 wc = _count_spoken_words(dlg)
                 scene_spoken_words += wc
+                _shot_dur = float(sh.get("duration_seconds") or 0.0)
+                if dlg_cfg.spoken_dialogue_allowed and wc > 0 and _shot_dur > 0:
+                    _cap = max_words_for_shot(_shot_dur, dlg_cfg.wps_max)
+                    if wc > _cap:
+                        soft_warnings.append(
+                            f"Scene {s_num} Shot {idx}: spoken words ({wc}w) exceed per-shot WPS cap { _cap}w for {_shot_dur:.1f}s @ {dlg_cfg.wps_max:.1f} wps (floor)."
+                        )
                 if not dlg_cfg.spoken_dialogue_allowed and wc > 0:
                     critical_errors.append(
                         f"Scene {s_num} Shot {idx}: spoken words ({wc}w) violate non-verbal preset lock."
@@ -369,43 +382,27 @@ class PolyaDirectorBlueprintEngine:
         return durations
 
     @staticmethod
-    def _split_dialogue_across_shots(dialogue: str, shot_count: int) -> list[str | None]:
+    def _split_dialogue_across_shots(
+        dialogue: str,
+        shot_count: int,
+        shot_durations: list[float] | None = None,
+        wps: float = 2.8,
+    ) -> list[str | None]:
+        """Split scene dialogue across shots under per-shot floor WPS caps.
+
+        shot_durations/wps are additive: legacy callers pass only
+        (dialogue, shot_count) and get an even 5s-per-shot assumption.
+        """
         raw = (dialogue or "").strip()
+        n = max(1, int(shot_count or 1))
         if not raw:
-            return [None] * shot_count
-        if shot_count <= 1:
-            return [raw]
-        clauses = [c.strip() for c in re.split(r"(?<=[.!?;,])\s+", raw) if c.strip()]
-        if len(clauses) >= shot_count:
-            chunks = clauses[: shot_count - 1] + [" ".join(clauses[shot_count - 1 :])]
-            return chunks
-        # Act 2-4 quality patch: fewer clauses than shots — split by WORDS into
-        # non-overlapping chunks instead of repeating the full line on shot 1
-        # (previous behavior duplicated the entire dialogue chunk downstream).
-        words = raw.split()
-        if len(words) < shot_count:
-            return [raw] + [None] * (shot_count - 1)
-        per = len(words) // shot_count
-        chunks: list[str | None] = []
-        for i in range(shot_count):
-            start = i * per
-            end = (i + 1) * per if i < shot_count - 1 else len(words)
-            chunk = " ".join(words[start:end]).strip(" ,;")
-            chunks.append(chunk or None)
-        # Guarantee no verbatim repeats sneak back in.
-        seen: set[str] = set()
-        deduped: list[str | None] = []
-        for ch in chunks:
-            if ch is None:
-                deduped.append(None)
-                continue
-            key = ch.strip().lower()
-            if key in seen:
-                deduped.append(None)
-            else:
-                seen.add(key)
-                deduped.append(ch)
-        return deduped
+            return [None] * n
+        if shot_durations and len(shot_durations) == n:
+            # Explicit durations: clause-preserving packing under caps.
+            return split_dialogue_by_shot_caps(raw, list(shot_durations), wps)
+        # Legacy callers (no durations): even word-split assumed 5s shots,
+        # still clamped to the 14w per-shot cap by the splitter.
+        return split_dialogue_by_shot_caps(raw, [5.0] * n, wps, distribute=True)
 
     @staticmethod
     def _apply_reference_hooks(
@@ -488,7 +485,9 @@ class PolyaDirectorBlueprintEngine:
             shot_durs = cls._expected_shots_for_scene(
                 sc, contract, act_number, auto_split_shots, legacy_preset_data=legacy_preset_data
             )
-            dlg_parts = cls._split_dialogue_across_shots(str(sc.get("dialogue") or ""), len(shot_durs))
+            dlg_parts = cls._split_dialogue_across_shots(
+                str(sc.get("dialogue") or ""), len(shot_durs), shot_durs, dlg_cfg.wps_max
+            )
             cand_list = raw_plans.get(s_num) or []
 
             built_shots: list[dict[str, Any]] = []
@@ -544,6 +543,8 @@ class PolyaDirectorBlueprintEngine:
                         lead_sec = 0.0
 
                 shot_dlg = cand.get("dialogue") if cand.get("dialogue") is not None else dlg_parts[idx]
+                if shot_dlg and dlg_cfg.spoken_dialogue_allowed:
+                    shot_dlg = clamp_shot_dialogue(str(shot_dlg), dur_sec, dlg_cfg.wps_max)
                 if not dlg_cfg.spoken_dialogue_allowed:
                     if not shot_dlg or _count_spoken_words(shot_dlg) > 0:
                         beat_words = " ".join(str(sc.get("narrative_goal") or "kinetic action").split()[:8])
@@ -556,6 +557,16 @@ class PolyaDirectorBlueprintEngine:
                     "audio_lead_seconds": float(lead_sec),
                     "transition_policy": raw_trans,
                 }
+                _md_summary = format_scene_metadata_for_downstream(sc.get("scene_metadata") or {})
+                if _md_summary:
+                    layers["scene_metadata_summary"] = _md_summary
+                    layers["plant_phrases"] = list((sc.get("scene_metadata") or {}).get("plant_phrases") or [])
+                    layers["payoff_targets"] = list((sc.get("scene_metadata") or {}).get("payoff_targets") or [])
+                    layers["retention_mechanisms"] = list(
+                        (sc.get("scene_metadata") or {}).get("retention_mechanisms")
+                        or (sc.get("scene_metadata") or {}).get("mechanic_labels")
+                        or []
+                    )
                 if cand.get("visual_motif_cue") or sc.get("visual_motif_cue"):
                     layers["visual_motif_cue"] = str(cand.get("visual_motif_cue") or sc.get("visual_motif_cue"))
 
@@ -657,10 +668,14 @@ class PolyaDirectorBlueprintEngine:
                     if _source_is_oner(sc)
                     else " | ONER: false (standard camera lock on segments)"
                 )
+                _caps = [max_words_for_shot(d, eff_contract.screenwriter_config.dialogue_calibration.wps_max) for d in shot_durs]
+                _md = format_scene_metadata_for_downstream(sc.get("scene_metadata") or {})
                 scene_specs_lines.append(
-                    f"- Scene {s_num} (duration={sc.get('duration_target', 10.0)}s, required_shots={len(shot_durs)} {shot_durs}): "
+                    f"- Scene {s_num} (duration={sc.get('duration_target', 10.0)}s, required_shots={len(shot_durs)} {shot_durs}, "
+                    f"WPS_WORD_CAPS={_caps} words per shot @ {eff_contract.screenwriter_config.dialogue_calibration.wps_max:.1f} wps): "
                     f"{sc.get('slugline')} | Goal: {sc.get('narrative_goal')} | Dialogue: {sc.get('dialogue', '')} "
                     f"| Intent: {sc.get('transition_intent', '')}{hook_str}{oner_str}"
+                    + (f" | SCENE_METADATA (canonical plants/payoffs must stay literally visible/in action in the relevant shot): {_md}" if _md else "")
                 )
 
             dir_cfg = eff_contract.director_matrix_defaults
@@ -783,6 +798,23 @@ class PolyaDirectorBlueprintEngine:
                             "audio_lead_seconds": float(lead),
                             "transition_policy": trans,
                         }
+                        _md_summary2 = format_scene_metadata_for_downstream(sc.get("scene_metadata") or {})
+                        if _md_summary2:
+                            layers["scene_metadata_summary"] = _md_summary2
+                            layers["plant_phrases"] = list((sc.get("scene_metadata") or {}).get("plant_phrases") or [])
+                            layers["payoff_targets"] = list((sc.get("scene_metadata") or {}).get("payoff_targets") or [])
+                            layers["retention_mechanisms"] = list(
+                                (sc.get("scene_metadata") or {}).get("retention_mechanisms")
+                                or (sc.get("scene_metadata") or {}).get("mechanic_labels")
+                                or []
+                            )
+                        _shot_dlg = sh.get("dialogue")
+                        if _shot_dlg and eff_contract.screenwriter_config.dialogue_calibration.spoken_dialogue_allowed:
+                            _shot_dlg = clamp_shot_dialogue(
+                                str(_shot_dlg),
+                                min(10.0, float(sh.get("duration_seconds") or 5.0)),
+                                eff_contract.screenwriter_config.dialogue_calibration.wps_max,
+                            )
                         if sh.get("visual_motif_cue") or sc.get("visual_motif_cue"):
                             layers["visual_motif_cue"] = str(sh.get("visual_motif_cue") or sc.get("visual_motif_cue"))
                         shot_duration = min(10.0, float(sh.get("duration_seconds") or 5.0))
@@ -808,7 +840,7 @@ class PolyaDirectorBlueprintEngine:
                             "light_code": validate_matrix_code("light", str(sh.get("light_code"))) or dir_cfg.allowed_lights[0],
                             "act_code": validate_matrix_code("act", str(sh.get("act_code"))) or dir_cfg.allowed_acts[0],
                             "speed_code": validate_matrix_code("speed", str(sh.get("speed_code"))) or act_speeds[0],
-                            "dialogue": sh.get("dialogue"),
+                            "dialogue": _shot_dlg,
                             "transition_type": trans,
                             "fg_bg_layers": layers,
                             "time_segments": shot_segments,

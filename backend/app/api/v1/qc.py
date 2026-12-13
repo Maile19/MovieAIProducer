@@ -113,6 +113,39 @@ async def _execute_scene_audit(scene_id: str, session: AsyncSession) -> dict[str
         elif tr.get("structure_type") == "5_act":
             total_acts = 5
 
+    # Payoff validation is window-based (+/-1 scene), so a single-scene audit
+    # must see sibling scenes in the same project. Loading the project scene
+    # index keeps audit-scene results consistent with qc/summary; a lone-scene
+    # index previously produced false payoff FAILs for scenes 18/20.
+    all_scenes = list(
+        (
+            await session.execute(
+                select(SceneModel)
+                .where(SceneModel.project_id == scene.project_id)
+                .order_by(SceneModel.scene_number.asc())
+            )
+        ).scalars().all()
+    )
+    all_ids = [sc.id for sc in all_scenes]
+    shots_by_scene: dict[Any, list[Any]] = {}
+    if all_ids:
+        all_shots = list(
+            (
+                await session.execute(
+                    select(ShotModel)
+                    .where(ShotModel.scene_id.in_(all_ids))
+                    .order_by(ShotModel.shot_number.asc())
+                )
+            ).scalars().all()
+        )
+        for _sh in all_shots:
+            shots_by_scene.setdefault(_sh.scene_id, []).append(_sh)
+    scene_index: dict[int, dict[str, Any]] = {}
+    for sc in all_scenes:
+        rec = QCEvaluationEngine._scene_record(sc, shots_by_scene.get(sc.id, []))
+        if rec["scene_number"]:
+            scene_index[rec["scene_number"]] = rec
+
     return QCEvaluationEngine.audit_scene(
         scene=scene,
         shots=shots,
@@ -121,6 +154,8 @@ async def _execute_scene_audit(scene_id: str, session: AsyncSession) -> dict[str
         project=project,
         bible=bible,
         total_acts=total_acts,
+        scene_index=scene_index,
+        plant_ledger=QCEvaluationEngine._extract_plant_ledger(project),
     )
 
 

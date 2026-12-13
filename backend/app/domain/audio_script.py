@@ -171,15 +171,25 @@ class AudioScriptCompiler:
                 if chars:
                     goal_low = sc_goal.lower()
                     dlg_low = raw_dialogue.lower()
-                    matched_char = next(
-                        (
-                            c
-                            for c in chars
-                            if getattr(c, "name", "")
-                            and (c.name.lower() in dlg_low or c.name.lower() in goal_low)
-                        ),
-                        chars[0],
-                    )
+                    haystack_tokens = {
+                        tok.strip(".,:;!?\"'()[]{}")
+                        for tok in f"{goal_low} {dlg_low}".replace("/", " ").replace("-", " ").split()
+                    }
+                    for cand in chars:
+                        c_name = str(getattr(cand, "name", "") or "").strip()
+                        c_role_tokens = {
+                            tok.strip(".,:;!?\"'()[]{}")
+                            for tok in str(getattr(cand, "role", "") or "").strip().lower().replace("/", " ").replace("-", " ").split()
+                        }
+                        # Master Blueprint beats commonly name the role (Protagonist /
+                        # Antagonist) before cast names are locked. Use the same anchor
+                        # semantics as QC so speaker attribution does not fall back to
+                        # chars[0] for role-labelled scenes.
+                        if (c_name and (c_name.lower() in dlg_low or c_name.lower() in goal_low)) or (c_role_tokens & haystack_tokens):
+                            matched_char = cand
+                            break
+                    if matched_char is None:
+                        matched_char = chars[0]
 
                 speaker_name = getattr(matched_char, "name", None) or ("SFX / Ambience" if is_sfx else "Narrator")
                 voice_dna = str(getattr(matched_char, "voice_dna_profile", "") or "").strip() or None
@@ -199,9 +209,9 @@ class AudioScriptCompiler:
                         emotion_cue = str(getattr(st_obj, "expression_anchor", "") or getattr(st_obj, "state_label", "") or "Baseline")
 
                 transition = unit["transition_type"]
-                raw_lead = unit["fg_bg_layers"].get("audio_lead_seconds")
-                if isinstance(raw_lead, (int, float)):
-                    audio_lead = max(0.0, float(raw_lead))
+                timeline_audio_lead = unit["fg_bg_layers"].get("audio_lead_seconds")
+                if isinstance(timeline_audio_lead, (int, float)):
+                    audio_lead = max(0.0, float(timeline_audio_lead))
                 elif transition == "J_CUT":
                     audio_lead = 1.0
                 elif transition == "L_CUT":
