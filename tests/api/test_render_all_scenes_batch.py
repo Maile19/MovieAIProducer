@@ -583,3 +583,196 @@ def test_render_all_scenes_api_start_status_cancel_resume_and_proxy_check(
     assert res_data["current_scene_number"] == 1
     assert res_data["current_shot_number"] == 1
     assert res_data["active_flow_job_id"] is not None
+
+
+# ---------------------------------------------------------------------------
+# Muse Image batch: Global Acuan credential wiring + lifecycle parity
+# ---------------------------------------------------------------------------
+
+def _seed_muse_global_acuan(db_path: Path, project_id: str, api_key: str = "test-muse-key-123") -> None:
+    """Persist a saved Global Acuan Muse config exactly like Save Global Provider."""
+    from backend.app.api.v1.render_settings import encrypt_key
+
+    configs = {
+        "muse_image": {
+            "baseUrl": "https://api.meta.ai/v1",
+            "apiKey": encrypt_key(api_key),
+            "modelId": "muse-image-1.0",
+            "customModelId": None,
+        }
+    }
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS project_render_settings (
+            project_id TEXT PRIMARY KEY,
+            active_provider_id TEXT NOT NULL,
+            apply_to_all_scenes INTEGER NOT NULL DEFAULT 1,
+            provider_configs_json TEXT NOT NULL,
+            free_portals_json TEXT NOT NULL DEFAULT '[]',
+            video_portals_json TEXT NOT NULL DEFAULT '[]',
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO project_render_settings
+            (project_id, active_provider_id, apply_to_all_scenes, provider_configs_json, free_portals_json, video_portals_json)
+        VALUES (?, 'muse_image', 1, ?, '[]', '[]')
+        ON CONFLICT(project_id) DO UPDATE SET
+            active_provider_id = excluded.active_provider_id,
+            apply_to_all_scenes = 1,
+            provider_configs_json = excluded.provider_configs_json
+        """,
+        (str(project_id), json.dumps(configs)),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _create_muse_test_project(client: TestClient, auth_headers: dict[str, str], title: str) -> str:
+    proj_resp = client.post("/api/v1/projects", json={"title": title}, headers=auth_headers)
+    assert proj_resp.status_code == 201
+    project_id = proj_resp.json()["data"]["id"]
+
+    sc_resp = client.post(
+        f"/api/v1/projects/{project_id}/scenes",
+        json={"act_number": 1, "scene_number": 1, "slugline": "INT. HALL", "narrative_goal": "Enter hall"},
+        headers=auth_headers,
+    )
+    assert sc_resp.status_code == 201
+    scene_id = sc_resp.json()["data"]["id"]
+    client.post(f"/api/v1/scenes/{scene_id}/shots", json={"shot_number": 1, "duration_seconds": 5.0}, headers=auth_headers)
+    client.post(f"/api/v1/scenes/{scene_id}/shots", json={"shot_number": 2, "duration_seconds": 5.0}, headers=auth_headers)
+    return project_id
+
+
+def test_muse_batch_shot_forwards_global_acuan_credentials(monkeypatch: pytest.MonkeyPatch):
+    """run_muse_batch_shot_async must pass saved base_url/api_key/model to the adapter."""
+    import asyncio as _asyncio
+
+    captured: dict = {}
+
+    class _FakeResult:
+        local_url = "/media/images/muse-test.png"
+        local_path = "/tmp/muse-test.png"
+        model_id = "muse-image-1.0"
+        seed = 42
+
+    class _FakeAdapter:
+        async def generate_image(self, req):
+            captured["req"] = req
+            return _FakeResult()
+
+    monkeypatch.setattr(sbo, "UniversalImageAdapter", _FakeAdapter)
+
+    class _Job:
+        pass
+
+    class _Scene:
+        project_id = uuid.uuid4()
+
+    class _Shot:
+        fg_bg_layers = "{}"
+        shot_number = 1
+
+    result = _asyncio.run(
+        sbo.run_muse_batch_shot_async(
+            session=None,
+            job=_Job(),
+            scene=_Scene(),
+            shot=_Shot(),
+            prompt="A cinematic hall",
+            negative_prompt=None,
+            aspect_ratio="16:9",
+            reference_image_paths=None,
+            seed=None,
+            style_code="#Style 01",
+            filename_suffix="_s1_sh1",
+            base_url_override="https://api.meta.ai/v1",
+            api_key_override="test-muse-key-123",
+            model_id="muse-image-1.0",
+        )
+    )
+    assert result.local_url == "/media/images/muse-test.png"
+    req = captured["req"]
+    assert req.provider_id == "muse_image"
+    assert req.base_url_override == "https://api.meta.ai/v1"
+    assert req.api_key_override == "test-muse-key-123"
+    assert req.model_id == "muse-image-1.0"
+
+
+def test_muse_batch_start_cancel_resume_offline_proxy_and_global_acuan(
+    client: TestClient, auth_headers: dict[str, str], settings, monkeypatch: pytest.MonkeyPatch
+):
+    """Muse /start, /cancel and /resume must not depend on SOCKS5, must park jobs as
+    muse_queued, must cancel them on /cancel, and must relaunch the in-process
+    runner on /resume."""
+    project_id = _create_muse_test_project(client, auth_headers, "Muse Batch Film")
+    _seed_muse_global_acuan(Path(str(settings.database_path)), project_id)
+
+    async def _fast_rag(*args, **kwargs):
+        return {"positive_prompt": "Test muse batch prompt", "negative_prompt": ""}
+
+    monkeypatch.setattr(sbo.LivePromptTranspiler, "transpile_with_rag", staticmethod(_fast_rag))
+
+    # SOCKS5 offline: a Muse batch must still start (no proxy dependency).
+    monkeypatch.setattr(
+        rb_api,
+        "check_socks5_health",
+        lambda *a, **kw: {"healthy": False, "proxy_url": "socks5://127.0.0.1:10808", "detail": "offline"},
+    )
+    monkeypatch.setattr(
+        rb_api,
+        "get_cached_socks5_health",
+        lambda *a, **kw: {"healthy": False, "proxy_url": "socks5://127.0.0.1:10808", "detail": "offline"},
+    )
+    launched: list = []
+    monkeypatch.setattr(rb_api, "process_muse_batch_async", lambda bid: launched.append(bid))
+
+    start_res = client.post(
+        f"/api/v1/projects/{project_id}/render-all-scenes",
+        json={"provider": "muse_image"},
+        headers=auth_headers,
+    )
+    assert start_res.status_code == 201, start_res.text
+    start_data = start_res.json()["data"]
+    assert start_data["status"] == "running"
+    assert start_data["provider"] == "muse_image"
+    assert start_data["total_shots"] == 2
+    # muse_queued shots must surface as pending work.
+    assert start_data["queued_shots"] == 2
+    assert start_data["muse_queued_shots"] == 2
+    assert len(launched) == 1
+    batch_id = start_data["id"]
+
+    conn = sqlite3.connect(str(settings.database_path))
+    conn.row_factory = sqlite3.Row
+    statuses = [r[0] for r in conn.execute("SELECT status FROM flow_image_jobs WHERE batch_id = ?", (batch_id,)).fetchall()]
+    assert statuses and all(s == "muse_queued" for s in statuses)
+    conn.close()
+
+    # Cancel must also cancel muse_queued jobs (no orphans).
+    cancel_res = client.post(f"/api/v1/projects/{project_id}/render-all-scenes/cancel", headers=auth_headers)
+    assert cancel_res.status_code == 200
+    assert cancel_res.json()["data"]["status"] == "cancelled"
+
+    conn = sqlite3.connect(str(settings.database_path))
+    statuses = [r[0] for r in conn.execute("SELECT status FROM flow_image_jobs WHERE batch_id = ?", (batch_id,)).fetchall()]
+    assert statuses and all(s == "cancelled" for s in statuses)
+    conn.close()
+
+    # Resume (still SOCKS5 offline): allowed for Muse, relaunches runner,
+    # and resets jobs back to muse_queued.
+    resume_res = client.post(f"/api/v1/projects/{project_id}/render-all-scenes/resume", headers=auth_headers)
+    assert resume_res.status_code == 200, resume_res.text
+    res_data = resume_res.json()["data"]
+    assert res_data["status"] == "running"
+    assert res_data["provider"] == "muse_image"
+    assert len(launched) == 2
+
+    conn = sqlite3.connect(str(settings.database_path))
+    statuses = [r[0] for r in conn.execute("SELECT status FROM flow_image_jobs WHERE batch_id = ?", (batch_id,)).fetchall()]
+    assert statuses and all(s == "muse_queued" for s in statuses)
+    conn.close()

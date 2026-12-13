@@ -16,8 +16,15 @@ import sqlite3
 from typing import Any
 import uuid
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
+
+from backend.app.core.config import get_settings
+from backend.app.core.media_cleanup import (
+    safe_delete_old_media_file_async,
+    safe_delete_old_preview_file_async,
+)
 
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
 from backend.app.domain.character_prompt_compiler import (
@@ -25,7 +32,8 @@ from backend.app.domain.character_prompt_compiler import (
     resolve_scene_cast,
 )
 from backend.app.domain.transpiler import LivePromptTranspiler
-from backend.app.infrastructure.database.engine import run_sqlite_immediate_tx
+from backend.app.infrastructure.database.engine import create_database_engine, run_sqlite_immediate_tx
+from backend.app.infrastructure.database.session import create_session_factory
 from backend.app.infrastructure.database.models.character import (
     CharacterModel,
     CharacterStateModel,
@@ -33,7 +41,10 @@ from backend.app.infrastructure.database.models.character import (
 from backend.app.infrastructure.database.models.flow import (
     FlowAccountModel,
     FlowImageJobModel,
+    SceneRenderBatchModel,
 )
+from backend.app.infrastructure.universal_image_adapter import UniversalImageAdapter, UniversalImageRequest
+from backend.app.core import media_cleanup
 from backend.app.infrastructure.database.models.project import (
     MasterProductionBibleModel,
     ProjectModel,
@@ -197,6 +208,7 @@ async def _load_project_compile_context_async(
             "closeup_image_url": c.closeup_image_url,
             "front_image_url": c.front_image_url,
             "dna_seed": c.dna_seed,
+            "sheet_metadata": c.sheet_metadata,
         }
         for c in chars_orm
     ]
@@ -353,13 +365,15 @@ def _build_compile_spec(
         is_primary_or_first_shot=is_first,
         ignore_existing_preview=ignore_existing_preview,
     )
-    cast_refs = [
-        {
-            "closeup": e["character"].get("closeup_image_url"),
-            "front": e["character"].get("front_image_url"),
-        }
-        for e in cast_entries
-    ]
+    cast_refs = []
+    for e in cast_entries:
+        ch = e["character"]
+        ch_meta = ch.get("sheet_metadata") if isinstance(ch.get("sheet_metadata"), dict) else {}
+        anchors_stale = bool(ch_meta.get("downstream_anchor_stale"))
+        front_url = ch.get("front_image_url")
+        if anchors_stale and bool((ch_meta.get("front") or {}).get("anchor_stale")):
+            front_url = None
+        cast_refs.append({"closeup": ch.get("closeup_image_url"), "front": front_url})
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     return {
@@ -413,6 +427,268 @@ async def compile_target_flow_job_inputs_async(
         "character_match": spec.get("character_match"),
     }
 
+
+async def run_muse_batch_shot_async(
+    session: AsyncSession,
+    job: FlowImageJobModel,
+    scene: SceneModel,
+    shot: ShotModel | None,
+    *,
+    prompt: str,
+    negative_prompt: str | None,
+    aspect_ratio: str,
+    reference_image_paths: list[str] | None,
+    seed: int | None,
+    style_code: str,
+    filename_suffix: str,
+    delete_old_file: bool = True,
+    base_url_override: str | None = None,
+    api_key_override: str | None = None,
+    model_id: str | None = None,
+):
+    """Render one batch target with Muse Image, cleaning the replaced asset safely first."""
+    old_preview_url = None
+    if shot is not None:
+        old_preview_url = _parse_json_dict(shot.fg_bg_layers).get("preview_url")
+
+    req = UniversalImageRequest(
+        provider_id="muse_image",
+        model_id=model_id,
+        prompt=prompt,
+        negative_prompt=negative_prompt,
+        aspect_ratio=aspect_ratio,
+        seed=seed,
+        reference_image_paths=reference_image_paths or None,
+        style_code=style_code,
+        filename_suffix=filename_suffix,
+        base_url_override=base_url_override,
+        api_key_override=api_key_override,
+    )
+    result = await UniversalImageAdapter().generate_image(req)
+
+    # Remove the superseded asset only after the new image is safely on disk.
+    if old_preview_url:
+        if str(old_preview_url).startswith("/media/images/"):
+            await safe_delete_old_media_file_async(
+                session,
+                old_preview_url,
+                result.local_url,
+                delete_old_file=delete_old_file,
+            )
+        else:
+            await safe_delete_old_preview_file_async(session, old_preview_url, result.local_url)
+    return result
+
+
+def _resolve_muse_batch_credentials(project_id: uuid.UUID) -> dict[str, Any]:
+    """Resolve Muse Image credentials from the saved Global Acuan config.
+
+    Single-scene previews read ``project_render_settings`` (encrypted apiKey,
+    baseUrl, modelId) via ``resolve_effective_render_provider``. The batch
+    runner must use the exact same source — the historical bug was constructing
+    ``UniversalImageRequest`` without overrides, so the adapter fell back to the
+    empty ``muse_image_api_key`` env value and every batch shot failed with
+    "API Key is required".
+
+    ``respect_request_provider=True`` mirrors the explicit Muse Image button:
+    the saved Muse config is used even if the project's global active provider
+    is something else. When the resolved config has no key, returns an empty
+    ``api_key`` so callers can fail fast (the adapter's ``.env`` fallback still
+    applies inside ``UniversalImageAdapter`` when no override is supplied).
+    """
+    # Local import: render_settings imports from routes; avoid any import cycle
+    # at module load time in the orchestrator.
+    from backend.app.api.v1.render_settings import resolve_effective_render_provider
+
+    resolved = resolve_effective_render_provider(
+        project_id=str(project_id),
+        requested_provider="muse_image",
+        respect_request_provider=True,
+    )
+    return {
+        "base_url": (resolved.get("base_url") or "").strip() or None,
+        "api_key": (resolved.get("api_key") or "").strip() or None,
+        "model_id": (resolved.get("model_id") or "").strip() or None,
+    }
+
+
+async def process_muse_batch_async(batch_id: uuid.UUID) -> None:
+    """Execute a Muse Image batch sequentially inside FastAPI's async context.
+
+    Credentials (base_url / api_key / model_id) are resolved from the saved
+    Global Acuan (``project_render_settings``) — the same source single-scene
+    previews use — and re-resolved before every shot so pressing
+    "Save Global Provider" mid-batch takes effect on the next shot.
+    """
+    settings = get_settings()
+    engine = create_database_engine(settings.async_database_url)
+    session_factory = create_session_factory(engine)
+
+    try:
+        async with session_factory() as session:
+            batch = await session.get(SceneRenderBatchModel, batch_id)
+            if batch is None or batch.status != "running" or batch.provider != "muse_image":
+                return
+
+            # Fail fast when neither the Global Acuan config nor the adapter's
+            # env fallback provides a key — otherwise every shot fails one by one.
+            credentials = _resolve_muse_batch_credentials(batch.project_id)
+            if not credentials.get("api_key") and not (
+                get_settings().effective_muse_image_api_key or ""
+            ).strip():
+                err = (
+                    "Konfigurasi Muse Image (Global Acuan) belum memiliki API key. "
+                    "Simpan API key di panel AI Render Provider (Global Acuan), lalu jalankan ulang batch."
+                )
+                batch.status = "failed"
+                batch.last_error = err
+                batch.completed_at = datetime.now(timezone.utc)
+                batch.updated_at = datetime.now(timezone.utc)
+                await session.execute(
+                    update(FlowImageJobModel)
+                    .where(
+                        FlowImageJobModel.batch_id == batch.id,
+                        FlowImageJobModel.status == "muse_queued",
+                    )
+                    .values(status="failed", error_message=err)
+                )
+                await session.commit()
+                logger.warning(f"muse_batch_preflight_failed batch_id={batch.id} error={err}")
+                return
+
+            ctx = await _load_project_compile_context_async(session, batch.project_id)
+            style_code = ctx["style_code"]
+            jobs = list(
+                (
+                    await session.execute(
+                        select(FlowImageJobModel)
+                        .where(
+                            FlowImageJobModel.batch_id == batch.id,
+                            FlowImageJobModel.status == "muse_queued",
+                        )
+                        .order_by(FlowImageJobModel.created_at.asc())
+                    )
+                ).scalars().all()
+            )
+
+            for job in jobs:
+                fresh = await session.get(SceneRenderBatchModel, batch_id)
+                if fresh is None or fresh.status != "running":
+                    break
+                scene = await session.get(SceneModel, job.scene_id) if job.scene_id else None
+                if scene is None:
+                    job.status = "failed"
+                    job.error_message = "Scene not found"
+                    job.completed_at = datetime.now(timezone.utc)
+                    batch.failed_shots = int(batch.failed_shots or 0) + 1
+                    batch.last_error = "Scene not found"
+                    batch.updated_at = datetime.now(timezone.utc)
+                    await session.commit()
+                    continue
+                shot = await session.get(ShotModel, job.shot_id) if job.shot_id else None
+                primary_shot = (
+                    (
+                        await session.execute(
+                            select(ShotModel)
+                            .where(ShotModel.scene_id == scene.id)
+                            .order_by(ShotModel.shot_number.asc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if shot is None
+                    else (
+                        await session.execute(
+                            select(ShotModel)
+                            .where(ShotModel.scene_id == scene.id)
+                            .order_by(ShotModel.shot_number.asc())
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                )
+                try:
+                    compiled = await compile_target_flow_job_inputs_async(
+                        session,
+                        scene=scene,
+                        shot=shot,
+                        primary_shot=primary_shot,
+                        aspect_ratio=job.aspect_ratio or "16:9",
+                        provider_target="muse_image",
+                    )
+                    suffix = f"_s{scene.scene_number}_sh{(shot.shot_number if shot else 1) or 1}"
+                    # Re-resolve per shot: a fresh "Save Global Provider" applies immediately.
+                    credentials = _resolve_muse_batch_credentials(batch.project_id)
+                    result = await run_muse_batch_shot_async(
+                        session,
+                        job,
+                        scene,
+                        shot,
+                        prompt=compiled["prompt"],
+                        negative_prompt=compiled.get("negative_prompt"),
+                        aspect_ratio=compiled["aspect_ratio"],
+                        reference_image_paths=compiled.get("reference_image_paths"),
+                        seed=compiled.get("seed"),
+                        style_code=style_code,
+                        filename_suffix=suffix,
+                        delete_old_file=bool(batch.delete_old_files),
+                        base_url_override=credentials.get("base_url"),
+                        api_key_override=credentials.get("api_key"),
+                        model_id=credentials.get("model_id"),
+                    )
+                    if shot is not None:
+                        layers = _parse_json_dict(shot.fg_bg_layers)
+                        layers["preview_url"] = result.local_url
+                        layers["preview_provider"] = "muse_image"
+                        layers["preview_model"] = result.model_id
+                        layers["preview_seed"] = result.seed
+                        shot.fg_bg_layers = layers
+                        flag_modified(shot, "fg_bg_layers")
+                    job.status = "completed"
+                    job.error_message = None
+                    job.completed_at = datetime.now(timezone.utc)
+                    batch.completed_shots = int(batch.completed_shots or 0) + 1
+                    batch.active_flow_job_id = job.id
+                    batch.current_scene_id = scene.id
+                    batch.current_scene_number = scene.scene_number
+                    batch.current_shot_id = shot.id if shot else None
+                    batch.current_shot_number = shot.shot_number if shot else None
+                    batch.last_error = None
+                except Exception as exc:
+                    logger.warning(f"muse_batch_shot_failed job_id={job.id} error={exc}")
+                    job.status = "failed"
+                    job.error_message = str(exc)[:1000]
+                    job.completed_at = datetime.now(timezone.utc)
+                    batch.failed_shots = int(batch.failed_shots or 0) + 1
+                    batch.last_error = str(exc)[:500]
+                batch.updated_at = datetime.now(timezone.utc)
+                await session.commit()
+
+                all_jobs = list(
+                    (
+                        await session.execute(
+                            select(FlowImageJobModel).where(FlowImageJobModel.batch_id == batch.id)
+                        )
+                    ).scalars().all()
+                )
+                by_scene: dict[uuid.UUID, list[FlowImageJobModel]] = {}
+                for j in all_jobs:
+                    if j.scene_id is not None:
+                        by_scene.setdefault(j.scene_id, []).append(j)
+                batch.completed_scenes = sum(
+                    1 for sc_jobs in by_scene.values()
+                    if sc_jobs and all(j.status == "completed" for j in sc_jobs)
+                )
+                await session.commit()
+
+                await asyncio.sleep(2.0)
+
+            final = await session.get(SceneRenderBatchModel, batch_id)
+            if final is not None and final.status == "running":
+                final.status = "completed" if int(final.completed_shots or 0) > 0 else "failed"
+                final.completed_at = datetime.now(timezone.utc)
+                final.updated_at = datetime.now(timezone.utc)
+                await session.commit()
+    finally:
+        await engine.dispose()
 
 async def enqueue_batch_target_async(
     session: AsyncSession,
@@ -469,6 +745,7 @@ async def enqueue_full_batch_async(
     delete_old_file: bool,
     aspect_ratio: str = "16:9",
     provider_target: str = "google_flow",
+    provider: str = "google_flow",
     rag_concurrency: int = 8,
 ) -> list[FlowImageJobModel]:
     """Pre-compile Dual-RAG prompts in FastAPI async context and enqueue the entire batch up front.
@@ -550,7 +827,13 @@ async def enqueue_full_batch_async(
         spec: dict[str, Any] = entry["spec"]
 
         job_id = uuid.uuid4()
-        if is_first:
+        if provider == "muse_image":
+            # Muse jobs are executed in-process by process_muse_batch_async, never by the
+            # Google Flow Playwright worker. A distinct status keeps them out of its queue.
+            shot1_job_id_by_scene[scene.id] = job_id
+            depends_on = None
+            job_status = "muse_queued"
+        elif is_first:
             shot1_job_id_by_scene[scene.id] = job_id
             depends_on = None
             job_status = "queued"

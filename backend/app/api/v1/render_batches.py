@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 import uuid
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +31,7 @@ from backend.app.services.scene_batch_orchestrator import (
     compile_target_flow_job_inputs_async,
     enqueue_full_batch_async,
     is_scene_completed_for_skip,
+    process_muse_batch_async,
 )
 
 logger = structlog.get_logger(__name__)
@@ -42,6 +43,7 @@ class RenderAllScenesRequest(BaseModel):
     """Optional request payload for starting a Render All Scenes batch."""
 
     skip_completed_scenes: bool = False
+    provider: str = "google_flow" 
 
 
 async def _resolve_project_with_access(
@@ -104,6 +106,7 @@ async def _build_batch_status_payload(
                 "failed_shots": 0,
                 "processing_shots": 0,
                 "queued_shots": 0,
+                "muse_queued_shots": 0,
                 "waiting_parent_shots": 0,
                 "current_scene_index": 0,
                 "current_scene_id": None,
@@ -142,6 +145,7 @@ async def _build_batch_status_payload(
     processing_shots = 0
     queued_shots = 0
     waiting_parent_shots = 0
+    muse_queued_shots = 0
 
     active_account_id: int | None = None
     active_account_label: str | None = None
@@ -160,10 +164,14 @@ async def _build_batch_status_payload(
         processing_jobs = [j for j in batch_jobs if j.status == "processing"]
         queued_jobs = [j for j in batch_jobs if j.status == "queued"]
         waiting_jobs = [j for j in batch_jobs if j.status == "waiting_parent"]
+        muse_queued_jobs = [j for j in batch_jobs if j.status == "muse_queued"]
 
         processing_shots = len(processing_jobs)
-        queued_shots = len(queued_jobs)
+        # Muse batches park pending shots in muse_queued (never seen by the Flow
+        # worker); fold them into queued_shots so UI/progress never reads 0 pending.
+        queued_shots = len(queued_jobs) + len(muse_queued_jobs)
         waiting_parent_shots = len(waiting_jobs)
+        muse_queued_shots = len(muse_queued_jobs)
 
         if len(batch_jobs) >= max(1, batch.total_shots):
             jobs_by_scene: dict[uuid.UUID, list[FlowImageJobModel]] = {}
@@ -281,6 +289,7 @@ async def _build_batch_status_payload(
             "failed_shots": failed_shots,
             "processing_shots": processing_shots,
             "queued_shots": queued_shots,
+            "muse_queued_shots": muse_queued_shots,
             "waiting_parent_shots": waiting_parent_shots,
             "current_scene_index": batch.current_scene_index,
             "current_scene_id": current_scene_id,
@@ -307,28 +316,34 @@ async def _build_batch_status_payload(
 @router.post("/projects/{project_id}/render-all-scenes", status_code=status.HTTP_201_CREATED)
 async def start_render_all_scenes(
     project_id: str,
-    skip_completed_scenes: bool = Query(default=False),
+    background_tasks: BackgroundTasks,
     payload: RenderAllScenesRequest | None = Body(default=None),
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Start a persistent scene-level parallel Google Flow render batch across scenes & shots."""
+    request = payload or RenderAllScenesRequest()
     project = await _resolve_project_with_access(project_id, current_user, session)
 
-    proxy_url = await _get_socks5_proxy_url(session)
-    health = check_socks5_health(proxy_url)
-    if not health.get("healthy"):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error_code": "SOCKS5_PROXY_OFFLINE",
-                "message": (
-                    f"Proxy SOCKS5 Android ({health.get('proxy_url')}) sedang offline. "
-                    "Pastikan aplikasi SOCKS5 / reverse tunnel di HP Android sudah aktif."
-                ),
-                "proxy_detail": health.get("detail"),
-            },
-        )
+    # Muse Image (Meta Model API via UniversalImageAdapter) does not use the
+    # SOCKS5 Android tunnel; skip proxy health entirely for that provider.
+    if request.provider != "muse_image":
+        proxy_url = await _get_socks5_proxy_url(session)
+        health = check_socks5_health(proxy_url)
+        if not health.get("healthy"):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error_code": "SOCKS5_PROXY_OFFLINE",
+                    "message": (
+                        f"Proxy SOCKS5 Android ({health.get('proxy_url')}) sedang offline. "
+                        "Pastikan aplikasi SOCKS5 / reverse tunnel di HP Android sudah aktif."
+                    ),
+                    "proxy_detail": health.get("detail"),
+                },
+            )
+    else:
+        health = {"healthy": True, "detail": "Muse Image does not use SOCKS5"}
 
     existing_running = (
         await session.execute(
@@ -379,7 +394,7 @@ async def start_render_all_scenes(
         shots_by_scene.setdefault(sh.scene_id, []).append(sh)
 
     effective_skip_completed = bool(
-        skip_completed_scenes or (payload.skip_completed_scenes if payload else False)
+        request.skip_completed_scenes
     )
     if effective_skip_completed:
         scenes_to_render = [
@@ -405,7 +420,7 @@ async def start_render_all_scenes(
         id=uuid.uuid4(),
         project_id=project.id,
         status="running",
-        provider="google_flow",
+        provider=request.provider,
         overwrite=True,
         delete_old_files=True,
         total_scenes=total_scenes,
@@ -436,10 +451,13 @@ async def start_render_all_scenes(
         shots_by_scene=shots_by_scene,
         ignore_existing_preview=True,
         delete_old_file=True,
+        provider=request.provider,
     )
     batch.active_flow_job_id = created_jobs[0].id if created_jobs else None
     await session.commit()
     await session.refresh(batch)
+    if request.provider == "muse_image":
+        background_tasks.add_task(process_muse_batch_async, batch.id)
 
     logger.info(
         "render_all_scenes_started",
@@ -459,26 +477,43 @@ async def start_render_all_scenes(
 @router.post("/projects/{project_id}/render-all-scenes/resume", status_code=status.HTTP_200_OK)
 async def resume_render_all_scenes(
     project_id: str,
+    background_tasks: BackgroundTasks,
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Resume the latest failed or cancelled Render All Scenes batch without re-rendering completed shots."""
     project = await _resolve_project_with_access(project_id, current_user, session)
 
-    proxy_url = await _get_socks5_proxy_url(session)
-    health = check_socks5_health(proxy_url)
-    if not health.get("healthy"):
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail={
-                "error_code": "SOCKS5_PROXY_OFFLINE",
-                "message": (
-                    f"Proxy SOCKS5 Android ({health.get('proxy_url')}) sedang offline. "
-                    "Pastikan aplikasi SOCKS5 / reverse tunnel di HP Android sudah aktif."
-                ),
-                "proxy_detail": health.get("detail"),
-            },
+    batch = (
+        await session.execute(
+            select(SceneRenderBatchModel)
+            .where(SceneRenderBatchModel.project_id == project.id)
+            .order_by(SceneRenderBatchModel.created_at.desc())
+            .limit(1)
         )
+    ).scalar_one_or_none()
+    if not batch:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Belum ada batch render untuk project ini.")
+
+    # Muse Image (Meta Model API) does not use the SOCKS5 Android tunnel; only
+    # gate Google Flow batches behind the proxy health check (mirrors /start).
+    if batch.provider == "muse_image":
+        health = {"healthy": True, "detail": "Muse Image does not use SOCKS5"}
+    else:
+        proxy_url = await _get_socks5_proxy_url(session)
+        health = check_socks5_health(proxy_url)
+        if not health.get("healthy"):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error_code": "SOCKS5_PROXY_OFFLINE",
+                    "message": (
+                        f"Proxy SOCKS5 Android ({health.get('proxy_url')}) sedang offline. "
+                        "Pastikan aplikasi SOCKS5 / reverse tunnel di HP Android sudah aktif."
+                    ),
+                    "proxy_detail": health.get("detail"),
+                },
+            )
 
     existing_running = (
         await session.execute(
@@ -499,16 +534,6 @@ async def resume_render_all_scenes(
             },
         )
 
-    batch = (
-        await session.execute(
-            select(SceneRenderBatchModel)
-            .where(SceneRenderBatchModel.project_id == project.id)
-            .order_by(SceneRenderBatchModel.created_at.desc())
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if not batch:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Belum ada batch render untuk project ini.")
     if batch.status not in ("failed", "cancelled"):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -563,7 +588,8 @@ async def resume_render_all_scenes(
                 continue
             parent_job = job_by_id.get(job.depends_on_job_id) if job.depends_on_job_id else None
             if parent_job is not None and parent_job.status != "completed":
-                job.status = "waiting_parent"
+                # Muse jobs have no parent dependency (all run sequentially); never park as waiting_parent.
+                job.status = "muse_queued" if batch.provider == "muse_image" else "waiting_parent"
             else:
                 if parent_job is not None and parent_job.status == "completed" and job.scene_id:
                     sc_obj = scenes_by_id.get(job.scene_id)
@@ -579,7 +605,7 @@ async def resume_render_all_scenes(
                             ignore_existing_preview=bool(batch.overwrite),
                         )
                         job.reference_image_paths = compiled["reference_image_paths"] or None
-                job.status = "queued"
+                job.status = "muse_queued" if batch.provider == "muse_image" else "queued"
                 if resumed_first_job is None:
                     resumed_first_job = job
 
@@ -599,8 +625,8 @@ async def resume_render_all_scenes(
             if j.scene_id is not None and j.status == "completed"
         }
         for job in existing_jobs:
-            if job.status in ("failed", "cancelled", "processing", "queued"):
-                job.status = "queued"
+            if job.status in ("failed", "cancelled", "processing", "queued", "muse_queued", "waiting_parent"):
+                job.status = "muse_queued" if batch.provider == "muse_image" else "queued"
                 job.assigned_account_id = None
                 job.started_at = None
                 job.completed_at = None
@@ -641,6 +667,7 @@ async def resume_render_all_scenes(
                 shots_by_scene=remaining_shots_by_scene,
                 ignore_existing_preview=bool(batch.overwrite),
                 delete_old_file=bool(batch.delete_old_files),
+                provider=batch.provider,
             )
             if resumed_first_job is None and new_jobs:
                 resumed_first_job = new_jobs[0]
@@ -661,6 +688,11 @@ async def resume_render_all_scenes(
 
     await session.commit()
     await session.refresh(batch)
+
+    # Muse batches execute in-process; relaunch the runner (mirrors /start).
+    # Google Flow batches are picked up by the flow_image_worker daemon.
+    if batch.provider == "muse_image":
+        background_tasks.add_task(process_muse_batch_async, batch.id)
 
     logger.info(
         "render_all_scenes_resumed",
@@ -705,7 +737,7 @@ async def cancel_render_all_scenes(
                 await session.execute(
                     select(FlowImageJobModel).where(
                         FlowImageJobModel.batch_id == batch.id,
-                        FlowImageJobModel.status.in_(("queued", "processing", "waiting_parent")),
+                        FlowImageJobModel.status.in_(("queued", "processing", "waiting_parent", "muse_queued")),
                     )
                 )
             ).scalars().all()
@@ -721,7 +753,7 @@ async def cancel_render_all_scenes(
                     select(FlowImageJobModel).where(FlowImageJobModel.id == batch.active_flow_job_id)
                 )
             ).scalar_one_or_none()
-            if active_job and active_job.status in ("queued", "processing", "waiting_parent"):
+            if active_job and active_job.status in ("queued", "processing", "waiting_parent", "muse_queued"):
                 active_job.status = "cancelled"
                 active_job.error_message = "Batch cancelled by user"
                 active_job.completed_at = now_utc

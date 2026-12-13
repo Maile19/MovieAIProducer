@@ -865,6 +865,11 @@ export interface SceneRenderBatchStatus {
   completed_scenes: number;
   total_shots: number;
   completed_shots: number;
+  failed_shots?: number;
+  processing_shots?: number;
+  queued_shots?: number;
+  muse_queued_shots?: number;
+  waiting_parent_shots?: number;
   current_scene_index: number;
   current_scene_id?: string | null;
   current_scene_number?: number | null;
@@ -2429,10 +2434,12 @@ export const api = {
       return apiRequest("/previews/providers", { method: "GET" });
     },
     startRenderAll: async (
-      projectId: string
+      projectId: string,
+      provider: string = "google_flow"
     ): Promise<{ data: SceneRenderBatchStatus }> => {
       return apiRequest(`/projects/${projectId}/render-all-scenes`, {
         method: "POST",
+        body: JSON.stringify({ provider }),
       });
     },
     resumeRenderAll: async (

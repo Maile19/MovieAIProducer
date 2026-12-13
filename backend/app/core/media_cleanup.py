@@ -15,6 +15,7 @@ from typing import Any
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.core.config import get_settings
 from backend.app.infrastructure.database.engine import is_sqlite_locked_error, run_sqlite_immediate_tx
 from backend.app.infrastructure.database.models.character import (
     CharacterModel,
@@ -380,4 +381,128 @@ async def safe_delete_old_media_file_async(
         return False
     except Exception as exc:
         logger.warning("media_cleanup_delete_failed", path=str(target_path), error=str(exc))
+        return False
+
+
+def resolve_strict_preview_image_path(url_or_path: str | None) -> Path | None:
+    """Resolve an /api/v1/assets/previews/<file> URL to a file inside the preview storage root."""
+    if not url_or_path or not isinstance(url_or_path, str):
+        return None
+    clean = url_or_path.split("?")[0].strip()
+    for prefix in ("/api/v1/assets/previews/", "/assets/previews/"):
+        if clean.startswith(prefix):
+            fn = Path(clean[len(prefix):]).name
+            if not fn or fn != clean[len(prefix):]:
+                return None
+            root = get_settings().effective_preview_storage_path.resolve()
+            candidate = (root / fn).resolve()
+            try:
+                if candidate.is_relative_to(root) and candidate.is_file() and candidate.stat().st_size > 0:
+                    return candidate
+            except Exception:
+                return None
+            return None
+    return None
+
+
+def _dict_contains_active_filename(value: Any, filename: str) -> bool:
+    """Recursively check metadata for a filename, ignoring archival previous_1k_url keys."""
+    if isinstance(value, dict):
+        for key, val in value.items():
+            if key == "previous_1k_url":
+                continue
+            if _dict_contains_active_filename(val, filename):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_dict_contains_active_filename(v, filename) for v in value)
+    if isinstance(value, str):
+        return filename in value
+    return False
+
+
+async def is_preview_file_referenced_active_async(session: AsyncSession, file_path: Path) -> bool:
+    """True when any active character/state/shot/project reference still points at this preview file."""
+    filename = file_path.name
+    like_pat = f"%{filename}%"
+
+    char_cols = {
+        "closeup_image_url", "front_image_url", "side_image_url", "three_quarter_image_url",
+        "back_image_url", "tpose_image_url", "action_image_url", "expression_image_url",
+    }
+    stmt = select(CharacterModel.id).where(
+        or_(*[getattr(CharacterModel, col).like(like_pat) for col in char_cols])
+    ).limit(1)
+    if (await session.execute(stmt)).scalar_one_or_none() is not None:
+        return True
+
+    state_match = (
+        await session.execute(
+            select(CharacterStateModel.id).where(CharacterStateModel.image_url.like(like_pat)).limit(1)
+        )
+    ).scalar_one_or_none()
+    if state_match is not None:
+        return True
+
+    from backend.app.infrastructure.database.models.character_bank import CharacterBankModel
+
+    bank_cols = {
+        "primary_preview_url", "closeup_image_url", "front_image_url", "side_image_url",
+        "three_quarter_image_url", "back_image_url", "tpose_image_url", "action_image_url",
+        "expression_image_url",
+    }
+    bank_stmt = select(CharacterBankModel.id).where(
+        or_(*[getattr(CharacterBankModel, col).like(like_pat) for col in bank_cols])
+    ).limit(1)
+    if (await session.execute(bank_stmt)).scalar_one_or_none() is not None:
+        return True
+
+    for shot in (await session.execute(select(ShotModel))).scalars().all():
+        if _dict_contains_active_filename(shot.fg_bg_layers, filename):
+            return True
+    for ch in (await session.execute(select(CharacterModel))).scalars().all():
+        if _dict_contains_active_filename(ch.sheet_metadata, filename) or _dict_contains_active_filename(
+            ch.sheet_overrides, filename
+        ):
+            return True
+    for bank in (await session.execute(select(CharacterBankModel))).scalars().all():
+        if _dict_contains_active_filename(bank.sheet_metadata, filename) or _dict_contains_active_filename(
+            bank.states_snapshot, filename
+        ):
+            return True
+    for proj in (await session.execute(select(ProjectModel))).scalars().all():
+        if _dict_contains_active_filename(proj.settings, filename):
+            return True
+    return False
+
+
+async def safe_delete_old_preview_file_async(
+    session: AsyncSession,
+    old_url: str | None,
+    new_url: str | None,
+) -> bool:
+    """Delete a replaced preview file only when unreferenced and different from the new URL."""
+    if not old_url or not new_url:
+        return False
+    if old_url.split("?")[0].strip() == new_url.split("?")[0].strip():
+        return False
+    target = resolve_strict_preview_image_path(old_url)
+    if target is None:
+        logger.warning("preview_cleanup_unresolvable", url=old_url)
+        return False
+    try:
+        if await is_preview_file_referenced_active_async(session, target):
+            logger.info("preview_cleanup_skip_referenced", file=target.name)
+            return False
+    except Exception as exc:
+        logger.warning("preview_cleanup_ref_check_warning", file=target.name, error=str(exc))
+        return False
+    try:
+        target.unlink()
+        logger.info("preview_cleanup_deleted_old_file", path=str(target))
+        return True
+    except FileNotFoundError:
+        return False
+    except Exception as exc:
+        logger.warning("preview_cleanup_delete_failed", path=str(target), error=str(exc))
         return False

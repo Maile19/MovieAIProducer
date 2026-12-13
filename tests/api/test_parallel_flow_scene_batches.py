@@ -745,7 +745,7 @@ def test_warm_batch_limit_never_claims_or_strands_subsequent_job(
 
     sample_bytes = _make_jpeg_bytes()
 
-    def _fake_generate(page, selectors, job, account, is_warm=False):
+    def _fake_generate(page, selectors, job, account, is_warm=False, live_ref_paths=None, **_kwargs):
         jid = str(job["id"])
         assert jid in fiw.get_active_processing_job_ids()
         executed_jobs.append((jid, is_warm))

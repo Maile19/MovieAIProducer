@@ -49,6 +49,7 @@ from backend.app.infrastructure.database.engine import (
     is_sqlite_locked_error,
     run_sqlite_immediate_tx,
 )
+from backend.app.infrastructure.reference_paths import resolve_url_to_local_path
 from backend.app.services.character_bank_sync import sync_character_to_bank_sqlite
 from backend.app.services.scene_batch_orchestrator import (
     compile_and_enqueue_batch_target_sync,
@@ -1541,7 +1542,7 @@ def _compute_batch_rollups_sqlite(conn: sqlite3.Connection, batch_id: str) -> di
             COUNT(*) AS total_jobs,
             COALESCE(SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END), 0) AS completed_shots,
             COALESCE(SUM(CASE WHEN status IN ('failed', 'cancelled') THEN 1 ELSE 0 END), 0) AS failed_shots,
-            COALESCE(SUM(CASE WHEN status IN ('queued', 'processing', 'waiting_parent') THEN 1 ELSE 0 END), 0) AS remaining_jobs
+            COALESCE(SUM(CASE WHEN status IN ('queued', 'processing', 'waiting_parent', 'muse_queued') THEN 1 ELSE 0 END), 0) AS remaining_jobs
         FROM flow_image_jobs
         WHERE batch_id = ?
         """,
@@ -1666,6 +1667,83 @@ def _unlock_dependent_jobs_for_parent_tx(
     return unlocked
 
 
+def refresh_live_reference_paths(conn: sqlite3.Connection, job: sqlite3.Row) -> list[str] | None:
+    """Re-resolve visual anchors from current DB state right before a job executes.
+
+    Snapshots stored in flow_image_jobs.reference_image_paths become stale when the user
+    replaces a character anchor after the batch was enqueued. Scene/shot jobs reuse the
+    canonical batch resolver; character-sheet jobs read the live character row directly.
+    """
+    try:
+        keys = job.keys()
+        scene_id = str(job["scene_id"]) if "scene_id" in keys and job["scene_id"] else None
+        shot_id = str(job["shot_id"]) if "shot_id" in keys and job["shot_id"] else None
+        character_id = str(job["character_id"]) if "character_id" in keys and job["character_id"] else None
+
+        if scene_id and _table_exists(conn, "scenes"):
+            scene_row = conn.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
+            shot_row = (
+                conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
+                if shot_id and _table_exists(conn, "shots") else None
+            )
+            primary_shot_row = (
+                conn.execute(
+                    "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC LIMIT 1",
+                    (scene_id,),
+                ).fetchone()
+                if _table_exists(conn, "shots") else None
+            )
+            ignore_prev = bool(job["ignore_existing_preview"]) if "ignore_existing_preview" in keys else True
+            refs = resolve_batch_target_reference_paths_sync(
+                conn,
+                scene_row=scene_row,
+                shot_row=shot_row,
+                primary_shot_row=primary_shot_row,
+                ignore_existing_preview=ignore_prev,
+                is_primary_or_first_shot=shot_row is None or shot_id == str(primary_shot_row["id"]) if primary_shot_row else True,
+            )
+            return refs or None
+
+        if character_id and _table_exists(conn, "characters"):
+            row = conn.execute(
+                "SELECT closeup_image_url, front_image_url, sheet_metadata FROM characters WHERE id = ?",
+                (character_id,),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                meta = json.loads(row["sheet_metadata"]) if isinstance(row["sheet_metadata"], str) else (row["sheet_metadata"] or {})
+            except Exception:
+                meta = {}
+            stale = bool(meta.get("downstream_anchor_stale"))
+            front = row["front_image_url"] if not stale else None
+            if stale and bool((meta.get("front") or {}).get("anchor_stale")):
+                front = None
+            refs: list[str] = []
+            for url in (row["closeup_image_url"], front):
+                local = resolve_url_to_local_path(url)
+                if local and Path(local).is_file() and Path(local).stat().st_size > 0:
+                    refs.append(local)
+            return refs[:4] or None
+    except Exception as exc:
+        logger.warning(f"[AnchorRefresh] gagal me-refresh referensi live: {exc}")
+    return None
+
+
+def _persist_refreshed_reference_paths(conn: sqlite3.Connection, job_id: str, refs: list[str] | None) -> None:
+    if refs is None:
+        return
+    payload = json.dumps(refs)
+
+    def _tx(tx_conn: sqlite3.Connection) -> None:
+        tx_conn.execute(
+            "UPDATE flow_image_jobs SET reference_image_paths = ? WHERE id = ?",
+            (payload, job_id),
+        )
+
+    run_sqlite_immediate_tx(conn, _tx)
+
+
 def _cancel_dependent_jobs_for_parent_tx(
     conn: sqlite3.Connection,
     parent_job_id: str,
@@ -1786,7 +1864,7 @@ def _sync_parallel_batch_progress_tx(
     rep_job = conn.execute(
         """
         SELECT id, scene_id, shot_id FROM flow_image_jobs
-        WHERE batch_id = ? AND status IN ('processing', 'queued')
+        WHERE batch_id = ? AND status IN ('processing', 'queued', 'muse_queued')
         ORDER BY CASE WHEN status = 'processing' THEN 0 ELSE 1 END ASC, created_at ASC
         LIMIT 1
         """,
@@ -2843,6 +2921,7 @@ def execute_flow_generation(
     account: sqlite3.Row,
     is_warm: bool = False,
     target_resolution: str | None = None,
+    live_ref_paths: list[str] | None = None,
 ) -> bytes:
     """Execute single Google Flow image generation job with warm session reuse & telemetry."""
     t_start = time.perf_counter()
@@ -2854,7 +2933,11 @@ def execute_flow_generation(
     job_id = str(job["id"])
     prompt = job["prompt"]
     aspect_ratio = job["aspect_ratio"] or "16:9"
-    ref_paths = json.loads(job["reference_image_paths"]) if job["reference_image_paths"] else []
+    ref_paths = (
+        live_ref_paths
+        if live_ref_paths is not None
+        else (json.loads(job["reference_image_paths"]) if job["reference_image_paths"] else [])
+    )
 
     # Identifikasi jenis Card untuk logging diagnostik
     card_label = "Universal Asset"
@@ -3622,10 +3705,18 @@ def worker_thread_loop(worker_slot_id: int):
                     )
                     selectors = load_selectors()
                     selectors["target_resolution"] = target_resolution
+                    live_refs = None
+                    conn = get_db_connection()
+                    try:
+                        live_refs = refresh_live_reference_paths(conn, subsequent_job)
+                        _persist_refreshed_reference_paths(conn, job_id, live_refs)
+                    finally:
+                        conn.close()
                     with track_active_processing_job(job_id):
                         try:
                             raw_image = execute_flow_generation(
-                                warm_page, selectors, subsequent_job, warm_account, is_warm=True
+                                warm_page, selectors, subsequent_job, warm_account,
+                                is_warm=True, live_ref_paths=live_refs,
                             )
                             img_filename = f"{job_id}.jpg"
                             img_disk_path = MEDIA_DIR / img_filename
@@ -3768,7 +3859,16 @@ def worker_thread_loop(worker_slot_id: int):
                     )
                     page = context.pages[0] if context.pages else context.new_page()
 
-                    raw_image = execute_flow_generation(page, selectors, job, account, is_warm=False)
+                    live_refs = None
+                    conn = get_db_connection()
+                    try:
+                        live_refs = refresh_live_reference_paths(conn, job)
+                        _persist_refreshed_reference_paths(conn, job_id, live_refs)
+                    finally:
+                        conn.close()
+                    raw_image = execute_flow_generation(
+                        page, selectors, job, account, is_warm=False, live_ref_paths=live_refs
+                    )
 
                     img_filename = f"{job_id}.jpg"
                     img_disk_path = MEDIA_DIR / img_filename

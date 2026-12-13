@@ -50,8 +50,10 @@ export default function ScenesStoryboardPage() {
   const [showContinuityAudit, setShowContinuityAudit] = useState(false);
   const [batchStatus, setBatchStatus] = useState<SceneRenderBatchStatus | null>(null);
   const [isBatchActionLoading, setIsBatchActionLoading] = useState(false);
+  const [isMuseBatchLoading, setIsMuseBatchLoading] = useState(false);
   const [batchActionError, setBatchActionError] = useState<string | null>(null);
   const [confirmStartModalOpen, setConfirmStartModalOpen] = useState(false);
+  const [confirmMuseModalOpen, setConfirmMuseModalOpen] = useState(false);
   const [providerCatalog, setProviderCatalog] = useState<ProvidersCatalog | null>(null);
   const [defaultRenderConfig, setDefaultRenderConfig] = useState<SceneRenderConfig>(() =>
     loadSceneRenderConfig(projectId)
@@ -174,12 +176,16 @@ export default function ScenesStoryboardPage() {
     return () => clearInterval(timer);
   }, [projectId, batchStatus?.status, fetchBatchStatus]);
 
-  const handleStartRenderAll = async () => {
+  const handleStartRenderAll = async (provider: 'google_flow' | 'muse_image' = 'google_flow') => {
     if (!projectId) return;
-    setIsBatchActionLoading(true);
+    if (provider === "muse_image") {
+      setIsMuseBatchLoading(true);
+    } else {
+      setIsBatchActionLoading(true);
+    }
     setBatchActionError(null);
     try {
-      const res = await api.scenes.startRenderAll(projectId);
+      const res = await api.scenes.startRenderAll(projectId, provider);
       if (res?.data) {
         prevBatchProgressRef.current = {
           shots: res.data.completed_shots || 0,
@@ -189,13 +195,21 @@ export default function ScenesStoryboardPage() {
         setBatchStatus(res.data);
       }
       setConfirmStartModalOpen(false);
+      setConfirmMuseModalOpen(false);
       loadScenesData({ silent: true });
     } catch (err: any) {
-      setBatchActionError(err?.message || "Gagal memulai Render All Scenes (Google Flow).");
+      setBatchActionError(
+        err?.message ||
+          (provider === "muse_image"
+            ? "Gagal memulai Render All Scenes (Muse Image)."
+            : "Gagal memulai Render All Scenes (Google Flow).")
+      );
       setConfirmStartModalOpen(false);
+      setConfirmMuseModalOpen(false);
       fetchBatchStatus();
     } finally {
       setIsBatchActionLoading(false);
+      setIsMuseBatchLoading(false);
     }
   };
 
@@ -567,7 +581,7 @@ export default function ScenesStoryboardPage() {
         />
 
         {/* =========================================================================
-         * Render All Scenes (Google Flow) Sequential Batch Bar
+         * Render All Scenes (Google Flow / Muse Image) Sequential Batch Bar
          * ========================================================================= */}
         {scenes.length > 0 && (
           <div className="p-3.5 rounded-xl bg-panel border border-border/90 space-y-3 shadow-sm">
@@ -576,9 +590,9 @@ export default function ScenesStoryboardPage() {
                 <div className="flex flex-wrap items-center gap-2">
                   <Sparkles className="w-4 h-4 text-amber-400 shrink-0" />
                   <h2 className="font-cinzel text-xs sm:text-sm font-bold text-obsidian-primary uppercase tracking-wider">
-                    Render All Scenes (Google Flow)
+                    Render All Scenes (Multi-Provider Batch)
                   </h2>
-                  {batchStatus && (
+                  {batchStatus && batchStatus.provider !== "muse_image" && (
                     <span
                       className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono border ${
                         batchStatus.proxy_online
@@ -664,6 +678,19 @@ export default function ScenesStoryboardPage() {
                     </span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setConfirmMuseModalOpen(true)}
+                  disabled={isMuseBatchLoading || scenes.length === 0}
+                  className="px-3.5 py-2 rounded-lg bg-purple-600 hover:bg-purple-700 text-white font-bold text-xs flex items-center gap-1.5 transition-colors shadow-glow disabled:opacity-50"
+                >
+                  {isMuseBatchLoading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>Render All Scenes (Muse Image)</span>
+                </button>
               </div>
             </div>
 
@@ -687,11 +714,42 @@ export default function ScenesStoryboardPage() {
                   </button>
                   <button
                     type="button"
-                    onClick={handleStartRenderAll}
+                    onClick={() => handleStartRenderAll("google_flow")}
                     disabled={isBatchActionLoading}
                     className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas text-xs font-bold flex items-center gap-1.5"
                   >
                     {isBatchActionLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>Ya, Mulai Render Semua</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Inline Confirmation Prompt (Muse Image) */}
+            {confirmMuseModalOpen && (
+              <div className="p-3 rounded-lg bg-purple-500/10 border border-purple-500/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="text-xs text-purple-200 space-y-0.5">
+                  <p className="font-bold">Konfirmasi Render All Scenes (Muse Image)</p>
+                  <p className="text-[11px] text-purple-200/85">
+                    Seluruh {scenes.length} scene &amp; seluruh shot di dalamnya akan di-render ulang berurutan dari Scene #1 memakai konfigurasi Muse Image tersimpan pada AI Render Provider (Global Acuan). Gambar lama akan ditimpa dan file lamanya dihapus dari disk setelah gambar baru tersimpan.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmMuseModalOpen(false)}
+                    disabled={isMuseBatchLoading}
+                    className="px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-border text-xs text-obsidian-secondary font-medium"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleStartRenderAll("muse_image")}
+                    disabled={isMuseBatchLoading}
+                    className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 text-white text-xs font-bold flex items-center gap-1.5"
+                  >
+                    {isMuseBatchLoading && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                     <span>Ya, Mulai Render Semua</span>
                   </button>
                 </div>
