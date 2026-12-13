@@ -612,12 +612,14 @@ class PolyaDirectorBlueprintEngine:
         style_code: str | None = None,
         legacy_preset_data: dict[str, Any] | None = None,
         technique_slugs: list[str] | tuple[str, ...] | None = None,
+        db_blueprint: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Plan full 7-Layer DaVinci Matrix shots for all scenes in an Act via sequence-cluster batches."""
         eff_contract = contract or resolve_blueprint_contract(
             preset_id=None,
             total_scenes=max(50, len(scenes) * 4),
             project_style_code=style_code,
+            db_blueprint=db_blueprint,
         )
         eff_style = style_code or eff_contract.director_matrix_defaults.default_style_code
 

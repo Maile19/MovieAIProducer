@@ -31,6 +31,9 @@ from backend.app.infrastructure.database.models.project import (
     MasterProductionBibleModel,
     ProjectModel,
 )
+from backend.app.infrastructure.database.models.screenwriter_blueprint import (
+    ScreenwriterBlueprintModel,
+)
 from backend.app.infrastructure.database.models.story import (
     DialogueCalibrationCacheModel,
     SceneModel,
@@ -44,6 +47,7 @@ __all__ = [
     "ProjectModel",
     "MasterProductionBibleModel",
     "ProductionPresetModel",
+    "ScreenwriterBlueprintModel",
     "SceneModel",
     "ShotModel",
     "CharacterModel",

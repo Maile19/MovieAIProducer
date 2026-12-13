@@ -327,6 +327,13 @@ class BlueprintRuntimeContract(BaseModel):
     sanity_warnings: list[str] = Field(default_factory=list)
     # STEP 2 additive manifest (pillars + 6-aspect rubric) for consumers/UI/tests
     blueprint_manifest: dict[str, Any] = Field(default_factory=dict)
+    # Dynamic-blueprint registry fields (additive; populated when the
+    # contract was resolved from a screenwriter_blueprints DB row).
+    blueprint_db_id: str | None = None
+    blueprint_slug: str | None = None
+    blueprint_readiness_status: str | None = None
+    blueprint_is_active: bool = False
+    evaluation_srt_refs: list[dict[str, Any]] = Field(default_factory=list)
 
 
 # ==============================================================================
@@ -350,18 +357,60 @@ MASTER_PRESETS_BY_SLUG: dict[str, dict[str, Any]] = {p["slug"]: p for p in _RAW_
 
 
 
-def _master_blueprint_raw(total_scenes: int, project_style_code: str | None = None) -> dict[str, Any]:
-    """STEP 2 canonical raw blueprint: Master Screenwriter Blueprint pillars as contract data."""
+def _master_blueprint_raw(
+    total_scenes: int,
+    project_style_code: str | None = None,
+    db_blueprint: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """STEP 2 canonical raw blueprint: Master Screenwriter Blueprint pillars as contract data.
+
+    When ``db_blueprint`` (a screenwriter_blueprints row payload) is given,
+    its editable text content overrides the static text fields: prompt
+    block / pillars / quality rubric / act mandates, plus any structured
+    ``contract_raw`` overrides (cold_open, dialogue_calibration,
+    transition_rules, act_specs, emotional_arc_thesis, tagline, ...).
+    Structural defaults (director matrices, QC thresholds) stay static
+    unless overridden. Without ``db_blueprint`` the output is byte-identical
+    to the historical static blueprint.
+    """
     from backend.app.domain.master_screenwriter_blueprint import blueprint_manifest
 
     style = validate_matrix_code("style", project_style_code or "#Style 01") or "#Style 01"
     manifest = blueprint_manifest()
-    return {
-        "preset_id": MASTER_BLUEPRINT_ID,
-        "slug": MASTER_BLUEPRINT_SLUG,
-        "name": MASTER_BLUEPRINT_NAME,
+    db_content: dict[str, Any] = {}
+    if isinstance(db_blueprint, dict):
+        raw_content = db_blueprint.get("content")
+        db_content = dict(raw_content) if isinstance(raw_content, dict) else {}
+    contract_raw: dict[str, Any] = {}
+    if isinstance(db_content.get("contract_raw"), dict):
+        contract_raw = dict(db_content["contract_raw"])
+    # Editable text layer: manifest rebuilt from DB content when supplied.
+    if db_content.get("prompt_block") or db_content.get("pillars"):
+        manifest = {
+            "preset_id": (db_blueprint or {}).get("slug") or manifest.get("preset_id"),
+            "version": (db_blueprint or {}).get("version") or manifest.get("version"),
+            "slug": (db_blueprint or {}).get("slug") or manifest.get("slug"),
+            "name": (db_blueprint or {}).get("name") or manifest.get("name"),
+            "tagline": (db_blueprint or {}).get("tagline") or manifest.get("tagline"),
+            "pillars": db_content.get("pillars") or manifest.get("pillars", {}),
+            "quality_aspects": db_content.get("quality_aspects") or manifest.get("quality_aspects", []),
+            "quality_rubric": db_content.get("quality_rubric") or manifest.get("quality_rubric", {}),
+            "prompt_block": db_content.get("prompt_block") or manifest.get("prompt_block", ""),
+            "act_mandates": db_content.get("act_mandates") or manifest.get("act_mandates", {}),
+        }
+    act_mandates = manifest.get("act_mandates") or {}
+    default_act_specs = [
+        (1, "Act 1 — Cold Open & Threshold", 0.25, 10.0, act_mandates.get("1") or ACT_MANDATES[1]),
+        (2, "Act 2 — Escalation & Midpoint Reversal", 0.30, 10.0, act_mandates.get("2") or ACT_MANDATES[2]),
+        (3, "Act 3 — Descent & Twist Convergence", 0.25, 10.0, act_mandates.get("3") or ACT_MANDATES[3]),
+        (4, "Act 4 — Convergent Climax & Echo", 0.20, 10.0, act_mandates.get("4") or ACT_MANDATES[4]),
+    ]
+    raw: dict[str, Any] = {
+        "preset_id": (db_blueprint or {}).get("slug") or MASTER_BLUEPRINT_ID,
+        "slug": (db_blueprint or {}).get("slug") or MASTER_BLUEPRINT_SLUG,
+        "name": (db_blueprint or {}).get("name") or MASTER_BLUEPRINT_NAME,
         "category": "master_blueprint",
-        "tagline": MASTER_BLUEPRINT_TAGLINE,
+        "tagline": (db_blueprint or {}).get("tagline") or MASTER_BLUEPRINT_TAGLINE,
         "description": "Canonical Master Screenwriter Blueprint (STEP 2): cold open, plant-and-payoff, fair-play twist, micro-fluctuation, convergent climax.",
         "target_archetype": "Any genre/scale, including premise-driven epic warfare",
         "avoid_when": "",
@@ -371,12 +420,7 @@ def _master_blueprint_raw(total_scenes: int, project_style_code: str | None = No
         ),
         "kb_grounding": [MASTER_BLUEPRINT_ID],
         "aspect_ratio": "16:9",
-        "act_specs": [
-            (1, "Act 1 — Cold Open & Threshold", 0.25, 10.0, ACT_MANDATES[1]),
-            (2, "Act 2 — Escalation & Midpoint Reversal", 0.30, 10.0, ACT_MANDATES[2]),
-            (3, "Act 3 — Descent & Twist Convergence", 0.25, 10.0, ACT_MANDATES[3]),
-            (4, "Act 4 — Convergent Climax & Echo", 0.20, 10.0, ACT_MANDATES[4]),
-        ],
+        "act_specs": default_act_specs,
         "cold_open": {
             "mode": "in_media_res_30s",
             "enabled": True,
@@ -422,6 +466,13 @@ def _master_blueprint_raw(total_scenes: int, project_style_code: str | None = No
         "qc_thresholds": {},
         "blueprint_manifest": manifest,
     }
+    # Structured DB overrides (contract_raw) win over static defaults.
+    for key, value in contract_raw.items():
+        if value is not None:
+            raw[key] = value
+    if isinstance(raw.get("cold_open"), dict) and "separation_rule" not in raw["cold_open"]:
+        raw["cold_open"]["separation_rule"] = COLD_OPEN_SEPARATION_RULE
+    return raw
 
 
 # Backward-compatible alias (STEP 1 name imported by older callers)
@@ -434,6 +485,7 @@ def resolve_blueprint_contract(
     total_scenes: int = 50,
     user_overrides: dict[str, Any] | BlueprintUserOverrides | None = None,
     project_style_code: str | None = None,
+    db_blueprint: dict[str, Any] | None = None,
 ) -> BlueprintRuntimeContract:
     """STEP 2 resolver: the Master Screenwriter Blueprint is canonical.
 
@@ -441,10 +493,16 @@ def resolve_blueprint_contract(
     Blueprint — legacy presets/heuristic defaults are NOT resurrected. User
     overrides (cold open, retention reorder/custom blocks, transitions, WPS,
     motif/hooks) remain honored so scenes/director/QC contracts are unchanged.
+
+    Dynamic registry: when ``db_blueprint`` (a screenwriter_blueprints row
+    payload with slug/version/name/tagline/content/evaluation_srt_refs/
+    readiness_status/is_active) is supplied, its editable text drives the
+    manifest and its registry fields are copied onto the contract. Without
+    it, behavior is exactly the historical static resolution.
     """
     from backend.app.domain.master_screenwriter_blueprint import QUALITY_ASPECTS
 
-    raw = _master_blueprint_raw(total_scenes, project_style_code)
+    raw = _master_blueprint_raw(total_scenes, project_style_code, db_blueprint=db_blueprint)
     safe_total = max(4, min(500, int(total_scenes or 50)))
     overrides = (
         user_overrides
@@ -514,6 +572,7 @@ def resolve_blueprint_contract(
         split_dict = dict(dir_dict["shot_split_policy"]); split_dict["auto_split_shots"] = overrides.auto_split_shots; dir_dict["shot_split_policy"] = split_dict
     director_cfg = DirectorMatrixDefaults(**dir_dict)
     qc_cfg = QCThresholdsConfig(**raw["qc_thresholds"])
+    manifest_qa = raw.get("blueprint_manifest", {}).get("quality_aspects") or []
     sw_cfg = ScreenwriterConfig(
         structure_type="4_act",
         total_scenes=safe_total,
@@ -522,17 +581,21 @@ def resolve_blueprint_contract(
         dialogue_calibration=dialogue_cfg,
         rag_craft_filters=RAGCraftFilters(required_rule_codes=[MASTER_BLUEPRINT_ID]),
         blueprint_id=MASTER_BLUEPRINT_ID,
-        blueprint_version=MASTER_BLUEPRINT_VERSION,
+        blueprint_version=(
+            (db_blueprint or {}).get("version") if isinstance(db_blueprint, dict) else None
+        ) or MASTER_BLUEPRINT_VERSION,
         theme_statement="External conflict mirrors want vs need; subtext carries the theme, never exposition.",
         want_vs_need="Protagonist WANT (stated goal) vs NEED (unacknowledged truth) — resolved by active choice at climax.",
         plant_and_payoff_map=[],
         fair_play_twist_plan="Plan at least one fair-play twist: plant re-readable clues in Acts 1-2, converge in Act 3, pay off by protagonist choice in Act 4.",
         micro_fluctuation_plan="Vary micro-rhythm every 2-4 scenes (tension / organic comedy-irony / intimacy / complication); honor retention block order.",
-        quality_aspects=list(QUALITY_ASPECTS),
+        quality_aspects=list(manifest_qa) if manifest_qa else list(QUALITY_ASPECTS),
     )
+    db_slug = (db_blueprint or {}).get("slug") if isinstance(db_blueprint, dict) else None
+    db_version = (db_blueprint or {}).get("version") if isinstance(db_blueprint, dict) else None
     return BlueprintRuntimeContract(
         preset_id=MASTER_BLUEPRINT_ID,
-        preset_version=MASTER_BLUEPRINT_VERSION,
+        preset_version=db_version or MASTER_BLUEPRINT_VERSION,
         name=raw["name"],
         tagline=raw["tagline"],
         target_archetype=raw["target_archetype"],
@@ -547,6 +610,15 @@ def resolve_blueprint_contract(
         user_overrides=overrides,
         sanity_warnings=sanity_warnings,
         blueprint_manifest=raw.get("blueprint_manifest", {}),
+        blueprint_db_id=str(db_blueprint["id"]) if isinstance(db_blueprint, dict) and db_blueprint.get("id") else None,
+        blueprint_slug=db_slug,
+        blueprint_readiness_status=(db_blueprint or {}).get("readiness_status") if isinstance(db_blueprint, dict) else None,
+        blueprint_is_active=bool(db_blueprint.get("is_active")) if isinstance(db_blueprint, dict) else False,
+        evaluation_srt_refs=(
+            [dict(r) for r in (db_blueprint.get("evaluation_srt_refs") or []) if isinstance(r, dict)]
+            if isinstance(db_blueprint, dict)
+            else []
+        ),
     )
 
 

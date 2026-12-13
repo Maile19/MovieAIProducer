@@ -17,6 +17,7 @@ import {
   ChevronRight,
   Settings,
   Users,
+  ScrollText,
 } from "lucide-react";
 import { useAuth } from "@/hooks/useAuth";
 import { api, Project } from "@/lib/api";
@@ -76,6 +77,12 @@ export default function AppShell({
       href: "/character-bank",
       icon: Users,
       active: pathname === "/character-bank" || pathname?.startsWith("/character-bank/"),
+    },
+    {
+      name: "Master Blueprint",
+      href: "/master-blueprints",
+      icon: ScrollText,
+      active: pathname === "/master-blueprints" || pathname?.startsWith("/master-blueprints/"),
     },
     {
       name: "Settings & Flow Pool",

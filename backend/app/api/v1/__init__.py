@@ -13,6 +13,7 @@ from backend.app.api.v1.projects import router as projects_router
 from backend.app.api.v1.qc import router as qc_router
 from backend.app.api.v1.render_batches import router as render_batches_router
 from backend.app.api.v1.scenes import router as scenes_router
+from backend.app.api.v1.screenwriter_blueprints import router as screenwriter_blueprints_router
 from backend.app.api.v1.shots import router as shots_router
 from backend.app.api.v1.transpile import router as transpile_router
 from backend.app.api.v1.hermes_nova import router as hermes_nova_router
@@ -39,6 +40,7 @@ v1_router.include_router(presets_router)
 v1_router.include_router(bible_router)
 v1_router.include_router(character_bank_router)
 v1_router.include_router(look_dev_router)
+v1_router.include_router(screenwriter_blueprints_router)
 v1_router.include_router(scenes_router)
 v1_router.include_router(shots_router)
 v1_router.include_router(catalog_router)

@@ -302,6 +302,9 @@ def _ensure_sqlite_schema_sync(connection) -> None:
     if "production_presets" in inspector.get_table_names():
         from backend.app.infrastructure.database.blueprint_preset_seeder import seed_master_blueprint_presets_sync
         seed_master_blueprint_presets_sync(connection)
+    if "screenwriter_blueprints" in inspector.get_table_names():
+        from backend.app.infrastructure.database.blueprint_preset_seeder import seed_screenwriter_blueprints_sync
+        seed_screenwriter_blueprints_sync(connection)
 
 
 def create_app() -> FastAPI:

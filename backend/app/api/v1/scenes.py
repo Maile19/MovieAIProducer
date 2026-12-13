@@ -16,6 +16,10 @@ import logging
 
 logger = logging.getLogger(__name__)
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.infrastructure.database.models.screenwriter_blueprint import (
+    BLUEPRINT_READINESS_LABELS,
+)
+from backend.app.services.screenwriter_blueprint_service import get_active_db_blueprint
 from backend.app.services.scene_batch_orchestrator import stamp_shot_cast_bindings_async
 from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.blueprint_presets import (
@@ -708,7 +712,7 @@ def _resolve_project_context_resilient(
         return ctx, f"Resilient narrative context synthesized ({exc})"
 
 
-def _resolve_active_blueprint_contract(
+async def _resolve_active_blueprint_contract(
     project: ProjectModel,
     *,
     preset_id: str | None = None,
@@ -717,8 +721,22 @@ def _resolve_active_blueprint_contract(
     premise: str = "",
     enable_cold_open: bool | None = None,
     structure_type: str | None = None,
+    session: AsyncSession | None = None,
+    db_blueprint: dict[str, Any] | None = None,
 ) -> BlueprintRuntimeContract | None:
-    """Resolve active BlueprintRuntimeContract when a Master Preset is selected or already persisted."""
+    """Resolve active BlueprintRuntimeContract when a Master Preset is selected or already persisted.
+
+    Dynamic registry: when a session is supplied and no explicit
+    ``db_blueprint`` payload is given, the single active
+    screenwriter_blueprints row is loaded and passed to the resolver. Any
+    failure (table missing, no active row, DB error) falls back to the
+    static master blueprint so generation never breaks.
+    """
+    if db_blueprint is None and session is not None:
+        try:
+            db_blueprint = await get_active_db_blueprint(session)
+        except Exception:
+            db_blueprint = None
     settings_dict = project.settings if isinstance(project.settings, dict) else {}
     saved_contract = settings_dict.get("blueprint_contract")
     eff_preset = preset_id or (saved_contract.get("preset_id") if isinstance(saved_contract, dict) else None)
@@ -748,7 +766,118 @@ def _resolve_active_blueprint_contract(
         total_scenes=total_scenes,
         user_overrides=merged_overrides,
         project_style_code=project.target_style_code,
+        db_blueprint=db_blueprint,
     )
+
+
+def _blueprint_identity(db_blueprint: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Compact identity block for the currently active DB blueprint (UI/audit)."""
+    if not isinstance(db_blueprint, dict):
+        return None
+    status_value = str(db_blueprint.get("readiness_status") or "draft")
+    return {
+        "id": db_blueprint.get("id"),
+        "slug": db_blueprint.get("slug"),
+        "name": db_blueprint.get("name"),
+        "version": db_blueprint.get("version"),
+        "readiness_status": status_value,
+        "readiness_label": BLUEPRINT_READINESS_LABELS.get(status_value, status_value),
+        "is_active": bool(db_blueprint.get("is_active", True)),
+        "evaluation_srt_refs": [
+            dict(ref) for ref in (db_blueprint.get("evaluation_srt_refs") or []) if isinstance(ref, dict)
+        ],
+        "source": "db_active",
+    }
+
+
+def _contract_source(active_db: dict[str, Any] | None, snapshot_contract: Any) -> str:
+    if isinstance(active_db, dict):
+        return "db_active"
+    if isinstance(snapshot_contract, dict) and snapshot_contract:
+        return "snapshot"
+    return "static"
+
+
+def _blueprint_drift(
+    active_db: dict[str, Any] | None,
+    snapshot_contract: Any,
+) -> dict[str, Any]:
+    """Report whether the persisted project snapshot still matches the active registry row.
+
+    Generation always re-resolves the active blueprint, so drift is informational:
+    it tells operators that scenes generated earlier came from another version.
+    """
+    snapshot_id = None
+    snapshot_slug = None
+    snapshot_version = None
+    if isinstance(snapshot_contract, dict):
+        snapshot_id = snapshot_contract.get("blueprint_db_id") or snapshot_contract.get("preset_id")
+        snapshot_slug = snapshot_contract.get("blueprint_slug")
+        snapshot_version = snapshot_contract.get("preset_version")
+    active_id = active_db.get("id") if isinstance(active_db, dict) else None
+    active_slug = active_db.get("slug") if isinstance(active_db, dict) else None
+    active_version = active_db.get("version") if isinstance(active_db, dict) else None
+    has_snapshot = bool(snapshot_id or snapshot_slug)
+    has_active = bool(active_id or active_slug)
+    drift = has_snapshot and has_active and (
+        (snapshot_id or snapshot_slug) != (active_id or active_slug)
+        or (snapshot_version is not None and active_version is not None and str(snapshot_version) != str(active_version))
+    )
+    return {
+        "has_snapshot": has_snapshot,
+        "is_stale": drift,
+        "snapshot": {
+            "blueprint_id": snapshot_id,
+            "slug": snapshot_slug,
+            "version": snapshot_version,
+        },
+        "active": {
+            "blueprint_id": active_id,
+            "slug": active_slug,
+            "version": active_version,
+        },
+        "note": (
+            "Generation always re-resolves the active blueprint; regenerate scenes to realign stored output."
+            if drift
+            else "Stored snapshot matches the active blueprint."
+        ),
+    }
+
+
+async def _resolve_current_blueprint_contract(
+    project: ProjectModel,
+    session: AsyncSession,
+    *,
+    total_scenes: int | None = None,
+) -> tuple[dict[str, Any] | None, BlueprintRuntimeContract | None]:
+    """Read-only pairing of (active DB blueprint payload, freshly resolved contract).
+
+    Never raises: any DB/resolver failure degrades to (None, None) so read
+    endpoints keep serving the persisted snapshot instead of 500-ing.
+    """
+    try:
+        active_db = await get_active_db_blueprint(session)
+    except Exception:
+        active_db = None
+    if not isinstance(active_db, dict):
+        return None, None
+    settings_dict = project.settings if isinstance(project.settings, dict) else {}
+    raw_treatment = settings_dict.get("treatment")
+    treatment: dict[str, Any] = raw_treatment if isinstance(raw_treatment, dict) else {}
+    try:
+        scenes_total = int(total_scenes or treatment.get("total_scenes") or 50)
+    except (TypeError, ValueError):
+        scenes_total = 50
+    try:
+        contract = await _resolve_active_blueprint_contract(
+            project,
+            total_scenes=scenes_total,
+            session=session,
+            db_blueprint=active_db,
+        )
+    except Exception:
+        contract = None
+    return active_db, contract
 
 
 @router.get("/projects/{project_id}/blueprint/presets", status_code=status.HTTP_200_OK)
@@ -760,10 +889,20 @@ async def get_blueprint_master_presets(
     """Return the 5 Polya AI Screenwriter x Director Master Blueprint Presets & active project contract."""
     project = await _resolve_project(project_id, session)
     settings_dict = project.settings if isinstance(project.settings, dict) else {}
+    snapshot_contract = settings_dict.get("blueprint_contract")
+    active_db, fresh_contract = await _resolve_current_blueprint_contract(project, session)
+    effective_contract = (
+        fresh_contract.model_dump(mode="json")
+        if fresh_contract is not None
+        else snapshot_contract
+    )
     return {
         "data": {
             "presets": list_master_blueprint_presets(),
-            "active_contract": settings_dict.get("blueprint_contract"),
+            "active_contract": effective_contract,
+            "contract_source": _contract_source(active_db, snapshot_contract),
+            "active_blueprint": _blueprint_identity(active_db),
+            "blueprint_drift": _blueprint_drift(active_db, snapshot_contract),
             "project_style_code": project.target_style_code,
         }
     }
@@ -799,7 +938,7 @@ async def generate_blueprint_treatment(
         project, bible=bible, chars_data=chars_data, premise=payload.premise
     )
 
-    contract = _resolve_active_blueprint_contract(
+    contract = await _resolve_active_blueprint_contract(
         project,
         preset_id=payload.preset_id,
         total_scenes=payload.total_scenes,
@@ -807,6 +946,7 @@ async def generate_blueprint_treatment(
         premise=payload.premise,
         enable_cold_open=payload.enable_cold_open,
         structure_type=payload.structure_type,
+        session=session,
     )
 
     cold_open_cfg = (
@@ -904,7 +1044,7 @@ async def generate_blueprint_treatment_variants(
         project, bible=bible, chars_data=chars_data, premise=payload.premise
     )
 
-    contract = _resolve_active_blueprint_contract(
+    contract = await _resolve_active_blueprint_contract(
         project,
         preset_id=payload.preset_id,
         total_scenes=payload.total_scenes,
@@ -912,6 +1052,7 @@ async def generate_blueprint_treatment_variants(
         premise=payload.premise,
         enable_cold_open=payload.enable_cold_open,
         structure_type=payload.structure_type,
+        session=session,
     )
     cold_open_cfg = (
         contract.screenwriter_config.cold_open.model_dump(mode="json")
@@ -975,13 +1116,14 @@ async def generate_blueprint_act(
     )
 
     treatment = (project.settings or {}).get("treatment")
-    contract = _resolve_active_blueprint_contract(
+    contract = await _resolve_active_blueprint_contract(
         project,
         preset_id=payload.preset_id,
         total_scenes=payload.total_scenes,
         user_overrides=payload.user_overrides,
         enable_cold_open=payload.enable_cold_open,
         structure_type=payload.structure_type,
+        session=session,
     )
 
     structure_type = (
@@ -1288,7 +1430,11 @@ async def get_blueprint_status(
 
     settings_dict = project.settings or {}
     treatment = settings_dict.get("treatment")
-    blueprint_contract = settings_dict.get("blueprint_contract")
+    snapshot_contract = settings_dict.get("blueprint_contract")
+    active_db, fresh_contract = await _resolve_current_blueprint_contract(project, session)
+    blueprint_contract = (
+        fresh_contract.model_dump(mode="json") if fresh_contract is not None else snapshot_contract
+    )
     act_summaries = (treatment or {}).get("act_summaries", {})
     act_fallbacks = (treatment or {}).get("act_fallbacks", {})
     structure_type = (treatment or {}).get("structure_type", "4_act")
@@ -1321,6 +1467,10 @@ async def get_blueprint_status(
             "has_treatment": treatment is not None,
             "treatment": treatment,
             "blueprint_contract": blueprint_contract,
+            "blueprint_contract_snapshot": snapshot_contract,
+            "contract_source": _contract_source(active_db, snapshot_contract),
+            "active_blueprint": _blueprint_identity(active_db),
+            "blueprint_drift": _blueprint_drift(active_db, snapshot_contract),
             "total_scenes": total_scenes,
             "total_shots": total_shots,
             "act_counts": act_counts,

@@ -31,7 +31,12 @@ export function middleware(request: NextRequest) {
   }
 
   // Protected application routes
-  const isProtectedRoute = pathname.startsWith("/dashboard") || pathname.startsWith("/projects");
+  const isProtectedRoute =
+    pathname.startsWith("/dashboard") ||
+    pathname.startsWith("/projects") ||
+    pathname.startsWith("/master-blueprints") ||
+    pathname.startsWith("/character-bank") ||
+    pathname.startsWith("/settings");
 
   if (isProtectedRoute && !sessionCookie) {
     const loginUrl = request.nextUrl.clone();

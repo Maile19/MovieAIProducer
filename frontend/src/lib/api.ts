@@ -1364,6 +1364,64 @@ export async function apiRequest<T = unknown>(
   return (await response.text()) as unknown as T;
 }
 
+export type BlueprintReadinessStatus = "draft" | "siap_pakai" | "sempurna";
+
+export interface BlueprintSrtRef {
+  path: string;
+  label?: string | null;
+  project_id?: string | null;
+  scene_range?: string | null;
+}
+
+export interface ScreenwriterBlueprint {
+  id: string;
+  slug: string;
+  name: string;
+  version: string;
+  tagline: string;
+  description: string;
+  content?: Record<string, any>;
+  evaluation_srt_refs: BlueprintSrtRef[];
+  readiness_status: BlueprintReadinessStatus | string;
+  readiness_label?: string;
+  quality_evaluation?: Record<string, any>;
+  is_active: boolean;
+  is_system: boolean;
+  supersedes_id?: string | null;
+  sequence: number;
+  created_by_user_id?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ScreenwriterBlueprintListResponse {
+  data: ScreenwriterBlueprint[];
+  pagination: { limit: number; offset: number; count: number; total: number };
+}
+
+export interface ScreenwriterBlueprintCreateInput {
+  name: string;
+  slug?: string | null;
+  version?: string;
+  tagline?: string;
+  description?: string;
+  content?: Record<string, any>;
+  evaluation_srt_refs?: BlueprintSrtRef[];
+  readiness_status?: BlueprintReadinessStatus | string;
+  quality_evaluation?: Record<string, any>;
+  supersedes_id?: string | null;
+}
+
+export interface ScreenwriterBlueprintUpdateInput {
+  name?: string;
+  tagline?: string;
+  description?: string;
+  content?: Record<string, any>;
+  evaluation_srt_refs?: BlueprintSrtRef[];
+  readiness_status?: BlueprintReadinessStatus | string;
+  quality_evaluation?: Record<string, any>;
+}
+
 /* =====================================================================
  * API SDK Methods
  * ===================================================================== */
@@ -2633,6 +2691,73 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload),
       });
+    },
+  },
+
+  // Dynamic Master Blueprint registry (/screenwriter-blueprints)
+  screenwriterBlueprints: {
+    list: async (params?: {
+      slug?: string;
+      readiness_status?: string;
+      is_active?: boolean;
+      search?: string;
+      limit?: number;
+      offset?: number;
+      include_content?: boolean;
+    }): Promise<ScreenwriterBlueprintListResponse> => {
+      const qs = new URLSearchParams();
+      if (params?.slug) qs.set("slug", params.slug);
+      if (params?.readiness_status) qs.set("readiness_status", params.readiness_status);
+      if (params?.is_active !== undefined) qs.set("is_active", String(params.is_active));
+      if (params?.search) qs.set("search", params.search);
+      if (params?.limit !== undefined) qs.set("limit", String(params.limit));
+      if (params?.offset !== undefined) qs.set("offset", String(params.offset));
+      if (params?.include_content) qs.set("include_content", "true");
+      const suffix = qs.toString() ? `?${qs.toString()}` : "";
+      return apiRequest<ScreenwriterBlueprintListResponse>(`/screenwriter-blueprints${suffix}`);
+    },
+    getActive: async (): Promise<{ data: ScreenwriterBlueprint | null }> => {
+      return apiRequest<{ data: ScreenwriterBlueprint | null }>("/screenwriter-blueprints/active");
+    },
+    get: async (
+      blueprintId: string,
+      version?: string
+    ): Promise<{ data: ScreenwriterBlueprint }> => {
+      const qs = version ? `?version=${encodeURIComponent(version)}` : "";
+      return apiRequest<{ data: ScreenwriterBlueprint }>(
+        `/screenwriter-blueprints/${encodeURIComponent(blueprintId)}${qs}`
+      );
+    },
+    create: async (
+      payload: ScreenwriterBlueprintCreateInput
+    ): Promise<{ data: ScreenwriterBlueprint }> => {
+      return apiRequest<{ data: ScreenwriterBlueprint }>("/screenwriter-blueprints", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
+    update: async (
+      blueprintId: string,
+      payload: ScreenwriterBlueprintUpdateInput
+    ): Promise<{ data: ScreenwriterBlueprint }> => {
+      return apiRequest<{ data: ScreenwriterBlueprint }>(
+        `/screenwriter-blueprints/${encodeURIComponent(blueprintId)}`,
+        { method: "PUT", body: JSON.stringify(payload) }
+      );
+    },
+    activate: async (blueprintId: string): Promise<{ data: ScreenwriterBlueprint }> => {
+      return apiRequest<{ data: ScreenwriterBlueprint }>(
+        `/screenwriter-blueprints/${encodeURIComponent(blueprintId)}/activate`,
+        { method: "POST" }
+      );
+    },
+    remove: async (
+      blueprintId: string
+    ): Promise<{ data: { id: string; slug: string; version: string; message: string } }> => {
+      return apiRequest<{ data: { id: string; slug: string; version: string; message: string } }>(
+        `/screenwriter-blueprints/${encodeURIComponent(blueprintId)}`,
+        { method: "DELETE" }
+      );
     },
   },
 
