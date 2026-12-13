@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import re
 from typing import Any, Literal
 import uuid
 
@@ -102,6 +103,7 @@ class SceneCreateRequest(BaseModel):
 class SceneUpdateRequest(BaseModel):
     slugline: str | None = None
     narrative_goal: str | None = None
+    scene_metadata: dict[str, Any] | None = None
     duration_target: float | None = Field(default=None, ge=1.0, le=10.0)
     status: str | None = None
     dialogue: str | None = None
@@ -165,7 +167,7 @@ class BlueprintTreatmentRequest(BaseModel):
     )
     preset_id: str | None = Field(
         default=None,
-        description="Master Blueprint Preset ID (e.g. kinetic_retention_propulsion, prestige_psychological_crucible)",
+        description="Master Blueprint Preset ID (STEP 1: neutral; STEP 2 injects the new blueprint)",
     )
     user_overrides: dict[str, Any] | None = Field(
         default=None,
@@ -436,6 +438,7 @@ async def list_project_scenes(
                 "scene_number": s.scene_number,
                 "slugline": s.slugline,
                 "narrative_goal": s.narrative_goal,
+                "scene_metadata": dict(getattr(s, "scene_metadata", None) or {}),
                 "duration_target": s.duration_target,
                 "status": s.status,
                 "shots_count": shot_count,
@@ -723,7 +726,11 @@ def _resolve_active_blueprint_contract(
         if preset_slug.startswith("blueprint-"):
             eff_preset = (settings_dict.get("preset_data") or {}).get("storyboard_defaults", {}).get("preset_id")
     if not eff_preset:
-        return None
+        # STEP 3: Master Screenwriter Blueprint is canonical — always resolve a
+        # contract so treatment/act/shot prompts carry the pillars even when the
+        # caller omitted preset_id. Legacy behavior (None contract) is retired.
+        from backend.app.domain.master_screenwriter_blueprint import MASTER_BLUEPRINT_ID
+        eff_preset = MASTER_BLUEPRINT_ID
 
     merged_overrides: dict[str, Any] = {}
     if isinstance(saved_contract, dict) and isinstance(saved_contract.get("user_overrides"), dict):
@@ -1036,6 +1043,33 @@ async def generate_blueprint_act(
     act_summaries_raw = (project.settings.get("treatment", {})).get("act_summaries", {})
     prev_summaries = {int(k): v for k, v in act_summaries_raw.items() if k.isdigit()}
 
+    # Anti-repetition handover: mechanics/locations of already-stored scenes
+    # (previous acts) so the Act prompt can forbid near repeats deterministically.
+    _prior_mech: dict[int, list[str]] = {}
+    _prior_loc: dict[int, str] = {}
+    try:
+        _prior_stmt = (
+            select(SceneModel)
+            .where(SceneModel.project_id == project.id, SceneModel.scene_number < payload.act_number * 1000)
+            .order_by(SceneModel.scene_number.asc())
+        )
+        _prior_rows = (await session.execute(_prior_stmt)).scalars().all()
+        for _prow in _prior_rows:
+            _pnum = int(getattr(_prow, "scene_number", 0) or 0)
+            _pmeta = getattr(_prow, "scene_metadata", None) or {}
+            _plabels: list[str] = []
+            if isinstance(_pmeta, dict):
+                _plabels = [str(x) for x in (_pmeta.get("retention_mechanisms") or [])]
+            if _plabels:
+                _prior_mech[_pnum] = _plabels
+            _pslug = str(getattr(_prow, "slugline", "") or "").upper()
+            _m = re.search(r"(INT\.|EXT\.)\s*(.*?)\s*-", _pslug)
+            _ploc = _m.group(2).strip() if _m else _pslug.strip()
+            if _ploc:
+                _prior_loc[_pnum] = _ploc
+    except Exception:
+        _prior_mech, _prior_loc = {}, {}
+
     try:
         act_result = await writer.generate_act_scenes(
             act_number=payload.act_number,
@@ -1048,6 +1082,8 @@ async def generate_blueprint_act(
             cold_open_30s=cold_open_cfg,
             structure_type=structure_type,
             blueprint_contract=contract,
+            prior_scene_mechanics=_prior_mech,
+            prior_scene_locations=_prior_loc,
         )
     except Exception as exc:
         raise HTTPException(
@@ -1067,15 +1103,7 @@ async def generate_blueprint_act(
         if contract is not None:
             act_dist = contract.screenwriter_config.freytag_act_distribution[payload.act_number - 1]
             co_obj = contract.screenwriter_config.cold_open
-            mode_norm = (payload.duration_mode or "").lower()
-            if mode_norm == "flat_5s":
-                duration_target = 5.0
-            elif mode_norm == "flat_10s":
-                duration_target = 10.0
-            elif co_obj.enabled and co_obj.scene_range[0] <= s_num <= co_obj.scene_range[1]:
-                duration_target = 10.0
-            else:
-                duration_target = min(10.0, float(act_dist.target_scene_duration_sec or 10.0))
+            duration_target = _determine_scene_duration(payload.act_number, payload.duration_mode)
         elif cold_open_active and s_num in (1, 2, 3):
             duration_target = 10.0
         else:
@@ -1165,6 +1193,7 @@ async def generate_blueprint_act(
             scene_number=s_num,
             slugline=sc_info["slugline"],
             narrative_goal=sc_info["narrative_goal"],
+            scene_metadata=dict(sc_info.get("scene_metadata") or {}),
             duration_target=sc_info["duration_target"],
             status=sc_info["scene_status"],
             created_at=now,
@@ -1309,7 +1338,7 @@ async def batch_write_blueprint(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Full end-to-end staged generation: Phase A treatment followed by sequential Phase B Acts."""
-    structure_type = "5_act" if payload.preset_id else (payload.structure_type or "4_act")
+    structure_type = payload.structure_type or "4_act"
     bounds = get_act_bounds(payload.total_scenes, structure_type=structure_type)
     num_acts = len(bounds)
 
@@ -1424,6 +1453,7 @@ async def get_scene(
             "scene_number": scene.scene_number,
             "slugline": scene.slugline,
             "narrative_goal": scene.narrative_goal,
+            "scene_metadata": dict(getattr(scene, "scene_metadata", None) or {}),
             "duration_target": scene.duration_target,
             "status": scene.status,
             "dialogue": _extract_scene_dialogue(list(shots)),
@@ -1544,7 +1574,18 @@ async def update_scene(
     if payload.slugline is not None:
         scene.slugline = payload.slugline
     if payload.narrative_goal is not None:
-        scene.narrative_goal = payload.narrative_goal
+        from backend.app.domain.master_screenwriter_blueprint import clean_narrative_goal as _clean_goal
+
+        _cleaned, _labels = _clean_goal(payload.narrative_goal)
+        scene.narrative_goal = _cleaned or payload.narrative_goal
+        if _labels:
+            _meta = dict(getattr(scene, "scene_metadata", None) or {})
+            _existing = list(_meta.get("retention_mechanisms") or [])
+            _meta["retention_mechanisms"] = sorted(set(_existing) | set(_labels))
+            _meta["mechanic_labels"] = list(_meta["retention_mechanisms"])
+            scene.scene_metadata = _meta
+    if payload.scene_metadata is not None:
+        scene.scene_metadata = payload.scene_metadata
     if payload.duration_target is not None:
         scene.duration_target = payload.duration_target
     if payload.status is not None:

@@ -160,101 +160,25 @@ def test_rules_invariants_full_context_ingestion(client: TestClient, auth_header
     assert "#Prop 01" in user_msg or "Bog Iron Seal" in user_msg
 
 
+
 def test_rules_invariants_style_aware_clusters_and_conflict_guard():
-    """Gate 2: Verify style-aware negative clusters across contrasting styles + style-conflict guard check."""
+    """STEP 1: procedural rules are neutral skeletons; style sanitizer still strips conflicts."""
     engine = PolyaScreenwriterEngine()
-
-    # 1. Test #Style 07 (Photorealistic High Fantasy)
-    ctx_photo = ProjectNarrativeContext(
-        project_id="test_photo",
-        title="High Fantasy Epic",
-        synopsis="Knights in mist.",
-        genre_tone="Fantasy",
-        master_style_code="#Style 07",
-        style_name="Epic High Fantasy",
-        aesthetic_directives="Weathered leather, authentic chainmail",
-        color_grade_emulation="Desaturated earthen tones",
-        world_setting="Nordic Realm",
-    )
-    res_photo = engine._generate_procedural_rules_and_invariants(ctx_photo)
-    negs_photo = " ".join(res_photo["negative_prompts"]).lower()
-    assert "cartoonish 3d render" in negs_photo or "anime cel shading" in negs_photo
-    assert "photorealistic" not in negs_photo
-    assert "35mm film" not in negs_photo
-
-    # 2. Test #Style 15 (Anime Shinkai / Ufotable)
-    ctx_anime = ProjectNarrativeContext(
-        project_id="test_anime",
-        title="Sky Wanderers",
-        synopsis="Pilots across luminous clouds.",
-        genre_tone="Anime",
-        master_style_code="#Style 15",
-        style_name="Anime (Shinkai / Ufotable)",
-        aesthetic_directives="Hyper-detailed sky cloud formations, radiant god rays",
-        color_grade_emulation="Luminous ultramarine blues",
-        world_setting="Cloud Sea",
-    )
-    res_anime = engine._generate_procedural_rules_and_invariants(ctx_anime)
-    negs_anime = " ".join(res_anime["negative_prompts"]).lower()
-    assert "photorealistic live action" in negs_anime or "3d cgi gloss" in negs_anime
-    assert "anime" not in negs_anime
-    assert "cel shading" not in negs_anime
-
-    # 3. Test #Style 10 (Stylized 3D Animation)
-    ctx_3d = ProjectNarrativeContext(
-        project_id="test_3d",
-        title="Toy Kingdom",
-        synopsis="Animated toys venture out.",
-        genre_tone="Comedy Animation",
-        master_style_code="#Style 10",
-        style_name="DreamWorks / Illumination",
-        aesthetic_directives="Snappy comedic character timing, expressive cartoon eyes",
-        color_grade_emulation="High-contrast vibrant saturated primaries",
-        world_setting="Toy Room",
-    )
-    res_3d = engine._generate_procedural_rules_and_invariants(ctx_3d)
-    negs_3d = " ".join(res_3d["negative_prompts"]).lower()
-    assert "live-action photograph" in negs_3d or "realistic film grain" in negs_3d
-    assert "cartoonish 3d render" not in negs_3d
-    assert "3d render" not in negs_3d
-
-    # 4. Test #Style 13 (Stop-Motion Animation)
-    ctx_stopmotion = ProjectNarrativeContext(
-        project_id="test_stopmotion",
-        title="Clay Odyssey",
-        synopsis="Plasticine figures in miniature workshop.",
-        genre_tone="Whimsical Adventure",
-        master_style_code="#Style 13",
-        style_name="Stop-Motion Animation",
-        aesthetic_directives="Tactile plasticine / clay textures, visible fingerprint impressions",
-        color_grade_emulation="Studio miniature warm spotlights",
-        world_setting="Workshop",
-    )
-    res_stopmotion = engine._generate_procedural_rules_and_invariants(ctx_stopmotion)
-    negs_stopmotion = " ".join(res_stopmotion["negative_prompts"]).lower()
-    assert "smooth digital cgi" in negs_stopmotion or "60fps interpolation" in negs_stopmotion
-    assert "clay textures" not in negs_stopmotion
-    assert "stop-motion" not in negs_stopmotion
-
-    # 5. Test Programmatic Style-Conflict Sanitizer directly
-    # In #Style 15 (Anime), "anime cel shading" must be stripped even if LLM hallucinated it
+    for style_code, style_name in (("#Style 07", "Epic High Fantasy"), ("#Style 15", "Anime (Shinkai / Ufotable)"), ("#Style 10", "DreamWorks / Illumination"), ("#Style 13", "Stop-Motion Animation")):
+        ctx = ProjectNarrativeContext(project_id="t", title="T", synopsis="S", genre_tone="Drama", master_style_code=style_code, style_name=style_name, aesthetic_directives="", color_grade_emulation="", world_setting="W")
+        res = engine._generate_procedural_rules_and_invariants(ctx)
+        # Neutral skeleton: style anchor law present, no style-aware negative clusters injected
+        assert res["negative_prompts"] == []
+        assert any(style_code in law for law in res["continuity_rules"])
     raw_anime_neg = ["anime cel shading, lowres, blurry", "cartoonish 3D render, bad hands"]
     sanitized_anime = sanitize_negative_prompts_for_style(raw_anime_neg, "#Style 15")
     assert "anime cel shading" not in sanitized_anime[0].lower()
     assert "lowres, blurry" in sanitized_anime[0]
     assert "cartoonish 3d render" in sanitized_anime[1].lower()
-
-    # In #Style 10 (Stylized 3D), "cartoonish 3D render" must be stripped
     raw_3d_neg = ["cartoonish 3D render, lowres, blurry", "live action film grain"]
-    sanitized_3d = sanitize_negative_prompts_for_style(raw_3d_neg, "#Style 10")
-    assert "cartoonish 3d render" not in sanitized_3d[0].lower()
-    assert "lowres, blurry" in sanitized_3d[0]
-
-    # In #Style 13 (Stop-Motion), "clay textures" must be stripped
+    assert "cartoonish 3d render" not in sanitize_negative_prompts_for_style(raw_3d_neg, "#Style 10")[0].lower()
     raw_sm_neg = ["clay textures, blurry, missing digits", "hyper-glossy CGI"]
-    sanitized_sm = sanitize_negative_prompts_for_style(raw_sm_neg, "#Style 13")
-    assert "clay textures" not in sanitized_sm[0].lower()
-    assert "blurry, missing digits" in sanitized_sm[0]
+    assert "clay textures" not in sanitize_negative_prompts_for_style(raw_sm_neg, "#Style 13")[0].lower()
 
 
 def test_rules_invariants_llm_success_and_metadata_persistence(client: TestClient, auth_headers: dict[str, str]):

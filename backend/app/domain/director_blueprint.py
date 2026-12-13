@@ -154,6 +154,22 @@ class ForensicBlueprintLinter:
 
             scene_spoken_words = 0
             has_bridge = False
+            # Act 2-4 quality patch: duplicate dialogue chunk across shots = critical.
+            _seen_dlg: list[str] = []
+            for _sh in shots:
+                if not isinstance(_sh, dict):
+                    continue
+                _d = _sh.get("dialogue")
+                if _d is None:
+                    continue
+                _t = str(_d).strip().lower()
+                if _t and any(_t == _p or (len(_p) >= 12 and (_t in _p or _p in _t)) for _p in _seen_dlg):
+                    critical_errors.append(
+                        f"Scene {s_num}: duplicate dialogue chunk repeated across shots in same scene."
+                    )
+                    break
+                if _t:
+                    _seen_dlg.append(_t)
             for idx, sh in enumerate(shots, start=1):
                 for layer, key in (
                     ("cam", "camera_code"),
@@ -363,7 +379,33 @@ class PolyaDirectorBlueprintEngine:
         if len(clauses) >= shot_count:
             chunks = clauses[: shot_count - 1] + [" ".join(clauses[shot_count - 1 :])]
             return chunks
-        return [raw] + [None] * (shot_count - 1)
+        # Act 2-4 quality patch: fewer clauses than shots — split by WORDS into
+        # non-overlapping chunks instead of repeating the full line on shot 1
+        # (previous behavior duplicated the entire dialogue chunk downstream).
+        words = raw.split()
+        if len(words) < shot_count:
+            return [raw] + [None] * (shot_count - 1)
+        per = len(words) // shot_count
+        chunks: list[str | None] = []
+        for i in range(shot_count):
+            start = i * per
+            end = (i + 1) * per if i < shot_count - 1 else len(words)
+            chunk = " ".join(words[start:end]).strip(" ,;")
+            chunks.append(chunk or None)
+        # Guarantee no verbatim repeats sneak back in.
+        seen: set[str] = set()
+        deduped: list[str | None] = []
+        for ch in chunks:
+            if ch is None:
+                deduped.append(None)
+                continue
+            key = ch.strip().lower()
+            if key in seen:
+                deduped.append(None)
+            else:
+                seen.add(key)
+                deduped.append(ch)
+        return deduped
 
     @staticmethod
     def _apply_reference_hooks(
@@ -562,7 +604,7 @@ class PolyaDirectorBlueprintEngine:
     ) -> dict[str, Any]:
         """Plan full 7-Layer DaVinci Matrix shots for all scenes in an Act via sequence-cluster batches."""
         eff_contract = contract or resolve_blueprint_contract(
-            preset_id="mythic_freytag_saga",
+            preset_id=None,
             total_scenes=max(50, len(scenes) * 4),
             project_style_code=style_code,
         )

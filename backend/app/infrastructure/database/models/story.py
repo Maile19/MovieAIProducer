@@ -39,6 +39,13 @@ class SceneModel(Base):
         Text,
         nullable=False,
     )
+    # Act 2-4 quality patch: structured mechanic/plant/payoff metadata.
+    # Additive JSON column; narrative_goal stays the clean dramatic sentence.
+    scene_metadata: Mapped[dict] = mapped_column(
+        JSON,
+        default=dict,
+        nullable=False,
+    )
     duration_target: Mapped[float] = mapped_column(
         Float,
         default=10.0,

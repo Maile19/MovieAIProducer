@@ -384,6 +384,7 @@ def test_screenwriter_split_llm_failure_falls_back_deterministically():
 
 
 def test_screenwriter_split_oner_keeps_segment_camera():
+    """STEP 1: coverage_style no longer forces oner; LLM time_segments honored per shot."""
     llm = {
         "shots": [
             _llm_shot(
@@ -401,12 +402,11 @@ def test_screenwriter_split_oner_keeps_segment_camera():
         ]
     }
     planned = _run_split(llm, coverage="visceral_oner")
-    assert len(planned) == 1
-    assert planned[0]["is_oner"] is True
-    seg = planned[0]["time_segments"][0]
-    assert seg["camera_code"] == "#Cam 18"
-    assert seg["lens_code"] == "#Lens 04"
-    _valid_ranges(planned[0]["time_segments"], 10.0)
+    assert len(planned) == 2
+    assert planned[0]["is_oner"] is False
+    assert planned[0]["coverage_style"] == "visceral_oner"
+    _valid_ranges(planned[0]["time_segments"], planned[0]["duration_seconds"])
+
 
 
 # --- API auto-split persistence -------------------------------------------------
@@ -438,7 +438,7 @@ def test_auto_split_persists_time_segments_to_shot_layers(client: TestClient, au
         )
         assert split.status_code == 200, split.text
         shots = split.json()["data"]["shots"]
-        assert len(shots) == 3
+        assert len(shots) == 2  # STEP 1 neutral split: 10s -> 2 shots (legacy rapid_montage 3-shot lock removed)
         for shot in shots:
             segs = shot["fg_bg_layers"]["time_segments"]
             _valid_ranges(segs, shot["duration_seconds"])
@@ -456,5 +456,6 @@ def test_auto_split_persists_time_segments_to_shot_layers(client: TestClient, au
         )
         assert oner.status_code == 200, oner.text
         oner_shot = oner.json()["data"]["shots"][0]
-        assert oner_shot["fg_bg_layers"].get("is_oner") is True
-        _valid_ranges(oner_shot["time_segments"], 10.0)
+        assert oner_shot["fg_bg_layers"].get("is_oner") is False  # STEP 1: visceral_oner lock removed
+        assert len(oner.json()["data"]["shots"]) == 2
+        _valid_ranges(oner_shot["time_segments"], oner_shot["duration_seconds"])

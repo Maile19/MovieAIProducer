@@ -32,6 +32,16 @@ from backend.app.domain.isolated_training_catalog import (
     normalize_cinematic_techniques,
 )
 from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
+from backend.app.domain.master_screenwriter_blueprint import (  # STEP 2 core dramaturgy
+    MASTER_BLUEPRINT_PROMPT_BLOCK,
+    build_scene_metadata,
+    clean_narrative_goal,
+    default_scale_mode,
+    detect_adjacent_beat_repetitions,
+    extract_mechanic_labels,
+    normalize_plant_phrase,
+    scale_directive,
+)
 
 logger = logging.getLogger("polya.screenwriter")
 
@@ -144,61 +154,25 @@ _SLUG_TIME_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 
+# STEP 1 WIPE: legacy style writing directives / coverage presets / style optics removed.
+# Keys retained only so downstream consumers (hermes_engine, scenes, director advisor) keep their contracts.
 STYLE_FAMILY_WRITING_DIRECTIVES: dict[str, str] = {
-    "photorealistic": "Sparse-to-moderate naturalistic restraint (1.8-2.5 wps), 75% unspoken behavioral subtext, sensory foley & J/L-cut bridges.",
-    "stylized_3d": "Crisp rhythmic banter (2.2-2.8 wps), pose-to-pose silhouette & prop kineticism, 60% subtext with 3-5s visual shifts.",
-    "stop_motion": "Economical deadpan brevity (1.6-2.2 wps), tight miniature diorama materiality, tactile analog foley & stepped holds.",
-    "anime_2d": "High-contrast cadence ('ma' atmospheric stillness vs staccato declarations), graphic keyframe beats & L-cut ambient holds.",
+    "photorealistic": "",
+    "stylized_3d": "",
+    "stop_motion": "",
+    "anime_2d": "",
 }
 
 COVERAGE_STYLE_PRESETS: dict[str, dict[str, Any]] = {
-    "classic_coverage": {
-        "id": "classic_coverage",
-        "label": "Classic Coverage",
-        "description": "Establishing Master -> Medium / OTS Dialogue -> Close-Up emotional punch.",
-        "shot_blueprints": [
-            {"camera_code": "#Cam 04", "lens_code": "#Lens 01", "comp_code": "#Comp 01", "transition_type": "J_CUT"},
-            {"camera_code": "#Cam 07", "lens_code": "#Lens 02", "comp_code": "#Comp 05", "transition_type": "L_CUT"},
-            {"camera_code": "#Cam 02", "lens_code": "#Lens 03", "comp_code": "#Comp 03", "transition_type": "HARD_CUT"},
-        ],
-    },
-    "visceral_oner": {
-        "id": "visceral_oner",
-        "label": "Visceral Oner",
-        "description": "Unbroken kinetic tracking long take sustaining continuous tension.",
-        "single_shot": True,
-        "shot_blueprints": [
-            {"camera_code": "#Cam 18", "lens_code": "#Lens 04", "comp_code": "#Comp 04", "transition_type": "J_CUT"},
-        ],
-    },
-    "rapid_montage": {
-        "id": "rapid_montage",
-        "label": "Rapid Montage",
-        "description": "High-tempo kinetic micro-cuts for visceral action, prop reveals, or crisis escalation.",
-        "shot_blueprints": [
-            {"camera_code": "#Cam 19", "lens_code": "#Lens 04", "comp_code": "#Comp 03", "transition_type": "J_CUT"},
-            {"camera_code": "#Cam 23", "lens_code": "#Lens 02", "comp_code": "#Comp 02", "transition_type": "HARD_CUT"},
-            {"camera_code": "#Cam 01", "lens_code": "#Lens 05", "comp_code": "#Comp 04", "transition_type": "HARD_CUT"},
-            {"camera_code": "#Cam 25", "lens_code": "#Lens 03", "comp_code": "#Comp 01", "transition_type": "L_CUT"},
-        ],
-    },
-    "intimate_subtext": {
-        "id": "intimate_subtext",
-        "label": "Intimate Subtext",
-        "description": "Restrained close-ups, reaction holds, and L-Cut silence isolating inner conflict.",
-        "shot_blueprints": [
-            {"camera_code": "#Cam 03", "lens_code": "#Lens 03", "comp_code": "#Comp 01", "transition_type": "L_CUT"},
-            {"camera_code": "#Cam 02", "lens_code": "#Lens 05", "comp_code": "#Comp 02", "transition_type": "L_CUT"},
-            {"camera_code": "#Cam 01", "lens_code": "#Lens 03", "comp_code": "#Comp 03", "transition_type": "J_CUT"},
-        ],
-    },
+    "classic_coverage": {"id": "classic_coverage", "label": "classic_coverage", "description": "", "shot_blueprints": []},
+    "visceral_oner": {"id": "visceral_oner", "label": "visceral_oner", "description": "", "shot_blueprints": []},
+    "rapid_montage": {"id": "rapid_montage", "label": "rapid_montage", "description": "", "shot_blueprints": []},
+    "intimate_subtext": {"id": "intimate_subtext", "label": "intimate_subtext", "description": "", "shot_blueprints": []},
 }
 
 _STYLE_FAMILY_OPTICS_DEFAULTS: dict[str, dict[str, str]] = {
-    "photorealistic": {"light_code": "#Light 03", "act_code": "#Act 01", "speed_code": "#Speed 03"},
-    "stylized_3d": {"light_code": "#Light 01", "act_code": "#Act 06", "speed_code": "#Speed 04"},
-    "stop_motion": {"light_code": "#Light 05", "act_code": "#Act 04", "speed_code": "#Speed 01"},
-    "anime_2d": {"light_code": "#Light 06", "act_code": "#Act 02", "speed_code": "#Speed 02"},
+    fam: {"light_code": "#Light 01", "act_code": "#Act 01", "speed_code": "#Speed 01"}
+    for fam in ("photorealistic", "stylized_3d", "stop_motion", "anime_2d")
 }
 
 
@@ -262,6 +236,9 @@ class SceneBlueprintItem(BaseModel):
     dialogue: str = Field(default="", description="Calibrated dialogue line or SFX cue")
     speaking_character: str = Field(default="", description="Name of character speaking")
     is_fallback: bool = Field(default=False)
+    # Act 2-4 quality patch: structured mechanic metadata (additive, backward-compatible).
+    scene_metadata: dict[str, Any] = Field(default_factory=dict)
+    retention_mechanisms: list[str] = Field(default_factory=list)
 
 
 class ActBlueprintData(BaseModel):
@@ -302,85 +279,35 @@ class MasterTreatmentData(BaseModel):
     generated_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
 
+# STEP 1 WIPE: legacy structure labels/percentages removed; keys/counts kept for contract compatibility.
 STRUCTURE_DEFINITIONS: dict[str, dict[str, Any]] = {
-    "3_act": {
-        "structure_type": "3_act",
-        "label": "Classic 3-Act Structure",
-        "acts_count": 3,
-        "description": "Aristotelian dramatic progression: Setup (25%), Confrontation (50%), Resolution (25%). Ideal for character-driven dramas, indie films, and focused narratives.",
+    _st: {
+        "structure_type": _st,
+        "label": _st,
+        "acts_count": _count,
+        "description": "",
         "act_labels": [
-            {"act_number": 1, "title": "Act I: Setup & Catalyst", "percentage": "25%"},
-            {"act_number": 2, "title": "Act II: Confrontation & Ordeal", "percentage": "50%"},
-            {"act_number": 3, "title": "Act III: Climax & Resolution", "percentage": "25%"},
+            {"act_number": _n + 1, "title": f"Act {_n + 1}", "percentage": f"{100.0 / _count:.1f}%"}
+            for _n in range(_count)
         ],
-    },
-    "4_act": {
-        "structure_type": "4_act",
-        "label": "Hollywood 4-Act Structure",
-        "acts_count": 4,
-        "description": "Industry-standard Save the Cat / Midpoint Split for high-concept blockbusters, action thrillers, and commercial feature films.",
-        "act_labels": [
-            {"act_number": 1, "title": "Act I: Setup & Catalyst", "percentage": "25%"},
-            {"act_number": 2, "title": "Act II-A: Rising Stakes & Trials", "percentage": "25%"},
-            {"act_number": 3, "title": "Act II-B: Dark Night & Crisis", "percentage": "25%"},
-            {"act_number": 4, "title": "Act III & IV: Climax & Resolution", "percentage": "25%"},
-        ],
-    },
-    "youtube_viral": {
-        "structure_type": "youtube_viral",
-        "label": "YouTube Viral / High-Retention Structure",
-        "acts_count": 4,
-        "description": "Fast-paced episodic retention structure: 0-10s Shock Hook, Rapid Chaos Escalation, Climax Twist, and Abrupt Cliffhanger. Ideal for web shorts, kids animation, and viral storytelling.",
-        "act_labels": [
-            {"act_number": 1, "title": "Part 1: In-Media-Res Teaser & Shock Hook", "percentage": "15%"},
-            {"act_number": 2, "title": "Part 2: Escalating Chaos & Obstacles", "percentage": "35%"},
-            {"act_number": 3, "title": "Part 3: Climax Confrontation & Twist", "percentage": "35%"},
-            {"act_number": 4, "title": "Part 4: Cliffhanger & Call-to-Action", "percentage": "15%"},
-        ],
-    },
-    "5_act": {
-        "structure_type": "5_act",
-        "label": "5-Act Dramatic Structure (Freytag's Pyramid)",
-        "acts_count": 5,
-        "description": "Classical theatrical progression: Exposition, Rising Action, Climax, Falling Action, and Catastrophe/Denouement. Ideal for epic fantasy, multi-faction political sagas, and tragedies.",
-        "act_labels": [
-            {"act_number": 1, "title": "Act I: Exposition & Inciting Incident", "percentage": "20%"},
-            {"act_number": 2, "title": "Act II: Rising Action & Complication", "percentage": "20%"},
-            {"act_number": 3, "title": "Act III: Climax & Turning Point", "percentage": "20%"},
-            {"act_number": 4, "title": "Act IV: Falling Action & Counter-Stroke", "percentage": "20%"},
-            {"act_number": 5, "title": "Act V: Catastrophe & Denouement", "percentage": "20%"},
-        ],
-    },
+    }
+    for _st, _count in (("3_act", 3), ("4_act", 4), ("youtube_viral", 4), ("5_act", 5))
 }
 
 
 def get_act_bounds(total_scenes: int, structure_type: str = "4_act") -> list[tuple[int, int]]:
-    """Calculate scene number bounds [start, end] for arbitrary scale targets (50-500) and structure types."""
+    """STEP 1 neutral equal partition: zero gaps/overlaps, exact sum, no legacy anchors."""
     st = (structure_type or "4_act").lower().strip()
-    if st == "3_act":
-        ratios = [0.25, 0.50, 0.25]
-    elif st in ("youtube_viral", "youtube", "viral"):
-        ratios = [0.15, 0.35, 0.35, 0.15]
-    elif st in ("5_act", "five_act"):
-        ratios = [0.20, 0.20, 0.20, 0.20, 0.20]
-    else:  # default "4_act"
-        if total_scenes == 50:
-            return [(1, 12), (13, 25), (26, 38), (39, 50)]
-        ratios = [0.25, 0.25, 0.25, 0.25]
-
-    num_acts = len(ratios)
+    num_acts = 3 if st == "3_act" else 5 if st in ("5_act", "five_act") else 4
+    safe_total = max(num_acts, int(total_scenes or num_acts))
     bounds: list[tuple[int, int]] = []
-    cum = 0.0
     prev_end = 0
-    for idx, r in enumerate(ratios):
-        cum += r
+    for idx in range(num_acts):
         if idx == num_acts - 1:
-            end = total_scenes
+            end = safe_total
         else:
-            end = max(prev_end + 1, int(round(total_scenes * cum)))
-            remaining_acts = num_acts - 1 - idx
-            if end > total_scenes - remaining_acts:
-                end = total_scenes - remaining_acts
+            end = int(round(safe_total * (idx + 1) / num_acts))
+            end = max(prev_end + 1, min(end, safe_total - (num_acts - 1 - idx)))
         bounds.append((prev_end + 1, end))
         prev_end = end
     return bounds
@@ -419,13 +346,238 @@ def build_shot_time_segments(
     ]
 
 
+
+def _extract_active_ledger(treatment: dict[str, Any], contract: Any = None) -> list[dict[str, Any]]:
+    """Ledger entries from contract config first, else treatment (additive, safe)."""
+    entries: list[Any] = []
+    if contract is not None:
+        cfg = getattr(contract, "screenwriter_config", None)
+        entries = list(getattr(cfg, "plant_and_payoff_map", []) or [])
+    if not entries:
+        entries = list((treatment or {}).get("plant_and_payoff_map") or [])
+    return [e for e in entries if isinstance(e, dict)]
+
+
+def _coerce_payoff_scene(entry: dict[str, Any]) -> int:
+    for key in ("payoff_scene", "payoff_target_scene", "target_scene"):
+        raw = entry.get(key)
+        try:
+            val = int(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            continue
+        if val >= 1:
+            return val
+    return 0
+
+
+def _build_ledger_prompt_block(
+    *,
+    ledger: list[dict[str, Any]],
+    act_number: int,
+    chunk_start: int,
+    chunk_end: int,
+    num_acts: int,
+) -> str:
+    """Inject active plant/payoff ledger into an Act prompt (deterministic).
+
+    Every entry whose payoff window overlaps this chunk — plus ALL entries in
+    the final act — is spelled out with: canonical plant phrase (verbatim),
+    3-part payoff decomposition mandate, target window +/-1, and the literal
+    payoff sentence template the LLM must place in the target scene goal.
+    """
+    if not ledger:
+        return ""
+    lines: list[str] = [
+        "\n[ACTIVE PLANT-AND-PAYOFF LEDGER — HARD LOCK]",
+        "The following plant(s) are ACTIVE for this chunk. Their canonical object phrase and payoff action are locked; do not rename, paraphrase away, or substitute synonyms for the object.",
+    ]
+    any_active = False
+    for entry in ledger:
+        plant_raw = str(entry.get("plant") or "").strip()
+        payoff_raw = str(entry.get("payoff") or "").strip()
+        target = _coerce_payoff_scene(entry)
+        window = [n for n in (target - 1, target, target + 1) if n >= 1] if target else []
+        in_chunk = bool(window) and any(chunk_start <= n <= chunk_end for n in window)
+        is_final_act = act_number >= num_acts
+        if not (in_chunk or is_final_act):
+            continue
+        any_active = True
+        canonical = normalize_plant_phrase(plant_raw)
+        window_txt = f"Scenes {window[0]}-{window[-1]} (target Scene {target}, window +/-1)" if window else "target scene unspecified"
+        lines.append(f"- PLANT (canonical phrase, use VERBATIM): \"{canonical}\"")
+        lines.append(f"  Ledger plant text: {plant_raw}")
+        lines.append(f"  Ledger payoff text: {payoff_raw}")
+        lines.append(f"  Payoff window: {window_txt}")
+        if in_chunk:
+            lines.append(
+                f"  MANDATORY PAYOFF EXECUTION: In Scene {target} (or a scene in {window_txt}) the narrative_goal MUST explicitly stage ALL THREE parts with the SAME canonical plant object: "
+                f"(1) the plant object is physically present/used (\"{canonical}\"), "
+                f"(2) a concrete payoff verb act is performed on it (shatter/break/use/read aloud/force/reveal — the verb required by the payoff text above), "
+                f"(3) the antagonist/consequence named in the payoff text reacts on-page. "
+                f"A symbolic echo, mood beat, exit/walk-out, or silent-defeat ending does NOT satisfy this — the payoff action must be performed, not implied."
+            )
+            lines.append(
+                f"  LITERAL TEMPLATE for Scene {target} narrative_goal (adapt names/props, keep plant phrase + payoff verb): "
+                f"\"Protagonist uses the {canonical} to force the Antagonist to admit liability (perform the payoff verb from the ledger payoff text) during the climactic confrontation.\""
+            )
+            lines.append(
+                "  Also set payoff_action for that scene to the same literal action sentence (plant phrase + payoff verb), and include the canonical plant phrase in plant_phrases verbatim."
+            )
+        elif is_final_act:
+            lines.append(
+                f"  This is the final act but the payoff window ({window_txt}) does not overlap this chunk; keep the canonical plant phrase present in at least one scene here so the chain stays literal."
+            )
+    if not any_active:
+        return ""
+    lines.append("Plant chain rule: early scenes introduce the object with its canonical phrase; later scenes carry the SAME object forward (never respawn a renamed variant).")
+    return "\n".join(lines)
+
+
+def _slugline_location(slugline: str) -> str:
+    m = re.search(r"(INT\.|EXT\.)\s*(.*?)\s*-", (slugline or "").upper())
+    return m.group(2).strip() if m else (slugline or "").strip().upper()
+
+
+def _build_anti_repetition_block(
+    *,
+    prior_mechanics: dict[int, list[str]],
+    prior_locations: dict[int, str],
+    chunk_start: int,
+) -> str:
+    """Anti-repetition mandate from already-generated scenes (prior acts + chunks).
+
+    prior_mechanics/prior_locations map scene_number -> labels/location for
+    scenes BEFORE this chunk. Mechanics reused within 3 scenes of chunk_start
+    and locations stacked 3x in one cluster are listed as HARD FORBIDDEN.
+    """
+    window = 3
+    forbidden: dict[str, list[int]] = {}
+    for num, labels in sorted(prior_mechanics.items()):
+        # Span rule mirrors QC detect_adjacent_beat_repetitions (span <= 3):
+        # a mechanic last used at scene N must not reappear at N+1..N+3.
+        if num < chunk_start and chunk_start - num <= window:
+            for lab in labels:
+                forbidden.setdefault(str(lab), []).append(num)
+    loc_recent: dict[str, list[int]] = {}
+    for num, loc in sorted(prior_locations.items()):
+        if loc and num < chunk_start and chunk_start - num <= 6:
+            loc_recent.setdefault(loc, []).append(num)
+    stacked = {loc: nums for loc, nums in loc_recent.items() if len(nums) >= 2}
+    if not forbidden and not stacked:
+        return ""
+    lines = ["\n[ANTI-REPETITION — RECENT BEATS & LOCATIONS (HARD)]"]
+    if forbidden:
+        lines.append("Do NOT reuse these mechanic beats within 3 scenes of their last use (choose a different retention_mechanism or none):")
+        for lab, nums in sorted(forbidden.items()):
+            lines.append(f"- FORBIDDEN: {lab} (last used Scene {nums[-1]})")
+    if stacked:
+        lines.append("Location cluster is stacking — vary the setting for consecutive scenes (alternate INT/EXT and distinct rooms; do not return to a stacked location back-to-back):")
+        for loc, nums in sorted(stacked.items()):
+            lines.append(f"- STACKED LOCATION: {loc} (Scenes {nums}) — vary setting next")
+    lines.append("Micro-rhythm: alternate tension / organic comedy-irony / intimacy / complication across consecutive scenes; never repeat the same beat type twice in a row.")
+    return "\n".join(lines)
+
+
+def _apply_deterministic_anti_repetition(
+    scenes: list[dict[str, Any]],
+    *,
+    prior_mechanics: dict[int, list[str]] | None = None,
+) -> list[dict[str, Any]]:
+    """Post-generation deterministic guard: drop a mechanic label from a scene's
+    metadata when the same mechanic was already used within the previous 3
+    scenes (previous acts are seeded from prior_mechanics so cross-act repeats
+    are caught too; narrative_goal text is never rewritten here — label text
+    scrubbing happens in clean_narrative_goal). First use wins.
+    """
+    if not scenes:
+        return scenes
+    last_seen: dict[str, int] = {}
+    for _num, _labels in sorted((prior_mechanics or {}).items()):
+        for _lab in _labels or []:
+            last_seen[str(_lab)] = max(int(_num), last_seen.get(str(_lab), 0))
+    for sc in scenes:
+        num = int(sc.get("scene_number") or 0)
+        meta = sc.get("scene_metadata") or {}
+        if not isinstance(meta, dict):
+            continue
+        labels = [str(x) for x in (meta.get("retention_mechanisms") or [])]
+        kept: list[str] = []
+        for lab in labels:
+            prev = last_seen.get(lab)
+            if prev is not None and num - prev <= 3:
+                continue
+            kept.append(lab)
+            last_seen[lab] = num
+        if kept != labels:
+            meta = dict(meta)
+            meta["retention_mechanisms"] = kept
+            meta["mechanic_labels"] = kept
+            sc["scene_metadata"] = meta
+            sc["retention_mechanisms"] = kept
+    return scenes
+
+
+def evaluate_master_blueprint_quality(treatment: dict[str, Any] | None, contract: Any = None) -> dict[str, Any]:
+    """STEP 2 pillar 6: deterministic 6-aspect quality gate over a treatment payload.
+
+    Additive only — never mutates the treatment. Returns per-aspect verdicts,
+    an overall score (0-100), and advisory warnings. Consumers (scenes/QC) may
+    surface warnings without breaking existing response fields.
+    """
+    from backend.app.domain.master_screenwriter_blueprint import QUALITY_ASPECTS, QUALITY_RUBRIC
+
+    t = treatment or {}
+    acts = [a for a in (t.get("acts") or []) if isinstance(a, dict)]
+    # STEP 3 fix: scan plan fields too (want_vs_need / fair_play_twist_plan /
+    # micro_fluctuation_plan / theme), not only act goal/beat text — otherwise
+    # a treatment that correctly declares its plans still warns.
+    plan_text = " ".join(str(t.get(k) or "") for k in ("want_vs_need", "fair_play_twist_plan", "micro_fluctuation_plan", "theme", "logline", "dramatic_premise"))
+    if contract is not None:
+        _sc = getattr(contract, "screenwriter_config", None)
+        if _sc is not None:
+            plan_text += " " + " ".join(str(getattr(_sc, k, "") or "") for k in ("theme_statement", "want_vs_need", "fair_play_twist_plan", "micro_fluctuation_plan"))
+    joined = (" ".join(str(a.get("dramatic_goal") or "") + " " + str(a.get("key_beat") or "") for a in acts) + " " + plan_text).lower()
+    ledger = []
+    if contract is not None:
+        ledger = list(getattr(getattr(contract, "screenwriter_config", None), "plant_and_payoff_map", []) or [])
+    ledger = ledger or list(t.get("plant_and_payoff_map") or [])
+    has_plant = bool(ledger) or any(k in joined for k in ("plant", "anchor", "motif", "cold open"))
+    has_payoff = bool(ledger) or any(k in joined for k in ("payoff", "echo", "reframe", "resolves", "converges"))
+    has_want_need = any(k in joined for k in ("want", "need", "subtext", "theme"))
+    has_twist = any(k in joined for k in ("twist", "revelation", "fair", "clue", "pattern interrupt"))
+    has_micro = any(k in joined for k in ("comic", "irony", "intimacy", "complication", "release"))
+    has_climax_choice = any(k in joined for k in ("active choice", "choice", "sacrifice", "decides"))
+    def _v(ok: bool) -> str:
+        return "pass" if ok else "warn"
+    aspects = {
+        "cold_open_impact": _v(has_plant),
+        "plant_and_payoff_integrity": _v(has_plant and has_payoff),
+        "theme_duality_subtext": _v(has_want_need),
+        "fair_play_twist": _v(has_twist),
+        "micro_fluctuation": _v(has_micro),
+        "climax_convergence": _v(has_climax_choice and has_payoff),
+    }
+    warnings = [f"{name}: {QUALITY_RUBRIC.get(name, '')}" for name in QUALITY_ASPECTS if aspects.get(name) != "pass"]
+    score = int(round(100 * sum(1 for v in aspects.values() if v == "pass") / max(1, len(aspects))))
+    return {"aspects": aspects, "score": score, "warnings": warnings, "rubric": dict(QUALITY_RUBRIC)}
+
+
+def build_blueprint_craft_block(contract: Any, genre_tone: str = "", premise: str = "") -> str:
+    """STEP 2 shared craft block injected into treatment + act prompts."""
+    from backend.app.domain.master_screenwriter_blueprint import MASTER_BLUEPRINT_PROMPT_BLOCK
+    lines = [MASTER_BLUEPRINT_PROMPT_BLOCK]
+    lines.append(f"Conflict scale directive: {scale_directive(default_scale_mode(genre_tone, premise))}")
+    if contract is not None:
+        sc = getattr(contract, "screenwriter_config", None)
+        if sc is not None:
+            lines.append(f"Theme statement: {getattr(sc, 'theme_statement', '')}")
+            lines.append(f"Want vs Need: {getattr(sc, 'want_vs_need', '')}")
+            lines.append(f"Fair-play twist plan: {getattr(sc, 'fair_play_twist_plan', '')}")
+            lines.append(f"Micro-fluctuation plan: {getattr(sc, 'micro_fluctuation_plan', '')}")
+            lines.append(f"Convergence motif mandate: {getattr(contract.transition_rules, 'recurring_motif_mandate', '')}")
+    return "\n".join(str(x) for x in lines if str(x).strip())
 def _determine_scene_duration(act: int, duration_mode: str = "flat_10s") -> float:
-    """Determine scene duration (max 10.0s; default 10.0s across all acts)."""
-    mode = (duration_mode or "flat_10s").lower()
-    if mode == "flat_5s":
-        return 5.0
-    if mode in ("flat_10s", "flat_15s", "dynamic"):
-        return 10.0
+    """STEP 1 neutral: uniform 10.0s default; no legacy mode/act duration lock."""
     return 10.0
 
 class ProjectNarrativeContext(BaseModel):
@@ -768,6 +920,8 @@ Your principles:
 6. Studio Neutral Backdrop: Always end character base_visual_prompts with studio gray background framing: 'isolated on a flat seamless Neutral Matte Light-Medium Studio Gray (#D4D4D4) studio background, neutral studio illumination, zero environment props or color cast'.
 7. Strict JSON Only: Output strictly valid JSON conforming to the requested schema. No commentary, markdown prose, or preamble outside the JSON.
 8. Authentic & Contextual Naming: Character names, personas, and costumes MUST be 100% unique, freshly conceived, and culturally and aesthetically authentic to the specific universe and synopsis. Strictly avoid repeating generic stock names such as 'Kaelen', 'Thorne', 'Vane', 'Vance', 'Lyra', or 'Cipher'."""
+POLYA_SCREENWRITER_SYSTEM_PROMPT = POLYA_SCREENWRITER_SYSTEM_PROMPT + "\n\n" + MASTER_BLUEPRINT_PROMPT_BLOCK
+
 
 
 POLYA_AI_DIRECTOR_SYSTEM_PROMPT = """You are Polya AI Director — Chief AI Film Producer & Hollywood Production Designer.
@@ -1353,6 +1507,7 @@ OUTPUT SCHEMA (STRICT valid JSON only):
 
         return normalized
 
+
     def _procedural_world_prop_variations(
         self,
         context: ProjectNarrativeContext,
@@ -1360,100 +1515,29 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         code: str,
         current_item: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        """Style-family-aware deterministic 3-variation fallback used when RAG/LLM is unavailable."""
+        """STEP 1 neutral skeleton: variations derived only from the current item's actual fields."""
         item = current_item or {}
-        family = get_style_family(context.master_style_code)
-        base_name = str(item.get("name") or "").strip()
-        style_label = context.style_name or context.master_style_code
-
-        family_textures: dict[str, str] = {
-            "photorealistic": "practical cinematic materials, physically accurate specular response, authentic set-dressing wear",
-            "stylized_3d": "stylized sculpted geometry, ray-traced global illumination, exaggerated tactile material response",
-            "stop_motion": "handcrafted miniature materials, visible fingerprint textures, articulated puppet-scale construction",
-            "anime_2d": "hand-painted cel textures, graphic line-art contours, layered atmospheric matte painting",
-        }
-        texture = family_textures.get(family, family_textures["photorealistic"])
-        light_codes: dict[str, list[str]] = {
-            "photorealistic": ["#Light 01", "#Light 04", "#Light 05"],
-            "stylized_3d": ["#Light 06", "#Light 10", "#Light 12"],
-            "stop_motion": ["#Light 05", "#Light 13", "#Light 07"],
-            "anime_2d": ["#Light 02", "#Light 06", "#Light 04"],
-        }
-        lights = light_codes.get(family, light_codes["photorealistic"])
-
+        base_name = str(item.get("name") or "").strip() or str(context.world_setting or context.title or code).strip()
         if item_type == "environment":
-            architecture = str(item.get("architecture") or "").strip()
-            atmosphere = str(item.get("atmosphere") or "").strip()
-            audio = str(item.get("audio") or item.get("lighting_and_audio") or "").strip()
-            root = base_name or f"{context.world_setting or 'Cinematic'} Location"
+            visual = " ".join(str(item.get(k) or "").strip() for k in ("architecture", "atmosphere", "visual_description")).strip()
+            audio = str(item.get("audio") or item.get("ambient_foley") or item.get("lighting_and_audio") or "").strip()
+            light = str(item.get("lighting_code") or "#Light 01").strip()
+            try:
+                light = validate_matrix_code("light", light) or "#Light 01"
+            except ValueError:
+                light = "#Light 01"
             return [
-                {
-                    "rationale": f"Leans into atmosphere and emotional temperature for {style_label}.",
-                    "name": f"{root} — Atmospheric Approach",
-                    "lighting_code": lights[0],
-                    "visual_description": (
-                        f"{atmosphere or 'Dense atmospheric perspective, suspended particulates, shifting weather'} "
-                        f"Grounding the location in {texture}."
-                    ),
-                    "ambient_foley": audio or "Low ambient wind bed, distant spatial reverb, fine particulate hiss.",
-                },
-                {
-                    "rationale": f"Emphasizes monumental architecture and spatial drama for {style_label}.",
-                    "name": f"{root} — Grand Architectural Elevation",
-                    "lighting_code": lights[1],
-                    "visual_description": (
-                        f"{architecture or 'Monumental structural geometry, deep forced perspective, imposing vertical scale'} "
-                        f"Executed with {texture}."
-                    ),
-                    "ambient_foley": "Cavernous room tone, long tail reverb, structural creaks and low-frequency rumble.",
-                },
-                {
-                    "rationale": f"Focuses on intimate material detail and tactile close-up texture for {style_label}.",
-                    "name": f"{root} — Intimate Tactile Detail",
-                    "lighting_code": lights[2],
-                    "visual_description": (
-                        f"Macro-level surface detail: {texture}, weathered edges, hand-worn contact points and micro-grain."
-                    ),
-                    "ambient_foley": "Close-perspective Foley, fabric rustle, granular surface contact, intimate breath-level room tone.",
-                },
+                {"rationale": "STEP 1 neutral variation 1.", "name": base_name, "lighting_code": light, "visual_description": visual, "ambient_foley": audio},
+                {"rationale": "STEP 1 neutral variation 2.", "name": base_name, "lighting_code": light, "visual_description": visual, "ambient_foley": audio},
+                {"rationale": "STEP 1 neutral variation 3.", "name": base_name, "lighting_code": light, "visual_description": visual, "ambient_foley": audio},
             ]
-
-        material = str(
-            item.get("material_and_wear") or item.get("material") or item.get("description") or ""
-        ).strip()
-        significance = str(
-            item.get("narrative_utility") or item.get("weight") or ""
-        ).strip()
-        action = str(item.get("action") or "").strip()
-        root_prop = base_name or f"Signature {code} Artifact"
+        material = str(item.get("material_and_wear") or item.get("material") or item.get("description") or "").strip()
+        significance = str(item.get("narrative_utility") or item.get("weight") or item.get("dramatic_significance") or "").strip()
+        details = str(item.get("visual_details") or material).strip()
         return [
-            {
-                "rationale": f"Frames the prop as an emotionally charged atmospheric relic in {style_label}.",
-                "name": f"{root_prop} — Weathered Relic",
-                "dramatic_significance": significance or "Carries the emotional history of the world; a quiet witness to loss and resolve.",
-                "visual_details": (
-                    f"{material or 'Deep patina, oxidized edges, accumulated grime'} "
-                    f"with {texture}; {action or 'handled with reverent weight'}."
-                ),
-            },
-            {
-                "rationale": f"Elevates the prop into a monumental ceremonial centerpiece for {style_label}.",
-                "name": f"{root_prop} — Ceremonial Centerpiece",
-                "dramatic_significance": significance or "A public symbol of authority and destiny, displayed before crowds and rivals.",
-                "visual_details": (
-                    f"Overscaled ceremonial construction, engraved iconography, polished focal surfaces; "
-                    f"{material or 'inlaid metal and carved stone'} rendered with {texture}."
-                ),
-            },
-            {
-                "rationale": f"Grounds the prop in intimate human tactility and close-up physical detail for {style_label}.",
-                "name": f"{root_prop} — Intimate Tactile Detail",
-                "dramatic_significance": significance or "Reveals character through touch: grip wear, nervous handling, personal inscription.",
-                "visual_details": (
-                    f"Macro detail of grip wear, fingerprint polish, repaired fractures and personal inscriptions; "
-                    f"{material or 'worn organic and forged surfaces'} finished with {texture}."
-                ),
-            },
+            {"rationale": "STEP 1 neutral variation 1.", "name": base_name, "dramatic_significance": significance, "visual_details": details},
+            {"rationale": "STEP 1 neutral variation 2.", "name": base_name, "dramatic_significance": significance, "visual_details": details},
+            {"rationale": "STEP 1 neutral variation 3.", "name": base_name, "dramatic_significance": significance, "visual_details": details},
         ]
 
     # --------------------------------------------------------------------------
@@ -2170,482 +2254,94 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             }
             return fallback_data
 
+
     def _normalize_world_and_props(
         self,
         raw_json: dict[str, Any],
         context: ProjectNarrativeContext,
     ) -> dict[str, Any]:
-        """Normalize and enforce 5 environments and 5 props schema with both enriched and backward-compatible fields."""
-        procedural_fallback = self._generate_procedural_world_and_props(context)
-
+        """Normalize to 5 environments + 5 props using only raw LLM fields (STEP 1: no procedural patching)."""
         raw_envs = raw_json.get("environments", []) if isinstance(raw_json, dict) else []
         raw_props = raw_json.get("props", []) if isinstance(raw_json, dict) else []
-
         normalized_envs = []
         for i in range(5):
             code = f"#Env {i + 1:02d}"
             item = raw_envs[i] if i < len(raw_envs) and isinstance(raw_envs[i], dict) else {}
-            fallback_item = procedural_fallback["environments"][i]
-
-            lighting_code = str(item.get("lighting_code") or fallback_item.get("lighting_code") or f"#Light {((i * 2 + 1) % 14) + 1:02d}").strip()
-            lighting = str(item.get("lighting") or fallback_item.get("lighting") or lighting_code).strip()
-            audio = str(item.get("audio") or fallback_item.get("audio") or "Balanced ambient room tone with natural foley texture.").strip()
-            lighting_and_audio = str(
-                item.get("lighting_and_audio")
-                or fallback_item.get("lighting_and_audio")
-                or f"{lighting} • Room Tone: {audio}"
-            ).strip()
-            linked_scenes = str(
-                item.get("linked_scenes")
-                or fallback_item.get("linked_scenes")
-                or f"Act {min(i + 1, 4)}"
-            ).strip()
-
+            lighting_code = str(item.get("lighting_code") or f"#Light {((i * 2 + 1) % 14) + 1:02d}").strip()
+            lighting = str(item.get("lighting") or lighting_code).strip()
+            audio = str(item.get("audio") or "").strip()
             normalized_envs.append({
                 "code": code,
-                "name": str(item.get("name") or fallback_item["name"]).strip(),
-                "architecture": str(item.get("architecture") or fallback_item["architecture"]).strip(),
-                "atmosphere": str(item.get("atmosphere") or fallback_item["atmosphere"]).strip(),
+                "name": str(item.get("name") or code).strip(),
+                "architecture": str(item.get("architecture") or "").strip(),
+                "atmosphere": str(item.get("atmosphere") or "").strip(),
                 "lighting_code": lighting_code,
-                "lighting_and_audio": lighting_and_audio,
-                "linked_scenes": linked_scenes,
+                "lighting_and_audio": str(item.get("lighting_and_audio") or f"{lighting} {audio}".strip()).strip(),
+                "linked_scenes": str(item.get("linked_scenes") or "").strip(),
                 "lighting": lighting,
                 "audio": audio,
             })
-
         normalized_props = []
         for i in range(5):
             code = f"#Prop {i + 1:02d}"
             item = raw_props[i] if i < len(raw_props) and isinstance(raw_props[i], dict) else {}
-            fallback_item = procedural_fallback["props"][i]
-
-            owner_character = str(
-                item.get("owner_character")
-                or fallback_item.get("owner_character")
-                or (context.cast_characters[i]["name"] if i < len(context.cast_characters) else "Ensemble / World Artifact")
-            ).strip()
-
-            material_and_wear = str(
-                item.get("material_and_wear")
-                or item.get("material")
-                or fallback_item.get("material_and_wear")
-                or fallback_item.get("material")
-                or "Hardened alloy with authentic field wear"
-            ).strip()
-
-            narrative_utility = str(
-                item.get("narrative_utility")
-                or item.get("weight")
-                or fallback_item.get("narrative_utility")
-                or fallback_item.get("weight")
-                or "Narrative anchor in critical story moments"
-            ).strip()
-
-            action = str(
-                item.get("action")
-                or fallback_item.get("action")
-                or "Handled firmly during pivotal scenes"
-            ).strip()
-
-            desc = str(
-                item.get("description")
-                or fallback_item.get("description")
-                or f"{material_and_wear} - {narrative_utility}"
-            ).strip()
-
+            material_and_wear = str(item.get("material_and_wear") or item.get("material") or "").strip()
+            narrative_utility = str(item.get("narrative_utility") or item.get("weight") or "").strip()
             normalized_props.append({
                 "code": code,
-                "name": str(item.get("name") or fallback_item["name"]).strip(),
-                "owner_character": owner_character,
+                "name": str(item.get("name") or code).strip(),
+                "owner_character": str(item.get("owner_character") or (context.cast_characters[i]["name"] if i < len(context.cast_characters) and context.cast_characters[i].get("name") else "")).strip(),
                 "material_and_wear": material_and_wear,
                 "narrative_utility": narrative_utility,
-                "description": desc,
+                "description": str(item.get("description") or f"{material_and_wear} {narrative_utility}".strip()).strip(),
                 "material": material_and_wear,
                 "weight": narrative_utility,
-                "action": action,
+                "action": str(item.get("action") or "").strip(),
             })
+        return {"environments": normalized_envs, "props": normalized_props}
 
-        return {
-            "environments": normalized_envs,
-            "props": normalized_props,
-        }
 
     def _generate_procedural_world_and_props(
         self,
         context: ProjectNarrativeContext,
     ) -> dict[str, Any]:
-        """Generate high-fidelity contextual environments and props dynamically synthesized from active project context."""
-        title = context.title or "Cinematic Production"
-        genre = (context.genre_tone or "Cinematic Drama").split("/")[0].strip()
-        setting = context.world_setting or "Epic Universe"
-
-        # Determine cast anchor names
-        cast = context.cast_characters
-        owner_0 = cast[0]["name"] if len(cast) > 0 else "Protagonist"
-        owner_1 = cast[1]["name"] if len(cast) > 1 else (cast[0]["name"] if len(cast) > 0 else "Protagonist")
-        owner_2 = cast[2]["name"] if len(cast) > 2 else (cast[1]["name"] if len(cast) > 1 else "Antagonist")
-        owner_3 = cast[3]["name"] if len(cast) > 3 else "Supporting Ally"
-        owner_4 = "Ensemble / World Artifact"
-
-        # Check if storyboard locations exist
+        """STEP 1 neutral skeleton from actual context (ranked locations / cast / existing items)."""
         ranked = [loc for loc, _ in context.ranked_locations] if context.ranked_locations else []
-        env_name_0 = ranked[0] if len(ranked) > 0 else None
-        env_name_1 = ranked[1] if len(ranked) > 1 else None
-        env_name_2 = ranked[2] if len(ranked) > 2 else None
-        env_name_3 = ranked[3] if len(ranked) > 3 else None
-        env_name_4 = ranked[4] if len(ranked) > 4 else None
-
-        # Contextual templates based on genre keywords & active #Style
-        full_text = f"{genre} {title} {context.master_style_code} {context.style_name}".lower()
-        is_fantasy = any(w in full_text for w in ["fantasy", "nordic", "myth", "ancient", "magic", "realm", "legend", "disgraced", "#style 04", "#style 07"])
-        is_sci_fi = any(w in full_text for w in ["cyber", "sci-fi", "space", "quantum", "machine", "orbit", "future", "stellar", "#style 01", "#style 11"])
-
-        if is_fantasy:
-            envs = [
-                {
-                    "code": "#Env 01",
-                    "name": env_name_0 or f"Ancient Stone Sanctuary of {title}",
-                    "architecture": "Massive monolithic basalt arches, ancient runic pillars, weathered flagstone floors.",
-                    "atmosphere": "Sub-zero mountain mist, drifting woodsmoke, falling snowflakes catching torchlight.",
-                    "lighting_code": "#Light 02",
-                    "lighting_and_audio": "#Light 02 Volumetric God Rays (4500K beam contrast against 3000K ambient shadows) • Room Tone: howling glacial winds, crackling pine embers, distant thunder echoing through fjords.",
-                    "linked_scenes": f"Act I ({env_name_0 or 'EXT. SANCTUARY'})",
-                    "lighting": "#Light 02 High-Contrast Chiaroscuro & flickering hearth embers.",
-                    "audio": "Howling glacial winds, crackling pine embers, distant thunder echoing through fjords.",
-                },
-                {
-                    "code": "#Env 02",
-                    "name": env_name_1 or f"Whispering Pines of {setting}",
-                    "architecture": "Dense ancient boreal forest canopy, moss-draped boulders, winding frozen riverbanks.",
-                    "atmosphere": "Deep frost, breath condensation vapor, shafts of pale morning sun piercing mist.",
-                    "lighting_code": "#Light 04",
-                    "lighting_and_audio": "#Light 04 Silvery Blue Moonlight (6500K cool diffused overhead key, soft 2:1 fill) • Room Tone: branches groaning under heavy snowpack, crunching frozen pine needles.",
-                    "linked_scenes": f"Act II-A ({env_name_1 or 'EXT. WHISPERING PINES'})",
-                    "lighting": "#Light 04 Dawn Softbox with diffuse pale cyan rim illumination.",
-                    "audio": "Branches groaning under heavy snowpack, crunching frozen pine needles, distant wolf call.",
-                },
-                {
-                    "code": "#Env 03",
-                    "name": env_name_2 or "High Keep Obsidian Throne Room",
-                    "architecture": "Vast vaulted timber hall lined with blackened iron shields, towering hearth brazier, frost-rimed glass.",
-                    "atmosphere": "Oppressive heavy air, bitter chill battling radiating furnace heat, suspended dust motes.",
-                    "lighting_code": "#Light 01",
-                    "lighting_and_audio": "#Light 01 Golden Hour Backlit (2800K golden warmth, rim light enveloping subject silhouette) • Room Tone: heavy footsteps on flagstone, low murmur of war council.",
-                    "linked_scenes": f"Act II-B ({env_name_2 or 'INT. OBSIDIAN THRONE'})",
-                    "lighting": "#Light 01 Volumetric Amber Rim & deep iron shadows.",
-                    "audio": "Heavy footsteps on flagstone, low murmur of war council, clatter of forged steel.",
-                },
-                {
-                    "code": "#Env 04",
-                    "name": env_name_3 or "Subterranean Runic Crypts",
-                    "architecture": "Deep cavernous underground tomb, carved ancestor sarcophagi, subterranean glacial seep.",
-                    "atmosphere": "Permafrost condensation, eerie stillness, faint blue luminescence from vein crystals.",
-                    "lighting_code": "#Light 06",
-                    "lighting_and_audio": "#Light 06 Neon Cyberpunk / Bioluminescent Glow (cyan 480nm specular reflections) • Room Tone: rhythmic glacial water dripping, hollow acoustic resonance.",
-                    "linked_scenes": f"Act III ({env_name_3 or 'INT. RUNIC CRYPTS'})",
-                    "lighting": "#Light 06 Bioluminescent Cyan Glow reflecting off wet ice walls.",
-                    "audio": "Rhythmic glacial water dripping, hollow acoustic resonance, low cavern wind hiss.",
-                },
-                {
-                    "code": "#Env 05",
-                    "name": env_name_4 or "The Shattered Ridge / Climax Arena",
-                    "architecture": "Exposed mountain pinnacle, jagged slate crags overlooking stormy fjord expanse.",
-                    "atmosphere": "Violent blizzard gales, swirling ice crystals, dramatic tempest storm clouds.",
-                    "lighting_code": "#Light 05",
-                    "lighting_and_audio": "#Light 05 Flickering Torch / Silhouette Against Tempest (1800K dynamic flame luminance, stark lightning bursts) • Room Tone: deafening storm roar, gale-force wind whistling against stone cliffs.",
-                    "linked_scenes": f"Act IV ({env_name_4 or 'EXT. SHATTERED RIDGE'})",
-                    "lighting": "#Light 05 Dramatic Backlit Silhouette & stark lightning flashes.",
-                    "audio": "Deafening storm roar, gale-force wind whistling against stone cliffs, thunder crashes.",
-                },
-            ]
-            props = [
-                {
-                    "code": "#Prop 01",
-                    "name": f"Rune-Etched War Seal of {title}",
-                    "owner_character": owner_0,
-                    "material_and_wear": "Hand-forged bog iron inlaid with beaten silver runes, worn leather lanyard, specular highlights along battle-notched edges.",
-                    "narrative_utility": f"Hero ancestral heirloom carried by {owner_0}; anchors sacred vow of redemption.",
-                    "description": f"Ancestral war seal belonging to {owner_0}.",
-                    "material": "Hand-forged bog iron inlaid with beaten silver runes and braided leather lanyard.",
-                    "weight": f"Hero ancestral heirloom carried by {owner_0}; anchors vow of redemption.",
-                    "action": "Held firmly in clenched fist, traced with thumb before entering battle.",
-                },
-                {
-                    "code": "#Prop 02",
-                    "name": "Meteoric Steel Broadsword",
-                    "owner_character": owner_1,
-                    "material_and_wear": "Pattern-welded Damascus steel blade with deep fuller, bronze crossguard, and deer-antler hilt showing sweat stains.",
-                    "narrative_utility": f"Signature weapon wielded by {owner_1} across a dozen campaigns.",
-                    "description": f"Damascus steel broadsword wielded by {owner_1}.",
-                    "material": "Pattern-welded Damascus steel blade with deep fuller, bronze crossguard, and deer-antler hilt.",
-                    "weight": f"Signature weapon wielded by {owner_1} carrying battle notches from a dozen campaigns.",
-                    "action": "Drawn smoothly from worn leather scabbard with metallic resonance.",
-                },
-                {
-                    "code": "#Prop 03",
-                    "name": "Chiseled Obsidian Oath-Stone",
-                    "owner_character": owner_2,
-                    "material_and_wear": "Fractured volcanic glass inscribed with bloodline covenant vows and gold leaf filler, razor-sharp bevels.",
-                    "narrative_utility": f"Binding covenant token used by {owner_2} as a symbol of unyielding authority.",
-                    "description": f"Volcanic glass oath-stone carried by {owner_2}.",
-                    "material": "Fractured volcanic glass inscribed with ancient bloodline vows and gold leaf filler.",
-                    "weight": f"Binding covenant token used by {owner_2} as symbol of tyrannical authority.",
-                    "action": "Slammed onto treaty table; pulses with faint thermal shimmer.",
-                },
-                {
-                    "code": "#Prop 04",
-                    "name": "Carved Bone Navigation Astrolabe",
-                    "owner_character": owner_3,
-                    "material_and_wear": "Mammoth ivory rings with brass astronomical dials, cracked quartz lens, weathered tallow wax sealant.",
-                    "narrative_utility": f"Guide instrument relied upon by {owner_3} to navigate forbidden northern ice shelves.",
-                    "description": f"Navigation astrolabe preserved by {owner_3}.",
-                    "material": "Mammoth ivory rings with brass astronomical dials and cracked quartz lens.",
-                    "weight": f"Guide instrument relied upon by {owner_3} to navigate the forbidden northern ice shelves.",
-                    "action": "Held up against night sky to align constellations through quartz sight.",
-                },
-                {
-                    "code": "#Prop 05",
-                    "name": "Ancestral Horn of Awakening",
-                    "owner_character": owner_4,
-                    "material_and_wear": "Polished Aurochs horn banded in embossed silver and wrapped in dyed crimson sinew, weathered mouthpiece.",
-                    "narrative_utility": "Climactic rallying instrument capable of echoing across mountain passes to summon allied factions.",
-                    "description": "Rallying horn capable of awakening allied factions.",
-                    "material": "Polished Aurochs horn banded in embossed silver and wrapped in dyed crimson sinew.",
-                    "weight": "Climactic rallying instrument capable of echoing across mountain passes.",
-                    "action": "Raised to lips with deep breath, sounded with low vibrating war blast.",
-                },
-            ]
-        elif is_sci_fi:
-            envs = [
-                {
-                    "code": "#Env 01",
-                    "name": env_name_0 or f"Metropolitan Core & Command Deck of {title}",
-                    "architecture": "Brutalist composite steel-and-aerogel architecture, towering data displays, modular consoles.",
-                    "atmosphere": "Air-scrubbed climate-controlled atmosphere, soft ventilation hum, zero ambient humidity.",
-                    "lighting_code": "#Light 01",
-                    "lighting_and_audio": "#Light 01 Volumetric Amber Rim (2800K golden warmth, cool console wash) • Room Tone: continuous electronics hum, soft synthesized alerts, muffled magnetic lifts.",
-                    "linked_scenes": f"Act I ({env_name_0 or 'INT. COMMAND DECK'})",
-                    "lighting": "#Light 01 Volumetric Amber Rim & cool console glow.",
-                    "audio": "Continuous electronics hum, soft synthesized alerts, muffled magnetic lifts.",
-                },
-                {
-                    "code": "#Env 02",
-                    "name": env_name_1 or f"Perimeter Docking Sector ({setting})",
-                    "architecture": "Exposed titanium truss gantries, pressurized magnetic airlocks, reinforced blast doors.",
-                    "atmosphere": "Vented nitrogen steam, ozone scent, oil-streaked industrial floor plates.",
-                    "lighting_code": "#Light 03",
-                    "lighting_and_audio": "#Light 03 Low-Key Chiaroscuro (8:1 Key-to-fill ratio, 3200K single hard key) • Room Tone: pneumatic hiss of depressurization, heavy servo whining, distant industrial klaxon.",
-                    "linked_scenes": f"Act II-A ({env_name_1 or 'EXT. DOCKING GANTRIES'})",
-                    "lighting": "#Light 03 Neon Sodium Vapor & warning strobe pulses.",
-                    "audio": "Pneumatic hiss of depressurization, heavy servo whining, distant industrial klaxon.",
-                },
-                {
-                    "code": "#Env 03",
-                    "name": env_name_2 or "Subterranean Reactor Catacombs",
-                    "architecture": "Cavernous magnetic containment vaults, supercooled piping arrays, steel catwalks.",
-                    "atmosphere": "Cryogenic frost lining conduit joints, thermal haze above vent grates.",
-                    "lighting_code": "#Light 06",
-                    "lighting_and_audio": "#Light 06 Neon Cyberpunk (cyan 480nm & magenta 650nm) • Room Tone: low-frequency sub-bass generator vibration, periodic liquid-gas discharge.",
-                    "linked_scenes": f"Act II-B ({env_name_2 or 'INT. REACTOR CATACOMBS'})",
-                    "lighting": "#Light 06 Bioluminescent Cyan Glow & pulsing warning halos.",
-                    "audio": "Low-frequency sub-bass generator vibration, periodic liquid-gas discharge.",
-                },
-                {
-                    "code": "#Env 04",
-                    "name": env_name_3 or "Abandoned Sensor Observatory",
-                    "architecture": "Retro-fitted geodesic dome with peeling electromagnetic shielding, shattered viewport panels.",
-                    "atmosphere": "Static charge in the air, swirling airborne dust motes catching celestial light.",
-                    "lighting_code": "#Light 02",
-                    "lighting_and_audio": "#Light 02 Volumetric God Rays (4500K collimated beam contrast against 3000K shadows) • Room Tone: wind buffeting exterior antenna array, erratic spark discharges.",
-                    "linked_scenes": f"Act III ({env_name_3 or 'INT. SENSOR OBSERVATORY'})",
-                    "lighting": "#Light 02 High-Contrast Chiaroscuro & starfield wash.",
-                    "audio": "Wind buffeting exterior antenna array, erratic spark discharges, hollow echoes.",
-                },
-                {
-                    "code": "#Env 05",
-                    "name": env_name_4 or "Orbital Spire Climax Platform",
-                    "architecture": "Narrow cantilevered titanium observation spur suspended above planetary cloud deck.",
-                    "atmosphere": "Thin stratospheric crosswinds, high-altitude vacuum chill, lightning dancing below.",
-                    "lighting_code": "#Light 05",
-                    "lighting_and_audio": "#Light 05 Silhouette Against Planetary Curvature (1500K inferno horizon exposure, total silhouette) • Room Tone: screaming wind shear, resonant structural strain, howling slipstream.",
-                    "linked_scenes": f"Act IV ({env_name_4 or 'EXT. ORBITAL SPIRE'})",
-                    "lighting": "#Light 05 Dramatic Backlit Silhouette against planetary curvature.",
-                    "audio": "Screaming wind shear, resonant structural strain, howling slipstream.",
-                },
-            ]
-            props = [
-                {
-                    "code": "#Prop 01",
-                    "name": f"Neural Link Interface Key of {title}",
-                    "owner_character": owner_0,
-                    "material_and_wear": "Matte carbon-fiber casing with gold-plated micro-pins, hairline scuffs, and status LED diode.",
-                    "narrative_utility": f"Protagonist identity authenticator owned by {owner_0}; stores encrypted memories and clearance codes.",
-                    "description": f"Neural link authenticator key owned by {owner_0}.",
-                    "material": "Matte carbon-fiber casing with gold-plated micro-pins and status LED diode.",
-                    "weight": f"Protagonist identity authenticator owned by {owner_0}; stores encrypted memories and clearance codes.",
-                    "action": "Inserted into neuro-port with distinct tactile dual-click.",
-                },
-                {
-                    "code": "#Prop 02",
-                    "name": "Overcharged Pulse Disruptor",
-                    "owner_character": owner_1,
-                    "material_and_wear": "Machined tungsten alloy with ceramic heat shield and exposed energy coil showing heat discoloration.",
-                    "narrative_utility": f"Compact lethal sidearm calibrated by {owner_1} for close-quarters breach encounters.",
-                    "description": f"Pulse disruptor sidearm wielded by {owner_1}.",
-                    "material": "Machined tungsten alloy with ceramic heat shield and exposed energy coil.",
-                    "weight": f"Compact lethal sidearm calibrated by {owner_1} for close-quarters breach encounters.",
-                    "action": "Racked back to arm coil with rising acoustic pitch.",
-                },
-                {
-                    "code": "#Prop 03",
-                    "name": "Encrypted Syndicate Core Token",
-                    "owner_character": owner_2,
-                    "material_and_wear": "Monolithic synthetic black diamond etched with optical quantum lattices, cold to the touch.",
-                    "narrative_utility": f"Crucial narrative MacGuffin held by {owner_2} containing decrypted master override.",
-                    "description": f"Synthetic diamond core token held by {owner_2}.",
-                    "material": "Monolithic synthetic black diamond etched with optical quantum lattices.",
-                    "weight": f"Crucial narrative MacGuffin held by {owner_2} containing decrypted master system override.",
-                    "action": "Handled with protective thermal gloves; pulses with erratic amber glow.",
-                },
-                {
-                    "code": "#Prop 04",
-                    "name": "Atmospheric Scanner Unit",
-                    "owner_character": owner_3,
-                    "material_and_wear": "Impact-resistant polycarbonate shell with analog dial gauges and sensor probe, silicone grip.",
-                    "narrative_utility": f"Field survival tool used by {owner_3} to test toxicity and electromagnetic interference.",
-                    "description": f"Atmospheric scanner unit operated by {owner_3}.",
-                    "material": "Impact-resistant polycarbonate shell with analog dial gauges and sensor probe.",
-                    "weight": f"Field survival tool used by {owner_3} to test toxicity and electromagnetic interference.",
-                    "action": "Toggled on with switch click, sweeping across environment to read spikes.",
-                },
-                {
-                    "code": "#Prop 05",
-                    "name": "Zero-Point Catalyst Module",
-                    "owner_character": owner_4,
-                    "material_and_wear": "Stabilized magnetic torus housing a glowing plasma singularity, heavy ceramic seals.",
-                    "narrative_utility": "Climax operational key required to overload or restore main station power.",
-                    "description": "Magnetic torus catalyst module required for station power.",
-                    "material": "Stabilized magnetic torus housing a glowing plasma singularity.",
-                    "weight": "Climax operational key required to overload or restore main station power.",
-                    "action": "Twisted and locked into primary coupling with hydraulic clamp sound.",
-                },
-            ]
-        else:
-            envs = [
-                {
-                    "code": "#Env 01",
-                    "name": env_name_0 or f"Primary Domain & Quarters of {title}",
-                    "architecture": "Grounded architectural styling reflecting origins and physical world.",
-                    "atmosphere": "Naturalistic atmospheric texture, balanced humidity, organic airborne particles.",
-                    "lighting_code": "#Light 01",
-                    "lighting_and_audio": "#Light 01 Golden Hour Backlit (2800K golden warmth, rim light enveloping subject silhouette) • Room Tone: grounded environmental room tone, subtle Foley texture, distant external ambience.",
-                    "linked_scenes": f"Act I ({env_name_0 or 'EXT. PRIMARY DOMAIN'})",
-                    "lighting": "#Light 01 Warm Volumetric Key & natural practical lights.",
-                    "audio": "Grounded environmental room tone, subtle Foley texture, distant external ambience.",
-                },
-                {
-                    "code": "#Env 02",
-                    "name": env_name_1 or f"Threshold Crossing ({setting})",
-                    "architecture": "Expansive transitional terrain marking the shift from safety to conflict.",
-                    "atmosphere": "Gathering weather front, shifting crosswinds, changing environmental texture.",
-                    "lighting_code": "#Light 04",
-                    "lighting_and_audio": "#Light 04 Silvery Blue Moonlight (6500K cool diffused overhead key, soft 2:1 fill) • Room Tone: ambient wind movement, shifting ground debris, atmospheric tension.",
-                    "linked_scenes": f"Act II-A ({env_name_1 or 'EXT. THRESHOLD'})",
-                    "lighting": "#Light 04 Natural Golden Hour & long dramatic cast shadows.",
-                    "audio": "Ambient wind movement, shifting ground debris, atmospheric tension.",
-                },
-                {
-                    "code": "#Env 03",
-                    "name": env_name_2 or "The Opposing Citadel / Hostile Sector",
-                    "architecture": "Imposing hostile architecture designed to overwhelm scale and establish stakes.",
-                    "atmosphere": "Stale oppressive air, dim ambient illumination, cold thermal balance.",
-                    "lighting_code": "#Light 03",
-                    "lighting_and_audio": "#Light 03 Low-Key Chiaroscuro (8:1 Key-to-fill ratio, 3200K single hard key) • Room Tone: echoing footsteps, mechanical or industrial resonance, heavy silence.",
-                    "linked_scenes": f"Act II-B ({env_name_2 or 'INT. CITADEL'})",
-                    "lighting": "#Light 02 High-Contrast Chiaroscuro & harsh downward spot illumination.",
-                    "audio": "Echoing footsteps, mechanical or industrial resonance, heavy silence.",
-                },
-                {
-                    "code": "#Env 04",
-                    "name": env_name_3 or "The Hidden Sanctuary / Lore Vault",
-                    "architecture": "Secluded sanctuary preserving history, memories, and forgotten truths.",
-                    "atmosphere": "Still, tranquil air with suspended dust particles drifting in light rays.",
-                    "lighting_code": "#Light 07",
-                    "lighting_and_audio": "#Light 07 Overcast Soft (Fully diffused 6000K skylight through cloud deck) • Room Tone: soft acoustic hush, faint natural breeze, peaceful resonance.",
-                    "linked_scenes": f"Act III ({env_name_3 or 'INT. HIDDEN SANCTUARY'})",
-                    "lighting": "#Light 06 Gentle Bioluminescent or Diffuse Shafts of natural light.",
-                    "audio": "Soft acoustic hush, faint natural breeze, peaceful resonance.",
-                },
-                {
-                    "code": "#Env 05",
-                    "name": env_name_4 or "The Climax Crucible / Final Arena",
-                    "architecture": "High-stakes confrontation arena where all conflicts culminate.",
-                    "atmosphere": "Volatile weather, dramatic environmental shifts, high emotional energy.",
-                    "lighting_code": "#Light 05",
-                    "lighting_and_audio": "#Light 05 Silhouette Against Climax Fire (1800K dynamic flame luminance, stark lightning flashes) • Room Tone: deafening sonic clash, resonant environmental Foley, peak climactic roar.",
-                    "linked_scenes": f"Act IV ({env_name_4 or 'EXT. CLIMAX ARENA'})",
-                    "lighting": "#Light 05 Dramatic Backlit Silhouette & tempest lightning.",
-                    "audio": "Deafening sonic clash, resonant environmental Foley, peak climactic roar.",
-                },
-            ]
-            props = [
-                {
-                    "code": "#Prop 01",
-                    "name": f"Signature Keepsake of {title}",
-                    "owner_character": owner_0,
-                    "material_and_wear": "Handcrafted personal artifact bearing tactile scratches, aged patina, and engraved crest.",
-                    "narrative_utility": f"Emotional anchor connecting {owner_0} to core dramatic objective.",
-                    "description": f"Personal keepsake belonging to {owner_0}.",
-                    "material": "Handcrafted personal artifact bearing tactile scratches and aged patina.",
-                    "weight": f"Emotional anchor connecting {owner_0} to their core objective.",
-                    "action": "Turned over in fingers during moments of doubt or contemplation.",
-                },
-                {
-                    "code": "#Prop 02",
-                    "name": "Tactical Master Instrument",
-                    "owner_character": owner_1,
-                    "material_and_wear": "Hardened alloy craftsmanship with ergonomic grip, functional wear, and matte anti-reflective finish.",
-                    "narrative_utility": f"Primary operational tool or weapon relied upon by {owner_1} throughout the story.",
-                    "description": f"Tactical instrument wielded by {owner_1}.",
-                    "material": "Hardened alloy craftsmanship with ergonomic grip and functional wear.",
-                    "weight": f"Primary operational tool or weapon relied upon by {owner_1} throughout the story.",
-                    "action": "Gripped firmly and wielded with trained precision.",
-                },
-                {
-                    "code": "#Prop 03",
-                    "name": "Antagonist's Emissary Token",
-                    "owner_character": owner_2,
-                    "material_and_wear": "Distinctive insignia made of cold cast bronze or polished stone with sharp bevels.",
-                    "narrative_utility": f"Physical reminder of the antagonistic force and looming deadline carried by {owner_2}.",
-                    "description": f"Antagonist insignia token carried by {owner_2}.",
-                    "material": "Distinctive insignia made of cold metal or polished stone.",
-                    "weight": f"Physical reminder of the antagonistic force and looming deadline carried by {owner_2}.",
-                    "action": "Discovered at a critical crime or breach scene.",
-                },
-                {
-                    "code": "#Prop 04",
-                    "name": "Decrypted Story Codex",
-                    "owner_character": owner_3,
-                    "material_and_wear": "Weathered bound parchment or encrypted storage drive with faded markings and thermal tape.",
-                    "narrative_utility": f"Reveals the crucial hidden revelation at the narrative midpoint to {owner_3}.",
-                    "description": f"Midpoint story codex deciphered by {owner_3}.",
-                    "material": "Weathered bound material or encrypted storage drive with faded markings.",
-                    "weight": f"Reveals the crucial hidden revelation at the narrative midpoint to {owner_3}.",
-                    "action": "Unfolded or accessed with trembling hands to reveal truth.",
-                },
-                {
-                    "code": "#Prop 05",
-                    "name": "The Climactic Keystone",
-                    "owner_character": owner_4,
-                    "material_and_wear": "Pristine or volatile core artifact embodying the story's resolution, pulsing with internal energy.",
-                    "narrative_utility": "Decisive object whose destruction or activation resolves the central conflict.",
-                    "description": "Climactic resolution keystone artifact.",
-                    "material": "Pristine or volatile core artifact embodying the story's resolution.",
-                    "weight": "Decisive object whose destruction or activation resolves the central conflict.",
-                    "action": "Activated or shattered during the final climax confrontation.",
-                },
-            ]
-
+        existing_envs = context.environments or []
+        existing_props = context.props or []
+        cast = context.cast_characters or []
+        envs = []
+        for i in range(5):
+            ex = existing_envs[i] if i < len(existing_envs) and isinstance(existing_envs[i], dict) else {}
+            light = str(ex.get("lighting_code") or f"#Light {i + 1:02d}").strip()
+            envs.append({
+                "code": f"#Env {i + 1:02d}",
+                "name": str(ex.get("name") or (ranked[i] if i < len(ranked) else "") or f"#Env {i + 1:02d}").strip(),
+                "architecture": str(ex.get("architecture") or context.world_setting or "").strip(),
+                "atmosphere": str(ex.get("atmosphere") or context.genre_tone or "").strip(),
+                "lighting_code": light,
+                "lighting_and_audio": str(ex.get("lighting_and_audio") or "").strip(),
+                "linked_scenes": str(ex.get("linked_scenes") or "").strip(),
+                "lighting": str(ex.get("lighting") or light).strip(),
+                "audio": str(ex.get("audio") or "").strip(),
+            })
+        props = []
+        for i in range(5):
+            ex = existing_props[i] if i < len(existing_props) and isinstance(existing_props[i], dict) else {}
+            owner = str(ex.get("owner_character") or (cast[i]["name"] if i < len(cast) and cast[i].get("name") else (cast[0]["name"] if cast and cast[0].get("name") else ""))).strip()
+            material = str(ex.get("material_and_wear") or ex.get("material") or "").strip()
+            utility = str(ex.get("narrative_utility") or ex.get("weight") or "").strip()
+            props.append({
+                "code": f"#Prop {i + 1:02d}",
+                "name": str(ex.get("name") or f"#Prop {i + 1:02d}").strip(),
+                "owner_character": owner,
+                "material_and_wear": material,
+                "narrative_utility": utility,
+                "description": str(ex.get("description") or f"{material} {utility}".strip()).strip(),
+                "material": material,
+                "weight": utility,
+                "action": str(ex.get("action") or "").strip(),
+            })
         return {"environments": envs, "props": props}
 
     # ==========================================================================
@@ -2825,198 +2521,48 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             }
             return fallback_data
 
+
     def _normalize_rules_and_invariants(
         self,
         raw_json: dict[str, Any],
         context: ProjectNarrativeContext,
     ) -> dict[str, Any]:
-        """Normalize continuity rules and global prompt negatives with dual-key synchronization
-        and deterministic Style-Conflict Sanitization."""
-        procedural = self._generate_procedural_rules_and_invariants(context)
-
-        raw_laws = (
-            raw_json.get("continuity_rules")
-            or raw_json.get("continuity_laws")
-            or []
-        ) if isinstance(raw_json, dict) else []
+        """Normalize rules/negatives from raw LLM fields only (STEP 1: no procedural patching)."""
+        raw_laws = (raw_json.get("continuity_rules") or raw_json.get("continuity_laws") or []) if isinstance(raw_json, dict) else []
         if isinstance(raw_laws, str):
             raw_laws = [raw_laws]
         elif not isinstance(raw_laws, list):
             raw_laws = []
-
         cleaned_laws = [str(l).strip() for l in raw_laws if str(l).strip()]
-        if len(cleaned_laws) < 3:
-            for pl in procedural["continuity_rules"]:
-                if pl not in cleaned_laws:
-                    cleaned_laws.append(pl)
-                if len(cleaned_laws) >= 6:
-                    break
-
-        raw_negs = (
-            raw_json.get("negative_prompts")
-            or raw_json.get("prompt_negatives")
-            or []
-        ) if isinstance(raw_json, dict) else []
+        raw_negs = (raw_json.get("negative_prompts") or raw_json.get("prompt_negatives") or []) if isinstance(raw_json, dict) else []
         if isinstance(raw_negs, str):
             raw_negs = [raw_negs]
         elif not isinstance(raw_negs, list):
             raw_negs = []
-
         cleaned_negs = [str(n).strip() for n in raw_negs if str(n).strip()]
-        if len(cleaned_negs) < 3:
-            for pn in procedural["negative_prompts"]:
-                if pn not in cleaned_negs:
-                    cleaned_negs.append(pn)
-                if len(cleaned_negs) >= 5:
-                    break
+        sanitized_negs = sanitize_negative_prompts_for_style(cleaned_negs, context.master_style_code)
+        return {"continuity_rules": cleaned_laws, "continuity_laws": cleaned_laws, "negative_prompts": sanitized_negs, "prompt_negatives": sanitized_negs}
 
-        # Deterministic style-conflict sanitization
-        sanitized_negs = sanitize_negative_prompts_for_style(
-            cleaned_negs,
-            context.master_style_code,
-        )
-        if len(sanitized_negs) < 3:
-            for pn in procedural["negative_prompts"]:
-                if pn not in sanitized_negs:
-                    sanitized_negs.append(pn)
-
-        return {
-            "continuity_rules": cleaned_laws,
-            "continuity_laws": cleaned_laws,
-            "negative_prompts": sanitized_negs,
-            "prompt_negatives": sanitized_negs,
-        }
 
     def _generate_procedural_rules_and_invariants(
         self,
         context: ProjectNarrativeContext,
     ) -> dict[str, Any]:
-        """Generate high-fidelity contextual rules and invariants dynamically synthesized from active project context."""
-        title = context.title or "Cinematic Production"
-        genre = (context.genre_tone or "Cinematic Drama").split("/")[0].strip()
-
-        # Biometric invariant: anchor to first cast member if available
-        cast = context.cast_characters
-        if cast and cast[0].get("name"):
-            char_name = cast[0]["name"]
-            char_law = (
-                f"{char_name} signature biometric features, facial bone structure, and eye color "
-                f"must remain strictly consistent across all scenes (never inverted or flipped)."
-            )
-        else:
-            char_law = (
-                "Protagonist signature biometric features, facial bone structure, and eye color "
-                "must remain strictly consistent across all scenes (never inverted or flipped)."
-            )
-
-        # Environment & lighting invariant: anchor to registered #Env and #Light code
-        envs = context.environments
-        if envs and envs[0].get("name"):
-            env0 = envs[0]
-            env_name = env0.get("name")
-            lcode = env0.get("lighting_code") or "#Light 01"
-            env_law = (
-                f"Atmospheric illumination in {env_name} is strictly anchored to {lcode} specification; "
-                f"lighting ratios must preserve spatial depth without flat overexposure."
-            )
-        else:
-            env_law = (
-                f"Atmospheric illumination across primary environments must preserve {context.style_name} "
-                f"volumetric spatial depth without flat overexposure."
-            )
-
-        # Prop invariant: anchor to registered hero prop
-        props = context.props
-        if props and props[0].get("name"):
-            p0 = props[0]
-            pname = p0.get("name")
-            powner = p0.get("owner_character", "Hero")
-            pmaterial = (p0.get("material_and_wear") or p0.get("material") or "tactile physical materials")[:60]
-            prop_law = (
-                f"{pname} ({powner}) physical materiality ({pmaterial}) must maintain continuous "
-                f"tactile patina, wear patterns, and interaction fidelity across all story acts."
-            )
-        else:
-            prop_law = (
-                "Signature hero props must maintain continuous tactile patina, wear patterns, "
-                "and interaction fidelity across all story acts."
-            )
-
-        # Visual style invariant
-        style_law = (
-            f"Visual rendering pipeline must strictly adhere to {context.master_style_code} ({context.style_name}): "
-            f"{context.aesthetic_directives[:90] or 'pristine cinematic framing'}."
-        )
-
-        # Character wardrobe / state progression invariant
-        state_law = (
-            "Character costume degradation, physical damage, and wardrobe wear must advance strictly "
-            "sequentially from #State 01 through #State 05 across narrative acts."
-        )
-
-        # Color grade invariant
-        color_law = (
-            f"Color palette timing must faithfully maintain {context.color_grade_emulation or 'master chromatic grade and tonal balance'} "
-            f"without color temperature drift."
-        )
-
-        # Storyboard sequence invariant
-        if context.storyboard_scenes:
-            pacing_law = (
-                f"Cinematic framing and optical axis must remain strictly continuous across Storyboard sequence "
-                f"({len(context.storyboard_scenes)} scenes) with zero phantom geometry morphing."
-            )
-        else:
-            pacing_law = (
-                "Cinematic framing and optical axis must remain strictly continuous across all scenes "
-                "with zero phantom geometry morphing."
-            )
-
-        laws = [char_law, env_law, prop_law, style_law, state_law, color_law, pacing_law]
-
-        # Style-aware negative clusters based on 4 canonical families
-        family = get_style_family(context.master_style_code)
-        if family == "anime_2d":
-            neg_clusters = [
-                "lowres, blurry, bad anatomy, bad hands, missing fingers, extra digits, cropped, worst quality",
-                "photorealistic live action, 3D CGI gloss, plastic skin texture, lifelike skin pores, real human photo",
-                "uncanny valley realistic rendering, 3D polygon mesh, raytraced reflections, digital 3D model",
-                "unnatural physics, morphing limbs, flickering line art, stuttering frames, broken inbetweens",
-                "watermarks, stock photo signatures, text overlays, copyright markings, logos",
-            ]
-        elif family == "stylized_3d":
-            neg_clusters = [
-                "lowres, blurry, bad anatomy, bad hands, missing fingers, extra digits, cropped, worst quality",
-                "live-action photograph, realistic film grain, archival film noise, real human pores, 35mm photograph",
-                "flat 2D anime cel, hand-drawn paper sketch, pencil drawing, monochrome line art",
-                "unnatural physics, broken mesh geometry, clipping textures, morphing limbs, inverted polygons",
-                "watermarks, stock photo signatures, text overlays, copyright markings, borders, logos",
-            ]
-        elif family == "stop_motion":
-            neg_clusters = [
-                "lowres, blurry, bad anatomy, bad hands, missing fingers, extra digits, cropped, worst quality",
-                "smooth digital CGI, hyper-glossy 3D render, vector illustration, flat 2D anime cel",
-                "hyper-smooth 60fps interpolation, motion blur, synthetic computer graphics, digital polish",
-                "unnatural physics, morphing limbs, disappearing geometry, digital video compression noise",
-                "watermarks, stock photo signatures, text overlays, copyright markings, logos",
-            ]
-        else:  # photorealistic
-            neg_clusters = [
-                "lowres, blurry, bad anatomy, bad hands, missing fingers, extra digits, cropped, worst quality",
-                "cartoonish 3D render, anime cel shading, watercolor artifacts, 2D illustration, sketch, drawing",
-                "oversaturated CGI gloss, plastic skin textures, uncanny valley synthetic sheen, video game graphics",
-                "unnatural physics, morphing limbs, flickering geometry, frame stutter, ghosting artifacts",
-                "watermarks, stock photo signatures, text overlays, copyright markings, borders, logos",
-            ]
-
-        sanitized_negs = sanitize_negative_prompts_for_style(neg_clusters, context.master_style_code)
-
-        return {
-            "continuity_rules": laws,
-            "continuity_laws": laws,
-            "negative_prompts": sanitized_negs,
-            "prompt_negatives": sanitized_negs,
-        }
+        """STEP 1 neutral skeleton: factual anchors from actual cast/environments/props only."""
+        laws: list[str] = []
+        for ch in (context.cast_characters or []):
+            name = str(ch.get("name") or "").strip() if isinstance(ch, dict) else ""
+            if name:
+                laws.append(f"Character {name} must remain consistent with the registered character profile.")
+        for env in (context.environments or []):
+            if isinstance(env, dict) and str(env.get("name") or "").strip():
+                laws.append(f"Environment {str(env.get('name')).strip()} uses lighting {str(env.get('lighting_code') or '').strip()} as registered.")
+        for prop in (context.props or []):
+            if isinstance(prop, dict) and str(prop.get("name") or "").strip():
+                laws.append(f"Prop {str(prop.get('name')).strip()} must remain consistent with the registered prop profile.")
+        if context.master_style_code:
+            laws.append(f"Style {context.master_style_code} ({context.style_name}) as registered for the project.")
+        return {"continuity_rules": laws, "continuity_laws": laws, "negative_prompts": [], "prompt_negatives": []}
 
     # ==========================================================================
     # Strategic Structure Advisory
@@ -3031,75 +2577,10 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
         master_style_code: str = "",
         total_scenes: int = 100,
     ) -> dict[str, Any]:
-        """Polya AI Strategic Advisory: Analyze narrative parameters and recommend optimal dramatic structure."""
-        if isinstance(project_context, ProjectNarrativeContext):
-            p_title = project_context.title or title
-            p_synopsis = project_context.synopsis or synopsis
-            p_genre = project_context.genre_tone or genre_tone
-            p_style = project_context.master_style_code or master_style_code
-        elif isinstance(project_context, dict):
-            p_title = project_context.get("title", "") or title
-            p_synopsis = project_context.get("synopsis", "") or synopsis
-            p_genre = project_context.get("genre_tone", "") or project_context.get("genre", "") or genre_tone
-            p_style = project_context.get("master_style_code", "") or master_style_code
-        else:
-            p_title = title
-            p_synopsis = synopsis
-            p_genre = genre_tone
-            p_style = master_style_code
-
-        full_text = f"{p_title} {p_synopsis} {p_genre}".lower()
-
-        # Strategic recommendation decision matrix
-        if any(k in full_text for k in ["youtube", "tiktok", "reels", "viral", "slapstick", "kids", "short", "teaser"]) or (
-            total_scenes <= 50 and any(k in full_text for k in ["animation", "cartoon", "comedy"])
-        ):
-            rec = "youtube_viral"
-            rationale = (
-                f"Berdasarkan premis '{p_title}' yang mengusung nada dinamis/komedi serta target durasi cepat ({p_genre}), "
-                f"struktur YouTube Viral direkomendasikan untuk memaksimalkan retensi audiens di 10 detik pertama (In-Media-Res Teaser) "
-                f"dan menjaga eskalasi visual tanpa penurunan ritme dramatik."
-            )
-        elif any(k in full_text for k in ["epic", "fantasy", "tragedy", "saga", "kingdom", "political", "dynasty", "historical"]) or p_style in ("#Style 04", "#Style 07"):
-            rec = "5_act"
-            rationale = (
-                f"Untuk skala cerita epik '{p_title}' dengan world-building mendalam ({p_genre}), "
-                f"struktur 5 Babak (Freytag's Pyramid) direkomendasikan guna memberikan ruang memadai bagi intrik antarfaksi, "
-                f"titik balik klimaks di Babak III, serta katarsis konsekuensi tragis/kemenangan di Babak V."
-            )
-        elif any(k in full_text for k in ["drama", "romance", "biopic", "indie", "intimate", "character study"]):
-            rec = "3_act"
-            rationale = (
-                f"Premis '{p_title}' menitikberatkan pada transformasi karakter internal dan konflik emosional ({p_genre}). "
-                f"Struktur Klasik 3 Babak (Aristotelian) memberikan fokus maksimal pada babak konfrontasi panjang (50%) "
-                f"tanpa distraksi subplot midpoint ganda."
-            )
-        else:
-            rec = "4_act"
-            rationale = (
-                f"Sebagai film berformat komersial/sinematik ({p_genre}), struktur Hollywood 4 Babak (Save the Cat Midpoint Split) "
-                f"merupakan pilihan standar industri paling solid. Struktur ini membagi babak kedua menjadi Rising Stakes (II-A) "
-                f"dan Dark Night Crisis (II-B) yang menjamin momentum ketegangan stabil menuju klimaks."
-            )
-
-        rag_struct = ScreenwriterRAGClient.retrieve_structure_rules_sync(
-            style_code=p_style,
-            structure_type=rec,
-            total_scenes=total_scenes,
-            query=f"{p_title} {p_genre} {p_synopsis[:240]}".strip(),
-            top_k=2,
-        )
-        rag_items = rag_struct.get("items") or []
-        if rag_items:
-            top_rule = rag_items[0]
-            rule_title = top_rule.get("title") or top_rule.get("rule_code") or "Dramaturgy Invariant"
-            rule_text = str(top_rule.get("rule_text") or "").strip()
-            if rule_text:
-                rationale += f" [Screenwriter Invariant — {rule_title}: {rule_text[:220]}]"
-
+        """STEP 1 neutral advisory: no keyword heuristic, no RAG structure rules."""
         return {
-            "recommended_structure": rec,
-            "strategic_rationale": rationale,
+            "recommended_structure": "4_act",
+            "strategic_rationale": "STEP 1 reset: no structure recommendation. Structure will be defined by the STEP 2 Master Blueprint injection.",
             "options": list(STRUCTURE_DEFINITIONS.values()),
         }
 
@@ -3112,8 +2593,8 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
         master_style_code: str = "",
         total_scenes: int = 100,
     ) -> dict[str, Any]:
-        """Hybrid Structure Advisory: combines Screenwriter RAG (8766) + LLM premise reasoning with heuristic fallback."""
-        base_advisory = self.analyze_narrative_structure(
+        """STEP 1 neutral hybrid: no heuristic baseline, no RAG rules, no LLM advisory."""
+        result = self.analyze_narrative_structure(
             project_context=project_context,
             title=title,
             synopsis=synopsis,
@@ -3121,76 +2602,8 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             master_style_code=master_style_code,
             total_scenes=total_scenes,
         )
-        if isinstance(project_context, ProjectNarrativeContext):
-            p_title = project_context.title or title
-            p_synopsis = project_context.synopsis or synopsis
-            p_genre = project_context.genre_tone or genre_tone
-            p_style = project_context.master_style_code or master_style_code
-        elif isinstance(project_context, dict):
-            p_title = project_context.get("title", "") or title
-            p_synopsis = project_context.get("synopsis", "") or synopsis
-            p_genre = project_context.get("genre_tone", "") or project_context.get("genre", "") or genre_tone
-            p_style = project_context.get("master_style_code", "") or master_style_code
-        else:
-            p_title, p_synopsis, p_genre, p_style = title, synopsis, genre_tone, master_style_code
-
-        style_family = get_style_family(p_style or "")
-        sw_rules = await ScreenwriterRAGClient.retrieve_structure_rules(
-            style_code=p_style,
-            structure_type=base_advisory["recommended_structure"],
-            total_scenes=total_scenes,
-            query=f"{p_title} {p_genre} {p_synopsis[:240]}".strip(),
-            top_k=3,
-        )
-        sw_block = str(sw_rules.get("prompt_block") or "").strip()
-        style_dir = STYLE_FAMILY_WRITING_DIRECTIVES.get(style_family, "")
-
-        valid_types = {"3_act", "4_act", "youtube_viral", "5_act"}
-        base_rec = base_advisory["recommended_structure"]
-        prompt = (
-            "You are Polya AI — Hollywood Screenwriter & Dramatic Structure Strategist.\n"
-            "Analyze the premise, genre, visual style family, and scene budget, then advise on the single strongest dramatic structure among: "
-            "'3_act' (intimate/indie/character study/drama), '4_act' (commercial action/thriller), "
-            "'youtube_viral' (viral/shorts/high-retention), '5_act' (epic/fantasy/tragedy/saga).\n\n"
-            f"Title: {p_title}\nGenre/Tone: {p_genre}\nStyle Code: {p_style or '#Style 01'} (Family: {style_family} — {style_dir})\n"
-            f"Scene Scale Target: {total_scenes} scenes\nBaseline Structure Signal: {base_rec}\n"
-            f"Synopsis / Premise: {p_synopsis or 'Feature cinematic arc'}\n"
-        )
-        if sw_block:
-            prompt += f"\n[SCREENWRITER STRUCTURE INVARIANTS]\n{sw_block}\n"
-        prompt += (
-            '\nReturn ONLY valid JSON: {"recommended_structure": "3_act|4_act|youtube_viral|5_act", '
-            '"strategic_rationale": "<2-3 concise sentences tying story conflict and #Style cadence to this structure>"}'
-        )
-
-        try:
-            parsed = await asyncio.wait_for(
-                self._call_llm(
-                    messages=[
-                        {"role": "system", "content": POLYA_SCREENWRITER_SYSTEM_PROMPT},
-                        {"role": "user", "content": prompt},
-                    ],
-                    retry_on_parse_error=False,
-                ),
-                timeout=8.0,
-            )
-            if isinstance(parsed, dict) and parsed.get("strategic_rationale"):
-                llm_rec = str(parsed.get("recommended_structure") or "").strip()
-                # Preserve explicit indie/epic/viral baseline signals while allowing LLM to refine generic 4_act defaults
-                final_rec = base_rec if base_rec != "4_act" else (llm_rec if llm_rec in valid_types else base_rec)
-                llm_rationale = str(parsed["strategic_rationale"]).strip()
-                combined_rationale = f"{base_advisory['strategic_rationale']} [Polya AI Advisory: {llm_rationale}]"
-                return {
-                    "recommended_structure": final_rec,
-                    "strategic_rationale": combined_rationale,
-                    "options": base_advisory["options"],
-                    "source": "hybrid_llm_rag",
-                }
-        except Exception as exc:
-            logger.info("structure_advisory_heuristic_fallback: %s", exc)
-
-        base_advisory["source"] = "heuristic_rag"
-        return base_advisory
+        result["source"] = "neutral_step1"
+        return result
 
     # ==========================================================================
     # Phase A: Master Story Treatment & Beat Sheet (Strict LLM Mode)
@@ -3254,7 +2667,7 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             style_code = contract.director_matrix_defaults.default_style_code or style_code
             bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
             num_acts = len(bounds)
-            struct_label = f"5-Act Freytag's Pyramid ({contract.name})"
+            struct_label = f"{contract.screenwriter_config.structure_type} ({contract.name})"
             act_labels_list = [
                 {"act_number": a.act_number, "title": a.stage_name, "mandate": a.dramatic_mandate}
                 for a in contract.screenwriter_config.freytag_act_distribution
@@ -3325,6 +2738,8 @@ Act I dramatic goal MUST explicitly mandate:
                 f"Creator Retention Sequencer (honor exact order):\n{blocks_txt}\n"
             )
 
+        blueprint_craft_block = build_blueprint_craft_block(contract, genre, film_premise) if contract is not None else MASTER_BLUEPRINT_PROMPT_BLOCK + "\nConflict scale directive: " + scale_directive(default_scale_mode(genre, film_premise))
+
         acts_json_example = ",\n".join(
             f"""    {{
       "act_number": {idx + 1},
@@ -3352,7 +2767,8 @@ Ensemble Cast Available:
 
 Scene Boundaries ({num_acts} Acts):
 {acts_boundary_desc}
-{cold_open_inst}{preset_contract_block}"""
+{cold_open_inst}{preset_contract_block}
+{blueprint_craft_block}"""
 
         technique_slugs = _resolve_technique_slugs(project_context, kwargs.get("cinematic_techniques"))
         sw_struct_res, sw_rag_res, sw_voice_res, rag_result = await asyncio.gather(
@@ -3423,14 +2839,20 @@ Return a strictly valid JSON object matching this schema:
 {{
   "title": "{film_title}",
   "logline": "Compelling 1-2 sentence cinematic logline with protagonist, inciting incident, antagonist force, and stakes",
-  "theme": "Underlying philosophical core or thematic question",
-  "dramatic_premise": "Paragraph explaining protagonist arc and central dramatic conflict",
+  "theme": "Underlying philosophical core or thematic question (expressed via subtext, never on the nose)",
+  "dramatic_premise": "Paragraph explaining protagonist arc (want vs need, character duality) and central dramatic conflict",
   "total_scenes": {total_scenes},
   "structure_type": "{structure_type}",
   "structure_name": "{struct_label}",
   "acts": [
 {acts_json_example}
-  ]
+  ],
+  "plant_and_payoff_map": [
+    {{"plant": "Cold-open anchor (symbol/object/motif/conflict)", "payoff": "Where/how it pays off emotionally/thematically", "payoff_scene": 1}}
+  ],
+  "fair_play_twist_plan": "Fair-play twist: planted re-readable clues (Acts 1-2) converging in Act 3, resolved by protagonist active choice",
+  "micro_fluctuation_plan": "Micro-rhythm variation every 2-4 scenes: tension / organic comedy-irony / intimacy / complication",
+  "want_vs_need": "Protagonist WANT vs NEED tension driving the arc"
 }}"""
 
         messages = [
@@ -3467,6 +2889,11 @@ Return a strictly valid JSON object matching this schema:
                 act_item["start_scene"] = bounds[idx][0]
                 act_item["end_scene"] = bounds[idx][1]
 
+        parsed["blueprint_quality"] = evaluate_master_blueprint_quality(parsed, contract)
+        parsed["plant_and_payoff_map"] = parsed.get("plant_and_payoff_map") or (list(contract.screenwriter_config.plant_and_payoff_map) if contract is not None else [])
+        parsed["fair_play_twist_plan"] = parsed.get("fair_play_twist_plan") or (contract.screenwriter_config.fair_play_twist_plan if contract is not None else "")
+        parsed["micro_fluctuation_plan"] = parsed.get("micro_fluctuation_plan") or (contract.screenwriter_config.micro_fluctuation_plan if contract is not None else "")
+        parsed["want_vs_need"] = parsed.get("want_vs_need") or (contract.screenwriter_config.want_vs_need if contract is not None else "")
         parsed["act_summaries"] = {}
         parsed["total_scenes"] = total_scenes
         parsed["structure_type"] = structure_type
@@ -3547,7 +2974,7 @@ Return a strictly valid JSON object matching this schema:
             style_code = contract.director_matrix_defaults.default_style_code or style_code
             bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
             num_acts = len(bounds)
-            struct_label = f"5-Act Freytag's Pyramid ({contract.name})"
+            struct_label = f"{contract.screenwriter_config.structure_type} ({contract.name})"
             act_labels_list = [
                 {"act_number": a.act_number, "title": a.stage_name}
                 for a in contract.screenwriter_config.freytag_act_distribution
@@ -3645,6 +3072,10 @@ Return a strictly valid JSON object matching this schema:
             '      "theme": "<central philosophical question>",\n'
             '      "dramatic_premise": "<protagonist flaw + external conflict + transformation>",\n'
             '      "cold_open_hook": "<optional 30s cold open visual hook>",\n'
+            '      "plant_and_payoff_map": [{"plant": "cold-open anchor", "payoff": "where it pays off", "payoff_scene": 1}],\n'
+            '      "fair_play_twist_plan": "<planted re-readable clues converging to the twist; no deus ex machina>",\n'
+            '      "micro_fluctuation_plan": "<micro-rhythm variation every 2-4 scenes: tension / organic comedy-irony / intimacy / complication>",\n'
+            '      "want_vs_need": "<protagonist WANT vs NEED>",\n'
             f'      "acts": [{{"act_number": 1, "act_title": "...", "start_scene": 1, "end_scene": {bounds[0][1]}, "dramatic_goal": "...", "key_beat": "..."}} ... exact {num_acts} acts]\n'
             "    }\n"
             "  ]\n"
@@ -3710,6 +3141,10 @@ Return a strictly valid JSON object matching this schema:
                 "acts": normalized_acts,
                 "act_summaries": {},
                 "cold_open_30s": co_payload,
+                "plant_and_payoff_map": list(raw_v.get("plant_and_payoff_map") or []),
+                "fair_play_twist_plan": str(raw_v.get("fair_play_twist_plan") or ""),
+                "micro_fluctuation_plan": str(raw_v.get("micro_fluctuation_plan") or ""),
+                "want_vs_need": str(raw_v.get("want_vs_need") or ""),
                 "used_fallback": False,
                 "rag_telemetry": [
                     t
@@ -3717,6 +3152,7 @@ Return a strictly valid JSON object matching this schema:
                     if isinstance(t, dict)
                 ],
             })
+            normalized_variants[-1]["blueprint_quality"] = evaluate_master_blueprint_quality(normalized_variants[-1], contract)
         if len(normalized_variants) < 3:
             raise RuntimeError("Polya AI Screenwriter: Could not assemble 3 valid Master Treatment variants.")
         return normalized_variants
@@ -3738,6 +3174,8 @@ Return a strictly valid JSON object matching this schema:
         premise: str = "",
         structure_type: str = "4_act",
         blueprint_contract: Any = None,
+        prior_scene_mechanics: dict[int, list[str]] | None = None,
+        prior_scene_locations: dict[int, str] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Phase B: Generate scenes for a single Act strictly via LLM with full 8766+8765 RAG & context chaining."""
@@ -3758,19 +3196,13 @@ Return a strictly valid JSON object matching this schema:
             bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
             num_acts = len(bounds)
             if not (1 <= act_number <= num_acts):
-                raise ValueError(f"Invalid act number {act_number} for 5-Act Freytag contract.")
+                raise ValueError(f"Invalid act number {act_number} for blueprint contract.")
             act_dist = contract.screenwriter_config.freytag_act_distribution[act_number - 1]
             start_scene, end_scene = act_dist.start_scene, act_dist.end_scene
             co_obj = contract.screenwriter_config.cold_open
             cold_open_cfg = co_obj.model_dump(mode="json")
             cold_open_active = bool(co_obj.enabled and not (co_obj.scene_range[1] < start_scene or co_obj.scene_range[0] > end_scene))
-            mode_norm = (duration_mode or "").lower()
-            if mode_norm == "flat_5s":
-                scene_duration = 5.0
-            elif mode_norm == "flat_10s":
-                scene_duration = 10.0
-            else:
-                scene_duration = min(10.0, float(act_dist.target_scene_duration_sec or 10.0))
+            scene_duration = _determine_scene_duration(act_number, duration_mode)
         else:
             st_type = treatment.get("structure_type") or structure_type or "4_act"
             bounds = get_act_bounds(total_scenes, structure_type=st_type)
@@ -4014,6 +3446,46 @@ Scenes 1 through 3 MUST serve as a high-velocity 30-second Cold Open hook montag
 - Scene 4 onwards: Linear narrative starts (Ordinary World Setup).
 """
 
+            # Ledger lock + anti-repetition (deterministic, from treatment/contract + prior scenes)
+            ledger_block = _build_ledger_prompt_block(
+                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+                act_number=act_number,
+                chunk_start=c_start,
+                chunk_end=c_end,
+                num_acts=num_acts,
+            )
+            _prior_mech: dict[int, list[str]] = {
+                int(k): [str(x) for x in (v or [])]
+                for k, v in (
+                    prior_scene_mechanics
+                    or kwargs.get("prior_scene_mechanics")
+                    or {}
+                ).items()
+            }
+            for _prev_sc in all_generated_scenes:
+                _m = _prev_sc.get("scene_metadata") or {}
+                _labs = _m.get("retention_mechanisms") if isinstance(_m, dict) else None
+                if _labs:
+                    _prior_mech[int(_prev_sc.get("scene_number") or 0)] = [str(x) for x in _labs]
+            _prior_loc: dict[int, str] = {
+                int(k): str(v or "")
+                for k, v in (
+                    prior_scene_locations
+                    or kwargs.get("prior_scene_locations")
+                    or {}
+                ).items()
+                if str(v or "").strip()
+            }
+            for _prev_sc2 in all_generated_scenes:
+                _loc2 = _slugline_location(str(_prev_sc2.get("slugline") or ""))
+                if _loc2:
+                    _prior_loc[int(_prev_sc2.get("scene_number") or 0)] = _loc2
+            anti_rep_block = _build_anti_repetition_block(
+                prior_mechanics=_prior_mech,
+                prior_locations=_prior_loc,
+                chunk_start=c_start,
+            )
+
             # Intra-act context handover: include last 3 scenes from previous chunk
             handover_str = ""
             if recent_scenes_handover:
@@ -4042,7 +3514,7 @@ Target Scene Duration: {scene_duration} seconds per scene ({duration_tier}).
 
 Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence and active #State wear/wardrobe):
 {cast_str}
-{cold_open_instruction}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}
+{cold_open_instruction}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
 PERSISTENT CONTEXT FROM PREVIOUS ACTS:
 {context_str}
 
@@ -4066,13 +3538,20 @@ For each scene provide:
 - scene_number (integer from {c_start} to {c_end})
 - slugline (standard uppercase screenplay slugline, e.g. 'EXT. LOCATION - TIME')
 - narrative_goal (dramatic objective advancing the story beat, explicitly naming interacting characters, reflecting active wardrobe/wear state)
+- narrative_goal MUST be a natural dramatic action sentence. NEVER write mechanic/retention labels (e.g. "pattern interrupt", "oath cost", "intimacy beat", "surveillance reframe", "final suspense") inside narrative_goal; those belong only in the metadata fields below. Escape-token compliance: if any such label token appears anywhere in narrative_goal, the scene is invalid.
+- retention_mechanisms (list of mechanic ids for this scene, e.g. ["pattern_interrupt"]; omit or [] if none — NEVER repeat the same mechanic in scenes within 3 scenes of each other)
+- plant_phrases (literal object phrases planted or referenced, copied VERBATIM (exact words, same order) from the ACTIVE PLANT-AND-PAYOFF LEDGER block above — never a synonym, shortened variant, or generic single word like "seal")
+- payoff_action (when this scene is in the payoff window: the literal action executing the payoff with the SAME canonical plant phrase + payoff verb from the ledger, e.g. "shatters the fractured obsidian seal bearing the crown insignia to free the dragon"; symbolic echoes do NOT count; otherwise "")
 - speaking_character (name of character speaking from active cast, or 'None' for non-verbal/SFX)
 - dialogue (pacing-calibrated spoken line reflecting speaker's Voice DNA, or [SFX: ...] atmospheric cue)
 - transition_intent (brief editorial transition cue: J_CUT / L_CUT / MATCH_CUT / HARD_CUT + audio/visual bridge)
 - visual_motif_cue (recurring prop/sensory motif anchor if applicable)
 
-DRAMATIC CRAFT & DIALOGUE CALIBRATION:
+DRAMATIC CRAFT & DIALOGUE CALIBRATION (Master Screenwriter Blueprint STEP 2):
 - Scene Value Shift: Every scene MUST turn an observable dramatic value (+ to - or - to +) through behavior and conflict, NOT passive summary.
+- Fair-play & payoffs: plant clues/motifs that pay off later; twists must be re-readable, never deus ex machina.
+- Micro-rhythm: vary tension / organic comedy-irony / intimacy / complication across consecutive scenes (never flat repetition); comedy is character-driven.
+- Fast subtext dialogue: sharp volleys and loaded subtext; dialogue triggers blocking/framing/angle/dynamic camera movement.
 - Anti-Exposition Rule: Show inner tension via physical action and loaded subtext; never have characters announce plot backstory or feelings on the nose.
 - Scene target duration: {scene_duration}s.
 {dialogue_rule_line}
@@ -4085,6 +3564,9 @@ Return valid JSON in this exact structure:
       "scene_number": {c_start},
       "slugline": "EXT. LOCATION - TIME",
       "narrative_goal": "Dramatic goal featuring character action",
+      "retention_mechanisms": ["pattern_interrupt"],
+      "plant_phrases": ["literal plant object phrase"],
+      "payoff_action": "",
       "speaking_character": "{char_names[0]}",
       "dialogue": "{'[SFX: Physical pantomime foley]' if not spoken_allowed else f'Calibrated spoken dialogue line under {max_words} words'}",
       "transition_intent": "J_CUT -1.2s ambient pre-lap",
@@ -4121,15 +3603,32 @@ Return valid JSON in this exact structure:
                 try:
                     s_num = int(sc.get("scene_number", 0))
                     if c_start <= s_num <= c_end:
+                        _raw_goal = str(sc.get("narrative_goal", "")).strip()
+                        _clean_goal, _labels = clean_narrative_goal(_raw_goal)
+                        _retention = [str(x) for x in (sc.get("retention_mechanisms") or []) if str(x).strip()] or _labels
+                        _payoff_action = str(sc.get("payoff_action", "")).strip()
+                        _payoff_targets = (
+                            [{"payoff_action": _payoff_action}]
+                            if _payoff_action
+                            else []
+                        )
+                        _meta = build_scene_metadata(
+                            narrative_goal=_raw_goal,
+                            retention_mechanisms=_retention,
+                            plant_phrases=[str(x) for x in (sc.get("plant_phrases") or [])],
+                            payoff_targets=_payoff_targets,
+                        )
                         scenes_dict[s_num] = {
                             "scene_number": s_num,
                             "slugline": str(sc.get("slugline", "")).strip() or f"SCENE {s_num:03d} - INT. LOCATION - NIGHT",
-                            "narrative_goal": str(sc.get("narrative_goal", "")).strip() or f"Act {act_number} dramatic beat.",
+                            "narrative_goal": _clean_goal or f"Act {act_number} dramatic beat.",
                             "dialogue": str(sc.get("dialogue", "")).strip(),
                             "speaking_character": str(sc.get("speaking_character", "")).strip() or char_names[0],
                             "transition_intent": str(sc.get("transition_intent", "")).strip(),
                             "visual_motif_cue": str(sc.get("visual_motif_cue", "")).strip(),
                             "is_fallback": False,
+                            "scene_metadata": _meta,
+                            "retention_mechanisms": list(_meta.get("retention_mechanisms") or []),
                         }
                 except (ValueError, TypeError):
                     continue
@@ -4145,6 +3644,12 @@ Return valid JSON in this exact structure:
             chunk_scenes_output = [scenes_dict[num] for num in range(c_start, c_end + 1)]
             all_generated_scenes.extend(chunk_scenes_output)
             recent_scenes_handover = list(chunk_scenes_output)
+            # Deterministic anti-repetition backstop (prompt block prevents most;
+            # this drops a mechanic reused within the previous 3 scenes, seeded
+            # with mechanics from earlier acts so the Act 1->2 boundary is caught).
+            all_generated_scenes = _apply_deterministic_anti_repetition(
+                all_generated_scenes, prior_mechanics=_prior_mech
+            )
 
         if not act_summary:
             act_summary = (
@@ -4737,6 +4242,7 @@ Return valid JSON in this exact structure:
     # Dual-Brain Shot Coverage Planner (Screenwriter 8766 + Director 8765)
     # ==========================================================================
 
+
     async def plan_scene_shot_split(
         self,
         scene_number: int,
@@ -4752,84 +4258,33 @@ Return valid JSON in this exact structure:
         speaking_character: str | None = None,
         cinematic_techniques: list[str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Co-plan multi-shot coverage (8766 beat/dialogue split + 8765 camera/lens/lighting grammar)."""
-        preset_key = coverage_style if coverage_style in COVERAGE_STYLE_PRESETS else "classic_coverage"
-        preset = COVERAGE_STYLE_PRESETS[preset_key]
-        style_family = get_style_family(style_code)
-        family_optics = _STYLE_FAMILY_OPTICS_DEFAULTS.get(style_family, _STYLE_FAMILY_OPTICS_DEFAULTS["photorealistic"])
+        """STEP 2 shot split: master cinematography directive drives the split.
 
-        safe_target = min(10.0, max(1.0, float(target_duration or 10.0)))
-        if preset.get("single_shot"):
-            needed_shots = 1
-            shot_durations = [round(safe_target, 1)]
-        elif preset_key == "rapid_montage":
-            needed_shots = 1 if safe_target <= 5.0 else 3
-            per = round(safe_target / needed_shots, 1)
-            shot_durations = [per] * needed_shots
-            diff = round(safe_target - sum(shot_durations), 1)
-            shot_durations[-1] = round(shot_durations[-1] + diff, 1)
+        Fast subtext dialogue triggers blocking/framing/angle/dynamic movement:
+        when the LLM returns camera movement, it is honored; otherwise a
+        deterministic dynamic default (#Cam 18 tracking) supplies movement.
+        Shot count stays neutral (1 <=5s / 2 >5s); all contract fields preserved.
+        """
+        safe_target = round(min(10.0, max(1.0, float(target_duration or 10.0))), 1)
+        # Neutral split: 1 shot <=5s, 2 shots >5s (durations sum exactly to target).
+        needed_shots = 1 if safe_target <= 5.0 else 2
+        if needed_shots == 1:
+            shot_durations = [safe_target]
         else:
-            needed_shots = 1 if safe_target <= 5.0 else 2
-            per = round(safe_target / needed_shots, 1)
-            shot_durations = [per] * needed_shots
-            diff = round(safe_target - sum(shot_durations), 1)
-            shot_durations[-1] = round(shot_durations[-1] + diff, 1)
-
-        technique_slugs = _resolve_technique_slugs(None, cinematic_techniques)
-        sw_res, dir_res = await asyncio.gather(
-            ScreenwriterRAGClient.retrieve_scene_craft(
-                style_code=style_code,
-                act_number=act_number,
-                narrative_goal=f"{narrative_goal} ({preset['label']})",
-                duration_tier="5s_max14" if needed_shots > 1 else "10s_max28",
-                top_k=2,
-                technique_slugs=technique_slugs,
-            ),
-            DirectorRAGClient.retrieve(
-                scene_beat=f"{preset['label']}: {slugline} — {narrative_goal}",
-                style_code=style_code,
-                top_k=2,
-                technique_slugs=technique_slugs,
-            ),
-        )
-        sw_block = str(sw_res.get("prompt_block") or "").strip()
-        dir_block = DirectorRAGClient.format_act_context(dir_res)
-        speaker_line = self._format_speaker_continuity_line(speaking_character, voice_dna_profile, active_state)
-
-        prompt = (
-            f"You are co-directing as Polya Screenwriter & Polya Director. Decompose Scene #{scene_number} ({safe_target:.1f}s) into EXACTLY {needed_shots} shot(s) "
-            f"using coverage strategy '{preset['label']}' ({preset['description']}).\n\n"
-            f"SLUGLINE: {slugline}\nNARRATIVE GOAL: {narrative_goal}\nDIALOGUE: {dialogue or 'None / Non-Verbal'}\n"
-            f"STYLE: {style_code} (Family: {style_family})\n"
-        )
-        if speaker_line:
-            prompt += f"\n{speaker_line}\n"
-        if sw_block:
-            prompt += f"\n[SCREENWRITER CRAFT]\n{sw_block}\n"
-        if dir_block:
-            prompt += f"\n[DIRECTOR VISUAL GRAMMAR]\n{dir_block}\n"
-        is_oner_split = bool(preset.get("single_shot"))
-        prompt += (
-            f"\nReturn ONLY valid JSON with key 'shots' containing EXACTLY {needed_shots} objects. "
-            f"Shot durations MUST be exactly {shot_durations} seconds respectively. "
-            "Each shot MUST include: shot_number (1..N), duration_seconds, camera_code (#Cam 01-#Cam 34), "
-            "lens_code (#Lens 01-#Lens 06), comp_code (#Comp 01-#Comp 08), light_code (#Light 01-#Light 14), "
-            "act_code (#Act 01-#Act 24), speed_code (#Speed 01-#Speed 05), dialogue (beat-split spoken fragment or atmospheric [SFX: ...]), "
-            "transition_type ('J_CUT' | 'L_CUT' | 'HARD_CUT' | 'NONE'). Ensure varied camera_codes across shots.\n"
-            "Each shot MUST also include 'time_segments': a contiguous list of beats covering the shot "
-            "duration exactly (first start_sec=0.0, last end_sec=duration_seconds, no gaps/overlaps, each "
-            "segment >= 1.0s). Each segment: start_sec, end_sec, action (visual beat; never copy the dialogue line here), "
-            "atmosphere, fg_description, bg_description, camera_motion, framing, speed_code, ambience, foley, sfx, dialogue "
-            "with optional dialogue_start_sec/dialogue_end_sec offsets inside the segment, continuity_delta, transition_type. "
-            + (
-                "This is an ONER shot: segments MAY also override camera_code and lens_code per beat."
-                if is_oner_split
-                else "Standard shot camera lock: segments must NOT override camera_code/lens_code/comp_code/light_code/act_code; only action, camera_motion, speed_code, dialogue, and transition_type may vary per beat."
-            )
-        )
+            per = round(safe_target / 2, 1)
+            shot_durations = [per, round(safe_target - per, 1)]
 
         parsed_shots: list[dict[str, Any]] | None = None
         try:
+            prompt = (
+                f"Decompose Scene #{scene_number} ({safe_target:.1f}s) into EXACTLY {needed_shots} shot(s). "
+                f"Return JSON with key 'shots'; each shot: shot_number, duration_seconds {shot_durations}, "
+                "camera_code, lens_code, comp_code, light_code, act_code, speed_code, dialogue, transition_type, time_segments. "
+                "MASTER CINEMATOGRAPHY (STEP 2): fast subtext dialogue must trigger blocking shifts, reframing, "
+                "angle changes, and DYNAMIC camera movement. Prefer tracking/pan/tilt/handheld codes over static locked shots; "
+                "consecutive shots must vary camera code. "
+                f"Slugline: {slugline}. Goal: {narrative_goal}. Dialogue: {dialogue or ''}"
+            )
             res = await asyncio.wait_for(
                 self._call_llm(
                     messages=[
@@ -4841,12 +4296,10 @@ Return valid JSON in this exact structure:
                 timeout=12.0,
             )
             if isinstance(res, dict) and isinstance(res.get("shots"), list) and len(res["shots"]) > 0:
-                parsed_shots = [s for s in res["shots"] if isinstance(s, dict)]
+                parsed_shots = [x for x in res["shots"] if isinstance(x, dict)]
         except Exception as exc:
-            logger.info("plan_scene_shot_split_fallback: %s", exc)
+            logger.info("plan_scene_shot_split_neutral_fallback: %s", exc)
 
-        # Deterministic micro-split helper for dialogue across shots + style-aware optics fallback
-        blueprints = preset["shot_blueprints"]
         raw_dlg = (dialogue or "").strip()
         dlg_chunks: list[str] = []
         if raw_dlg and needed_shots > 1:
@@ -4860,44 +4313,53 @@ Return valid JSON in this exact structure:
         elif raw_dlg:
             dlg_chunks = [raw_dlg]
 
-        planned: list[dict[str, Any]] = []
         valid_cuts = {"NONE", "J_CUT", "L_CUT", "HARD_CUT"}
+        planned: list[dict[str, Any]] = []
         for idx in range(needed_shots):
-            bp = blueprints[idx % len(blueprints)]
             llm_shot = parsed_shots[idx] if (parsed_shots and idx < len(parsed_shots)) else {}
             fb_dlg = dlg_chunks[idx] if idx < len(dlg_chunks) and dlg_chunks[idx] else None
             if not fb_dlg and idx == needed_shots - 1 and raw_dlg == "":
                 fb_dlg = "[SFX: Beat reaction & room tone hold]"
-            cut = str(llm_shot.get("transition_type") or bp["transition_type"]).strip().upper()
+            cut = str(llm_shot.get("transition_type") or "NONE").strip().upper()
             if cut not in valid_cuts:
-                cut = bp["transition_type"]
-            shot_dialogue = (
-                llm_shot.get("dialogue") if llm_shot.get("dialogue") is not None else fb_dlg
-            )
-            shot_is_oner = bool(preset.get("single_shot")) or preset_key == "visceral_oner"
+                cut = "NONE"
+            shot_dialogue = llm_shot.get("dialogue") if llm_shot.get("dialogue") is not None else fb_dlg
+            # Act 2-4 quality patch: never repeat a previous shot's dialogue chunk
+            # verbatim inside the same scene; fall back to the deterministic
+            # non-overlapping chunk (or None) instead of duplicating text.
+            if idx > 0 and shot_dialogue:
+                _prev_texts = [
+                    str(x.get("dialogue") or "").strip().lower()
+                    for x in planned
+                    if str(x.get("dialogue") or "").strip()
+                ]
+                _cur_norm = str(shot_dialogue).strip().lower()
+                if _cur_norm and (
+                    _cur_norm in _prev_texts
+                    or any(_cur_norm in pt or pt in _cur_norm for pt in _prev_texts if len(pt) >= 12)
+                ):
+                    shot_dialogue = fb_dlg if (fb_dlg and str(fb_dlg).strip().lower() not in _prev_texts) else None
             shot_segments = build_shot_time_segments(
                 llm_shot.get("time_segments"),
                 shot_durations[idx],
-                is_oner=shot_is_oner,
-                fallback_action=str(
-                    llm_shot.get("action") or narrative_goal or ""
-                ).strip(),
+                is_oner=False,
+                fallback_action=str(llm_shot.get("action") or narrative_goal or "").strip(),
                 fallback_dialogue=str(shot_dialogue) if shot_dialogue else None,
             )
             planned.append({
                 "shot_number": idx + 1,
                 "duration_seconds": shot_durations[idx],
-                "camera_code": str(llm_shot.get("camera_code") or bp["camera_code"]),
-                "lens_code": str(llm_shot.get("lens_code") or bp["lens_code"]),
-                "comp_code": str(llm_shot.get("comp_code") or bp["comp_code"]),
-                "light_code": str(llm_shot.get("light_code") or family_optics["light_code"]),
-                "act_code": str(llm_shot.get("act_code") or family_optics["act_code"]),
-                "speed_code": str(llm_shot.get("speed_code") or family_optics["speed_code"]),
+                "camera_code": self._coerce_matrix_code("cam", llm_shot.get("camera_code"), "#Cam 18"),  # STEP 2 dynamic default (tracking)
+                "lens_code": self._coerce_matrix_code("lens", llm_shot.get("lens_code"), "#Lens 01"),
+                "comp_code": self._coerce_matrix_code("comp", llm_shot.get("comp_code"), "#Comp 01"),
+                "light_code": self._coerce_matrix_code("light", llm_shot.get("light_code"), "#Light 01"),
+                "act_code": self._coerce_matrix_code("act", llm_shot.get("act_code"), "#Act 01"),
+                "speed_code": self._coerce_matrix_code("speed", llm_shot.get("speed_code"), "#Speed 01"),
                 "dialogue": shot_dialogue,
                 "transition_type": cut,
-                "coverage_style": preset_key,
+                "coverage_style": str(coverage_style or "classic_coverage"),
                 "time_segments": shot_segments,
-                "is_oner": shot_is_oner,
+                "is_oner": False,
             })
         return planned
 

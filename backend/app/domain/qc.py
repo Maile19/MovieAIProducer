@@ -24,6 +24,14 @@ from backend.app.domain.catalog import (
     LIGHTING_MATRIX,
     STYLE_CATALOG,
 )
+from backend.app.domain.master_screenwriter_blueprint import (
+    detect_adjacent_beat_repetitions,
+    extract_mechanic_labels,
+    is_generic_single_word_plant,
+    normalize_plant_phrase,
+    plant_identity_hit,
+    validate_payoff_window,
+)
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, parse_structured_slugline
 
 _VALID_CAM_CODES = {c["code"] for c in CAMERA_MATRIX}
@@ -48,6 +56,56 @@ class QCEvaluationEngine:
         return "\n".join(lines)
 
     @staticmethod
+    def _extract_plant_ledger(project: Any) -> list[dict[str, Any]]:
+        """Safely read plant_and_payoff_map from project settings/treatment/contract.
+
+        Returns [] when no ledger exists (hard gate then stays silent — legacy
+        projects without a Master Blueprint ledger are never failed on this rule).
+        """
+        settings = getattr(project, "settings", None)
+        if not isinstance(settings, dict):
+            return []
+        candidates: list[Any] = []
+        tr = settings.get("treatment")
+        if isinstance(tr, dict):
+            candidates.append(tr)
+            data = tr.get("data")
+            if isinstance(data, dict):
+                candidates.append(data)
+            contract = tr.get("blueprint_contract") or tr.get("contract")
+            if isinstance(contract, dict):
+                candidates.append(contract)
+                cfg = contract.get("screenwriter_config")
+                if isinstance(cfg, dict):
+                    candidates.append(cfg)
+                candidates.append(contract.get("manifest"))
+        candidates.append(settings.get("blueprint_contract"))
+        candidates.append(settings.get("screenwriter_config"))
+        candidates.append(settings)
+        for cand in candidates:
+            if isinstance(cand, dict):
+                ledger = cand.get("plant_and_payoff_map")
+                if isinstance(ledger, list) and ledger:
+                    return [e for e in ledger if isinstance(e, dict)]
+        return []
+
+    @staticmethod
+    def _scene_record(scene: Any, shots: list[Any]) -> dict[str, Any]:
+        """Project-neutral scene text record (works for ORM rows and plain dicts)."""
+        def _g(obj: Any, key: str, default: Any = "") -> Any:
+            if isinstance(obj, dict):
+                return obj.get(key, default)
+            return getattr(obj, key, default)
+        dial = " ".join(str(_g(sh, "dialogue", "") or "") for sh in (shots or []))
+        return {
+            "scene_number": int(_g(scene, "scene_number", 0) or 0),
+            "narrative_goal": str(_g(scene, "narrative_goal", "") or ""),
+            "slugline": str(_g(scene, "slugline", "") or ""),
+            "dialogue": dial,
+            "scene_metadata": _g(scene, "scene_metadata", {}) or {},
+        }
+
+    @staticmethod
     def audit_scene(
         # Flag temporal jitter: #Speed 04/05 or #Cam 22/25/26
         # Flag face consistency: #Cam 08/09/16
@@ -58,6 +116,8 @@ class QCEvaluationEngine:
         project: Any = None,
         bible: Any = None,
         total_acts: int = 4,
+        scene_index: dict[int, dict[str, Any]] | None = None,
+        plant_ledger: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Run genuine deterministic QC audit on a scene from real SQLite records."""
         chars = characters or []
@@ -345,6 +405,72 @@ class QCEvaluationEngine:
         else:
             asset_status = "pending_asset"
 
+        # ------------------------------------------------------------------
+        # 5. HARD GATE (Act 2-4 quality patch): mechanic-label hygiene,
+        #    plant identity consistency, literal payoff closure in window.
+        #    Adjacent-beat repetition is project-level (summarize_project_qc).
+        # ------------------------------------------------------------------
+        hard_gate_failures: list[str] = []
+        _leaked_labels = extract_mechanic_labels(narrative_goal)
+        _scene_meta = getattr(scene, "scene_metadata", None)
+        if not isinstance(_scene_meta, dict):
+            _scene_meta = scene.get("scene_metadata") if isinstance(scene, dict) else {}
+            if not isinstance(_scene_meta, dict):
+                _scene_meta = {}
+        if _leaked_labels:
+            # Any mechanic label surviving in narrative_goal text is leakage;
+            # structured metadata is where mechanics belong.
+            hard_gate_failures.append(
+                f"Raw mechanic label(s) {_leaked_labels} present in narrative_goal (should live only in scene_metadata)."
+            )
+
+        _ledger = plant_ledger if plant_ledger is not None else QCEvaluationEngine._extract_plant_ledger(project)
+        _payoff_reports: list[dict[str, Any]] = []
+        if _ledger:
+            _index = dict(scene_index or {})
+            _cur_num = int(getattr(scene, "scene_number", 0) or (scene.get("scene_number") if isinstance(scene, dict) else 0) or 0)
+            if _cur_num and _cur_num not in _index:
+                _index[_cur_num] = QCEvaluationEngine._scene_record(scene, shots)
+            for _entry in _ledger:
+                _rep = validate_payoff_window(_entry, _index)
+                _payoff_reports.append(_rep)
+                # Scene attribution: payoff/generic failures attach only to scenes
+                # inside the payoff window; a missing payoff must not mark every
+                # earlier scene FAIL. Generic-plant identity debt attaches to the
+                # target scene (definition lives with its target).
+                _target = _rep.get("payoff_scene") or 0
+                _in_window = _cur_num in (_rep.get("window_scenes") or [])
+                if not _in_window and _rep.get("status") == "FAIL":
+                    continue
+                if _rep.get("generic_plant_warning"):
+                    _msg = (
+                        f"Plant identity inconsistent: '{_entry.get('plant', '')}' is a generic single-word plant; "
+                        f"require the literal object phrase from the treatment ledger."
+                    )
+                    if _msg not in hard_gate_failures:
+                        hard_gate_failures.append(_msg)
+                if _rep.get("status") == "FAIL":
+                    if not _rep.get("plant_phrase_in_window"):
+                        _msg = (
+                            f"Plant payoff FAIL: plant '{normalize_plant_phrase(str(_entry.get('plant') or ''))}' "
+                            f"does not appear (literal phrase/token identity) in payoff window {_rep.get('window_scenes')}."
+                        )
+                    else:
+                        _msg = (
+                            f"Plant payoff FAIL: payoff action for '{normalize_plant_phrase(str(_entry.get('plant') or ''))}' "
+                            f"not executed in window {_rep.get('window_scenes')} (target scene {_rep.get('payoff_scene')})."
+                        )
+                    if _msg not in hard_gate_failures:
+                        hard_gate_failures.append(_msg)
+        for _msg in hard_gate_failures:
+            _add_issue(
+                "hard_gate_quality",
+                "CRITICAL",
+                _msg,
+                "Rewrite narrative_goal as a natural dramatic action, store mechanics in scene_metadata, "
+                "name the literal plant phrase, and execute the payoff action in the target scene (+/-1).",
+            )
+
         sub_scores = {
             "narrative_pacing": int(min(100, max(0, narrative_pts))),
             "continuity_dna": int(min(100, max(0, continuity_pts))),
@@ -379,6 +505,8 @@ class QCEvaluationEngine:
             "issues": issues,
             "critical_defects": critical_defects,
             "warnings": warnings,
+            "hard_gate_failures": hard_gate_failures,
+            "plant_payoff_reports": _payoff_reports,
             "findings_json": findings_json,
             "metrics": {
                 "face_similarity_insightface": None,
@@ -431,6 +559,14 @@ class QCEvaluationEngine:
             elif tr.get("structure_type") == "5_act":
                 total_acts = 5
 
+        _ledger = QCEvaluationEngine._extract_plant_ledger(project)
+        _scene_index: dict[int, dict[str, Any]] = {}
+        for _sc in scenes:
+            _rec = QCEvaluationEngine._scene_record(_sc, shots_by_scene.get(getattr(_sc, "id", None), []))
+            if _rec["scene_number"]:
+                _scene_index[_rec["scene_number"]] = _rec
+        _beat_repetitions = detect_adjacent_beat_repetitions(list(_scene_index.values()))
+
         audits: list[dict[str, Any]] = []
         gap_counter: Counter[str] = Counter()
         pass_count = 0
@@ -448,6 +584,8 @@ class QCEvaluationEngine:
                 project=project,
                 bible=bible,
                 total_acts=total_acts,
+                scene_index=_scene_index,
+                plant_ledger=_ledger,
             )
             audits.append({
                 "scene_id": audit["scene_id"],
@@ -455,6 +593,7 @@ class QCEvaluationEngine:
                 "overall_score_100": audit["overall_score_100"],
                 "status": audit["status"],
                 "asset_status": audit["asset_status"],
+                "hard_gate_failures": list(audit.get("hard_gate_failures") or []),
             })
             if audit["status"] == "PASS":
                 pass_count += 1
@@ -467,6 +606,40 @@ class QCEvaluationEngine:
             for iss in audit["issues"]:
                 if iss["severity"] in ("CRITICAL", "WARNING"):
                     gap_counter[iss["message"]] += 1
+
+        # Hard gate (d): adjacent beat repetition forces FAIL on affected scenes.
+        _beat_by_scene: dict[int, list[dict[str, Any]]] = {}
+        for _hit in _beat_repetitions:
+            for _n in _hit.get("scenes") or []:
+                try:
+                    _beat_by_scene.setdefault(int(_n), []).append(_hit)
+                except (TypeError, ValueError):
+                    continue
+        if _beat_by_scene:
+            _adjusted = []
+            for _a in audits:
+                _n = _a.get("scene_number")
+                if _n in _beat_by_scene and _a.get("status") != "FAIL":
+                    _hits = _beat_by_scene[_n]
+                    _changed = dict(_a)
+                    _changed["status"] = "FAIL"
+                    _changed["hard_gate_failures"] = [
+                        f"Adjacent beat repetition: '{h.get('mechanic')}' reused in scenes {h.get('scenes')} (span {h.get('span')})."
+                        for h in _hits
+                    ]
+                    fail_count += 1
+                    try:
+                        warn_count = max(0, warn_count - (1 if _a.get("status") == "WARN" else 0))
+                    except Exception:
+                        pass
+                    _adjusted.append(_changed)
+                else:
+                    _adjusted.append(_a)
+            audits = _adjusted
+            for _hit in _beat_repetitions:
+                gap_counter[
+                    f"Adjacent beat repetition: '{_hit.get('mechanic')}' in scenes {_hit.get('scenes')}"
+                ] += 1
 
         continuum_score = round(sum(a["overall_score_100"] for a in audits) / len(audits), 1)
         overall_status = "FAIL" if fail_count > 0 else ("PASS" if warn_count == 0 and continuum_score >= 80.0 else "WARN")
@@ -483,6 +656,8 @@ class QCEvaluationEngine:
             "status": overall_status,
             "top_gaps": top_gaps,
             "scene_audits": audits,
+            "adjacent_beat_repetitions": _beat_repetitions,
+            "plant_ledger_entries": len(_ledger),
         }
 
     @staticmethod

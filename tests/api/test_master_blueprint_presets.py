@@ -40,83 +40,126 @@ def _create_project(client: TestClient, auth_headers: dict[str, str], style_code
     return res.json()["data"]["id"]
 
 
+
 def test_list_presets_endpoint_and_contract_structure(client: TestClient, auth_headers: dict[str, str]):
-    """GET /blueprint/presets returns all 5 Master Presets with validated contracts."""
+    """STEP 2: GET /blueprint/presets returns the single Master Screenwriter Blueprint."""
     project_id = _create_project(client, auth_headers, "#Style 02")
     res = client.get(f"/api/v1/projects/{project_id}/blueprint/presets", headers=auth_headers)
     assert res.status_code == 200, res.text
     payload = res.json()["data"]
     presets = payload["presets"]
-    assert len(presets) == 5
-    ids = {p["preset_id"] for p in presets}
-    assert ids == {
-        "kinetic_retention_propulsion",
-        "prestige_psychological_crucible",
-        "mythic_freytag_saga",
-        "non_verbal_kinetic_pantomime",
-        "lyrical_tactile_contemplation",
-    }
+    assert len(presets) == 1
+    assert presets[0]["preset_id"] == "master_screenwriter_blueprint"
     assert payload["project_style_code"] == "#Style 02"
-    for p in presets:
-        c = p["contract"]
-        assert len(c["screenwriter_config"]["freytag_act_distribution"]) == 5
-        assert c["qc_thresholds"]["insightface_min"] >= 0.85
-        assert c["qc_thresholds"]["clip_min"] >= 0.80
-        assert c["qc_thresholds"]["laion_min"] >= 8.0
-        assert c["qc_thresholds"]["optical_flow_jitter_max"] <= 0.10
-        assert c["qc_thresholds"]["audio_snr_db_min"] >= 32.0
-        assert c["qc_thresholds"]["master_dna_freeze"] is True
+    c = presets[0]["contract"]
+    acts = c["screenwriter_config"]["freytag_act_distribution"]
+    assert 3 <= len(acts) <= 5
+    assert sum(a["scene_count"] for a in acts) == 50
+    # STEP 2 blueprint fields present in serialized contract
+    assert c["screenwriter_config"]["blueprint_id"] == "master_screenwriter_blueprint"
+    assert c["screenwriter_config"]["blueprint_version"] == "2.0.0"
+    assert c["screenwriter_config"]["quality_aspects"] == [
+        "cold_open_impact", "plant_and_payoff_integrity", "theme_duality_subtext",
+        "fair_play_twist", "micro_fluctuation", "climax_convergence",
+    ]
+    assert set(c["blueprint_manifest"]["pillars"].keys()) == {
+        "cold_open_escalation", "theme_subtext_duality_payoff",
+        "layered_structure_fairplay_fastdialogue", "comic_relief_micro_fluctuation",
+        "climax_convergence_echo_resolution", "quality_evaluation_6_aspects",
+    }
+    assert len(c["retention_blocks"]) >= 6
+    assert c["screenwriter_config"]["cold_open"]["enabled"] is True
+    assert c["screenwriter_config"]["dialogue_calibration"]["wps_min"] == 1.8
+    assert c["screenwriter_config"]["dialogue_calibration"]["wps_max"] == 2.8
+
+
 
 
 def test_resolve_contract_scaling_cold_open_180s_and_5act_sequencer():
-    """Verify 5-Act Freytag scaling (50 & 100), extended_spectacle_180s, and full 5-Act block reorder."""
+    """STEP 2: master contract scales 50/100 contiguously; legacy ids map to master; overrides honored."""
+    from backend.app.domain.blueprint_presets import RetentionBlock
+
     all_presets = list_master_blueprint_presets()
-    for p in all_presets:
-        pid = p["preset_id"]
+    assert [x["preset_id"] for x in all_presets] == ["master_screenwriter_blueprint"]
+    for pid in ("master_screenwriter_blueprint", "mythic_freytag_saga", None):
         for total in (50, 100):
             contract = resolve_blueprint_contract(preset_id=pid, total_scenes=total)
             acts = contract.screenwriter_config.freytag_act_distribution
+            assert contract.preset_id == "master_screenwriter_blueprint"
+            assert contract.preset_version == "2.0.0"
             assert sum(a.scene_count for a in acts) == total
-            # Verify contiguous non-overlapping coverage 1..total
             assert acts[0].start_scene == 1
             assert acts[-1].end_scene == total
-            for i in range(4):
+            for i in range(len(acts) - 1):
                 assert acts[i].end_scene + 1 == acts[i + 1].start_scene
+            assert contract.screenwriter_config.cold_open.enabled is True
 
-    # Test Refinement #1 (extended_spectacle_180s) & Refinement #2 (full 5-Act retention reorder)
-    base_contract = resolve_blueprint_contract(
-        preset_id="mythic_freytag_saga",
-        total_scenes=50,
-    )
-    reversed_ids = [b.block_id for b in reversed(base_contract.retention_blocks)]
-    custom_blocks = []
-    for idx, b in enumerate(reversed(base_contract.retention_blocks)):
-        item = b.model_copy()
-        item.order_index = idx
-        if item.act_number == 5:
-            item.enabled = False
-        custom_blocks.append(item)
-
+    custom_blocks = [
+        RetentionBlock(block_id="blk-a", order_index=0, act_number=1, scene_anchor=1, mechanic="test", hook_type="zeigarnik_loop"),
+        RetentionBlock(block_id="blk-b", order_index=1, act_number=1, scene_anchor=5, mechanic="test", hook_type="pattern_interrupt"),
+    ]
     overrides = BlueprintUserOverrides(
         cold_open_mode="extended_spectacle_180s",
         cold_open_enabled=True,
         cold_open_scene_range=(1, 11),
         retention_blocks=custom_blocks,
-        reordered_retention_block_ids=reversed_ids,
+        reordered_retention_block_ids=["blk-b", "blk-a"],
         custom_motif_prop="Cracked Brass Compass",
     )
-    overridden = resolve_blueprint_contract(
-        preset_id="mythic_freytag_saga",
-        total_scenes=50,
-        user_overrides=overrides,
-    )
+    overridden = resolve_blueprint_contract(preset_id="mythic_freytag_saga", total_scenes=50, user_overrides=overrides)
     assert overridden.screenwriter_config.cold_open.mode == "extended_spectacle_180s"
     assert overridden.screenwriter_config.cold_open.scene_range == (1, 11)
-    assert overridden.screenwriter_config.cold_open.duration_seconds >= 110.0
-    assert [b.block_id for b in overridden.retention_blocks] == reversed_ids
-    act5_blocks = [b for b in overridden.retention_blocks if b.act_number == 5]
-    assert act5_blocks and all(not b.enabled for b in act5_blocks)
+    assert [b.block_id for b in overridden.retention_blocks] == ["blk-b", "blk-a"]
     assert "Cracked Brass Compass" in overridden.transition_rules.recurring_motif_mandate
+
+
+def test_master_blueprint_scale_modes_and_quality_gate():
+    """STEP 2: epic/intimate scale follows premise; 6-aspect quality gate evaluates treatments."""
+    from backend.app.domain.master_screenwriter_blueprint import default_scale_mode, scale_directive
+    from backend.app.domain.screenwriter import evaluate_master_blueprint_quality
+
+    assert default_scale_mode("Epic war saga", "Dragon kingdoms battle monster armies") == "epic"
+    assert default_scale_mode("Intimate family drama", "A quiet portrait of grief") == "intimate"
+    assert default_scale_mode("Mystery thriller", "A detective investigates a locked room") == "standard"
+    assert "EPIC SCALE" in scale_directive("epic")
+    assert "INTIMATE SCALE" in scale_directive("intimate")
+
+    rich = {"acts": [{"dramatic_goal": "Cold open plant anchor motif; want vs need subtext theme", "key_beat": "fair play twist clue; comic irony release; intimacy complication; payoff echo; active choice sacrifice converges"}]}
+    q = evaluate_master_blueprint_quality(rich)
+    assert q["score"] == 100
+    assert all(v == "pass" for v in q["aspects"].values())
+    poor = evaluate_master_blueprint_quality({"acts": [{"dramatic_goal": "People walk around town", "key_beat": "Nothing much happens"}]})
+    assert poor["score"] < 100
+    assert poor["warnings"]
+
+
+def test_master_blueprint_prompt_and_shot_split_dynamic_default():
+    """STEP 2: system prompt carries master block; shot-split default camera is dynamic tracking."""
+    import asyncio
+    from backend.app.domain.screenwriter import POLYA_SCREENWRITER_SYSTEM_PROMPT, PolyaScreenwriterEngine
+
+    assert "MASTER SCREENWRITER BLUEPRINT" in POLYA_SCREENWRITER_SYSTEM_PROMPT
+    assert "FAIR PLAY" in POLYA_SCREENWRITER_SYSTEM_PROMPT
+    assert "MICRO-FLUCTUATION" in POLYA_SCREENWRITER_SYSTEM_PROMPT
+
+    async def _run():
+        eng = PolyaScreenwriterEngine()
+        async def _no_llm(messages, retry_on_parse_error=True):
+            raise RuntimeError("no llm in unit test")
+        eng._call_llm = _no_llm  # fallback path exercised
+        planned = await eng.plan_scene_shot_split(
+            scene_number=1, slugline="EXT. SKYBRIDGE - NIGHT",
+            narrative_goal="Hero argues with rival while running",
+            dialogue="Move now. We cannot wait.", target_duration=10.0,
+        )
+        return planned
+    planned = asyncio.run(_run())
+    assert len(planned) == 2
+    assert planned[0]["camera_code"] == "#Cam 18"
+    assert planned[0].get("duration", planned[0].get("duration_seconds", 0)) > 0
+    assert "transition_type" in planned[0]
+    assert "time_segments" in planned[0]
+
 
 
 def test_rag_timeouts_8s_and_explicit_degraded_telemetry():
@@ -144,17 +187,14 @@ def test_rag_timeouts_8s_and_explicit_degraded_telemetry():
 
 
 def test_director_bounded_retry_repair_and_non_verbal_enforcement():
-    """Director Engine retries up to max_retries=2 and repairs non-verbal + bad matrix codes."""
+    """Director Engine retries up to max_retries=2 and repairs bad matrix codes / durations."""
     import asyncio
 
-    contract = resolve_blueprint_contract(
-        preset_id="non_verbal_kinetic_pantomime",
-        total_scenes=50,
-    )
-    assert contract.screenwriter_config.dialogue_calibration.spoken_dialogue_allowed is False
-    assert contract.screenwriter_config.dialogue_calibration.wps_max == 0.0
+    contract = resolve_blueprint_contract(preset_id=None, total_scenes=50)
+    # STEP 1 neutral: dialogue allowed, no non-verbal lock, no forbidden cams
+    assert contract.screenwriter_config.dialogue_calibration.spoken_dialogue_allowed is True
+    assert contract.director_matrix_defaults.forbidden_cams == []
 
-    # Mock Director LLM emitting illegal spoken dialogue, forbidden #Cam, and wrong duration
     bad_llm_calls = 0
 
     async def fake_bad_llm(messages, retry_on_parse_error=True):
@@ -167,14 +207,14 @@ def test_director_bounded_retry_repair_and_non_verbal_enforcement():
                     "shots": [
                         {
                             "shot_number": 1,
-                            "duration_seconds": 3.0,  # sums to 3 != 5.0
-                            "camera_code": "#Cam 25",  # forbidden in non-verbal preset
+                            "duration_seconds": 3.0,
+                            "camera_code": "#Cam 25",
                             "lens_code": "#Lens 01",
                             "comp_code": "#Comp 01",
                             "light_code": "#Light 01",
                             "act_code": "#Act 22",
                             "speed_code": "#Speed 04",
-                            "dialogue": "Hey look out behind the crate!",  # illegal spoken words!
+                            "dialogue": "Hey look out behind the crate!",
                             "transition_type": "MATCH_CUT",
                         }
                     ],
@@ -195,28 +235,24 @@ def test_director_bounded_retry_repair_and_non_verbal_enforcement():
     ):
         res = asyncio.run(
             engine.plan_act_shots(
-                scenes=[
-                    {
-                        "scene_number": 1,
-                        "slugline": "EXT. COBBLESTONE PLAZA - DAY",
-                        "narrative_goal": "Miming chase around fruit cart",
-                        "dialogue": "",
-                        "duration_target": 5.0,
-                        "transition_intent": "MATCH_CUT",
-                    }
-                ],
+                scenes=[{
+                    "scene_number": 1,
+                    "slugline": "EXT. COBBLESTONE PLAZA - DAY",
+                    "narrative_goal": "Miming chase around fruit cart",
+                    "dialogue": "",
+                    "duration_target": 5.0,
+                    "transition_intent": "MATCH_CUT",
+                }],
                 act_number=1,
                 contract=contract,
                 auto_split_shots=False,
             )
         )
 
-    # 1 initial + MAX_RETRIES (2) = 3 invocations before deterministic schema repair
     assert bad_llm_calls == 3
     assert 1 in res["repaired_scenes"]
     repaired_shots = res["shots_by_scene"][1]
     assert round(sum(s["duration_seconds"] for s in repaired_shots), 2) == 5.0
-    assert repaired_shots[0]["camera_code"] not in contract.director_matrix_defaults.forbidden_cams
     crit, _ = ForensicBlueprintLinter.lint_director_batch(
         [{"scene_number": 1, "duration_target": 5.0}],
         {1: repaired_shots},
@@ -224,6 +260,7 @@ def test_director_bounded_retry_repair_and_non_verbal_enforcement():
         act_number=1,
     )
     assert crit == []
+
 
 
 def test_shot_granular_reference_hooks_persist_to_shots_api(

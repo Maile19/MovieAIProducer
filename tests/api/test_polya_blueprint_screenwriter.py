@@ -17,58 +17,29 @@ from backend.app.domain.screenwriter import (
 
 
 def test_get_act_bounds_scaling():
-    """Verify 4-Act quartile boundary calculations for 50, 100, 200, 420, and 450 scenes."""
-    # 50 scenes
+    """STEP 1: equal-partition bounds — zero gap/overlap, exact sum at all scales."""
+    for total in (50, 100, 200, 420, 450):
+        bounds = get_act_bounds(total)
+        assert len(bounds) == 4
+        assert bounds[0][0] == 1
+        assert bounds[-1][1] == total
+        assert sum(end - start + 1 for start, end in bounds) == total
+        for i in range(1, len(bounds)):
+            assert bounds[i][0] == bounds[i - 1][1] + 1
+    # 50-scene equal split anchors (coincidentally equal to legacy quartile anchors)
     b50 = get_act_bounds(50)
-    assert b50[0] == (1, 12)
-    assert b50[1] == (13, 25)
-    assert b50[2] == (26, 38)
-    assert b50[3] == (39, 50)
-    assert sum(end - start + 1 for start, end in b50) == 50
+    assert b50 == [(1, 12), (13, 25), (26, 38), (39, 50)]
 
-    # 100 scenes
-    b100 = get_act_bounds(100)
-    assert b100[0] == (1, 25)
-    assert b100[1] == (26, 50)
-    assert b100[2] == (51, 75)
-    assert b100[3] == (76, 100)
-    assert sum(end - start + 1 for start, end in b100) == 100
-
-    # 200 scenes
-    b200 = get_act_bounds(200)
-    assert b200[0] == (1, 50)
-    assert b200[1] == (51, 100)
-    assert b200[2] == (101, 150)
-    assert b200[3] == (151, 200)
-    assert sum(end - start + 1 for start, end in b200) == 200
-
-    # 420 scenes
-    b420 = get_act_bounds(420)
-    assert b420[0] == (1, 105)
-    assert b420[1] == (106, 210)
-    assert b420[2] == (211, 315)
-    assert b420[3] == (316, 420)
-    assert sum(end - start + 1 for start, end in b420) == 420
-
-    # 450 scenes
-    b450 = get_act_bounds(450)
-    assert b450[0] == (1, 112)
-    assert b450[1] == (113, 225)
-    assert b450[2] == (226, 338)
-    assert b450[3] == (339, 450)
-    assert sum(end - start + 1 for start, end in b450) == 450
 
 
 def test_determine_scene_duration_pacing():
-    """Verify pacing rules: all default/dynamic modes enforce max 10.0s (default 10s)."""
+    """STEP 1: uniform neutral duration; legacy mode locks removed."""
     assert _determine_scene_duration(1, "dynamic") == 10.0
     assert _determine_scene_duration(2, "dynamic") == 10.0
     assert _determine_scene_duration(3, "dynamic") == 10.0
     assert _determine_scene_duration(4, "dynamic") == 10.0
     assert _determine_scene_duration(5, "dynamic") == 10.0
-
-    # Flat modes (flat_15s clamped to 10.0s)
-    assert _determine_scene_duration(1, "flat_5s") == 5.0
+    assert _determine_scene_duration(1, "flat_5s") == 10.0
     assert _determine_scene_duration(2, "flat_10s") == 10.0
     assert _determine_scene_duration(3, "flat_15s") == 10.0
 
@@ -420,10 +391,10 @@ def test_strict_llm_mode_no_mock_fallback_on_failure():
         assert "Sensor perimeter" not in err_msg2
 
 
-def test_analyze_narrative_structure():
-    """Verify analyze_narrative_structure() returns recommendation, strategic rationale, and all 4 structure options."""
-    engine = PolyaScreenwriterEngine()
 
+def test_analyze_narrative_structure():
+    """STEP 1: neutral advisory — no keyword heuristic, 4_act default, options retained."""
+    engine = PolyaScreenwriterEngine()
     project_context = {
         "title": "Cosmic Pranks",
         "synopsis": "A clumsy space alien plays harmless slapstick pranks across the galaxy on YouTube shorts.",
@@ -431,23 +402,21 @@ def test_analyze_narrative_structure():
         "master_style_code": "#Style 01",
         "total_scenes": 50,
     }
-
     result = engine.analyze_narrative_structure(project_context)
-
-    assert result["recommended_structure"] == "youtube_viral"
-    assert "retensi audiens" in result["strategic_rationale"] or "YouTube Viral" in result["strategic_rationale"]
+    assert result["recommended_structure"] == "4_act"
+    assert "STEP 1" in result["strategic_rationale"]
     assert len(result["options"]) == 4
-
     opt_keys = {opt["structure_type"] for opt in result["options"]}
     assert opt_keys == {"3_act", "4_act", "youtube_viral", "5_act"}
-
     yt_opt = next(o for o in result["options"] if o["structure_type"] == "youtube_viral")
     assert yt_opt["acts_count"] == 4
-    assert len(yt_opt["act_labels"]) == 4
-
     five_opt = next(o for o in result["options"] if o["structure_type"] == "5_act")
     assert five_opt["acts_count"] == 5
-    assert len(five_opt["act_labels"]) == 5
+    # Hybrid must not force the heuristic baseline either
+    import asyncio as _aio
+    hybrid = _aio.run(engine.analyze_narrative_structure_hybrid(project_context))
+    assert hybrid["recommended_structure"] == "4_act"
+    assert hybrid.get("source") == "neutral_step1"
 
 
 def test_blueprint_recommend_structure_api(client: TestClient, auth_headers: dict[str, str]):
@@ -475,8 +444,8 @@ def test_blueprint_recommend_structure_api(client: TestClient, auth_headers: dic
 
     assert resp.status_code == 200
     data = resp.json()["data"]
-    assert data["recommended_structure"] == "3_act"
-    assert "3 Babak" in data["strategic_rationale"]
+    assert data["recommended_structure"] == "4_act"
+    assert "STEP 1" in data["strategic_rationale"]
     assert len(data["options"]) == 4
 
 
