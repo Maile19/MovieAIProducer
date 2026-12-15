@@ -94,6 +94,9 @@ export default function MasterBlueprintsPage() {
   const [total, setTotal] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  const [listPage, setListPage] = useState(0);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const LIST_PAGE_SIZE = 25;
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [isLoadingDetail, setIsLoadingDetail] = useState(false);
@@ -106,6 +109,7 @@ export default function MasterBlueprintsPage() {
   const [draftPromptBlock, setDraftPromptBlock] = useState("");
   const [draftContentJson, setDraftContentJson] = useState("{}");
   const [draftSrtText, setDraftSrtText] = useState("");
+  const [draftUpdatedAt, setDraftUpdatedAt] = useState<string | null>(null);
   const [editorMode, setEditorMode] = useState<"narrative" | "json">("narrative");
 
   const [isSaving, setIsSaving] = useState(false);
@@ -139,6 +143,13 @@ export default function MasterBlueprintsPage() {
     [blueprints, selectedId]
   );
 
+  const totalPages = Math.max(1, Math.ceil(blueprints.length / LIST_PAGE_SIZE));
+  const safeListPage = Math.min(listPage, totalPages - 1);
+  const pagedBlueprints = blueprints.slice(
+    safeListPage * LIST_PAGE_SIZE,
+    (safeListPage + 1) * LIST_PAGE_SIZE
+  );
+
   const activeBlueprint = useMemo(
     () => blueprints.find((bp) => bp.is_active) || null,
     [blueprints]
@@ -157,6 +168,7 @@ export default function MasterBlueprintsPage() {
     setDraftPromptBlock(promptBlock);
     setDraftContentJson(JSON.stringify(rest, null, 2));
     setDraftSrtText(srtRefsToText(bp.evaluation_srt_refs));
+    setDraftUpdatedAt(bp.updated_at || null);
   }, []);
 
   const loadBlueprints = useCallback(
@@ -165,13 +177,24 @@ export default function MasterBlueprintsPage() {
       setIsLoading(true);
       setLoadError(null);
       try {
-        const res = await api.screenwriterBlueprints.list({
+        // Fetch every page (backend caps limit at 100) so rows beyond the
+        // first page stay reachable; display is paged client-side below.
+        const first = await api.screenwriterBlueprints.list({
           limit: 100,
           include_content: true,
         });
-        const rows = res.data || [];
+        let rows = first.data || [];
+        const totalRows = first.pagination?.total ?? rows.length;
+        for (let offset = 100; offset < totalRows; offset += 100) {
+          const next = await api.screenwriterBlueprints.list({
+            limit: 100,
+            offset,
+            include_content: true,
+          });
+          rows = [...rows, ...(next.data || [])];
+        }
         setBlueprints(rows);
-        setTotal(res.pagination?.total ?? rows.length);
+        setTotal(first.pagination?.total ?? rows.length);
 
         const targetId =
           preferId ||
@@ -218,6 +241,14 @@ export default function MasterBlueprintsPage() {
 
   const handleSave = async () => {
     if (!selectedBlueprint) return;
+    setSaveError(null);
+    const badSrt = textToSrtRefs(draftSrtText).find((r) => !r.path.toLowerCase().endsWith(".srt"));
+    if (badSrt) {
+      const msg = `Rujukan SRT tidak valid (harus .srt): ${badSrt.path}`;
+      setSaveError(msg);
+      showNotification(msg, "error");
+      return;
+    }
     let structuredContent: Record<string, any> = {};
     if (editorMode === "json" || draftContentJson.trim()) {
       try {
@@ -249,13 +280,19 @@ export default function MasterBlueprintsPage() {
         readiness_status: draftReadiness,
         content: payloadContent,
         evaluation_srt_refs: textToSrtRefs(draftSrtText),
+        expected_updated_at: draftUpdatedAt,
       });
       showNotification(
         `Blueprint "${res.data.name}" v${res.data.version} disimpan (${res.data.readiness_label || res.data.readiness_status}).`
       );
       await loadBlueprints(res.data.id);
     } catch (err) {
-      showNotification(getErrorMessage(err, "Gagal menyimpan blueprint."), "error");
+      const rawMsg = getErrorMessage(err, "Gagal menyimpan blueprint.");
+      const msg = /409|conflict|modified by another/i.test(rawMsg)
+        ? "Konflik: blueprint telah diubah pengguna lain. Muat ulang sebelum menyimpan lagi."
+        : rawMsg;
+      setSaveError(msg);
+      showNotification(msg, "error");
     } finally {
       setIsSaving(false);
     }
@@ -301,6 +338,10 @@ export default function MasterBlueprintsPage() {
   const handleCreate = async () => {
     if (!newName.trim()) {
       showNotification("Nama blueprint wajib diisi.", "error");
+      return;
+    }
+    if (!/^v?\d+(\.\d+){0,2}([-.+][0-9A-Za-z.-]+)?$/.test(newVersion.trim() || "1.0.0")) {
+      showNotification("Versi harus semver-like, mis. 1.0.0.", "error");
       return;
     }
     let content: Record<string, any> = {};
@@ -551,7 +592,7 @@ export default function MasterBlueprintsPage() {
               </div>
             ) : (
               <div className="max-h-[70vh] overflow-y-auto divide-y divide-border/50">
-                {blueprints.map((bp) => {
+                {pagedBlueprints.map((bp) => {
                   const badge = readinessBadge(bp.readiness_status);
                   const isSelected = bp.id === selectedId;
                   return (
@@ -604,7 +645,8 @@ export default function MasterBlueprintsPage() {
                             e.stopPropagation();
                             handleActivate(bp);
                           }}
-                          disabled={bp.is_active || activatingId === bp.id}
+                          disabled={bp.is_active || activatingId === bp.id || bp.readiness_status === "draft"}
+                          title={bp.readiness_status === "draft" ? "Blueprint draft tidak dapat diaktifkan — setel kesiapan ke Siap Pakai/Sempurna dulu" : undefined}
                           className={cn(
                             "flex items-center gap-1 px-2 py-1 rounded text-[10px] font-mono font-bold border transition-colors",
                             bp.is_active
@@ -645,6 +687,29 @@ export default function MasterBlueprintsPage() {
                     </div>
                   );
                 })}
+              </div>
+            )}
+            {blueprints.length > LIST_PAGE_SIZE && (
+              <div className="flex items-center justify-between px-4 py-2 border-t border-border/60 text-[11px] font-mono text-obsidian-muted">
+                <button
+                  type="button"
+                  onClick={() => setListPage((p) => Math.max(0, p - 1))}
+                  disabled={safeListPage === 0}
+                  className="px-2 py-1 rounded border border-border disabled:opacity-40"
+                >
+                  Prev
+                </button>
+                <span>
+                  Halaman {safeListPage + 1}/{totalPages} • {total} entri
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setListPage((p) => Math.min(totalPages - 1, p + 1))}
+                  disabled={safeListPage >= totalPages - 1}
+                  className="px-2 py-1 rounded border border-border disabled:opacity-40"
+                >
+                  Next
+                </button>
               </div>
             )}
           </section>
@@ -825,6 +890,12 @@ export default function MasterBlueprintsPage() {
                     </p>
                   </div>
 
+                  {saveError && (
+                    <div className="px-3 py-2 rounded-lg bg-rose-950/60 border border-rose-500/40 text-rose-200 text-xs">
+                      {saveError}
+                    </div>
+                  )}
+
                   {/* Actions */}
                   <div className="flex items-center justify-end gap-3 pt-2 border-t border-border/60">
                     <button
@@ -838,7 +909,8 @@ export default function MasterBlueprintsPage() {
                       <button
                         type="button"
                         onClick={() => handleActivate(selectedBlueprint)}
-                        disabled={activatingId === selectedBlueprint.id}
+                        disabled={activatingId === selectedBlueprint.id || draftReadiness === "draft"}
+                        title={draftReadiness === "draft" ? "Blueprint draft tidak dapat diaktifkan — setel kesiapan ke Siap Pakai/Sempurna lalu simpan dulu" : undefined}
                         className="flex items-center gap-2 px-4 py-2 rounded-lg bg-canvas hover:bg-elevated border border-border text-amber-400 text-xs font-semibold transition-colors disabled:opacity-50"
                       >
                         {activatingId === selectedBlueprint.id ? (

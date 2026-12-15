@@ -371,7 +371,8 @@ def test_api_record_srt_evaluation_updates_refs_and_readiness(client, auth_heade
         headers=auth_headers,
         json={"srt_refs": [{"path": "renders/api_eval.txt"}]},
     )
-    assert bad_suffix.status_code == 400
+    # Phase 2: .srt suffix is validated at the request boundary (422).
+    assert bad_suffix.status_code == 422
 
     empty_refs = client.post(
         f"/api/v1/screenwriter-blueprints/{blueprint_id}/evaluation-srt",

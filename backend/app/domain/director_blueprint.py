@@ -35,6 +35,9 @@ from backend.app.domain.time_segments import (
     normalize_time_segments,
 )
 from backend.app.domain.master_screenwriter_blueprint import (
+    DIRECTOR_DIGEST_MAX_CHARS,
+    MASTER_BLUEPRINT_PROMPT_BLOCK,
+    blueprint_prompt_block_from_manifest,
     clamp_shot_dialogue,
     format_scene_metadata_for_downstream,
     max_words_for_shot,
@@ -690,6 +693,13 @@ class PolyaDirectorBlueprintEngine:
             tr_cfg = eff_contract.transition_rules
             dlg_cfg = eff_contract.screenwriter_config.dialogue_calibration
             act_speeds = dir_cfg.speed_progression_by_act.get(str(act_number), ["#Speed 03"])
+            _bp_manifest = eff_contract.blueprint_manifest if isinstance(getattr(eff_contract, "blueprint_manifest", None), dict) else {}
+            _bp_block = str(_bp_manifest.get("prompt_block") or "").strip()
+            director_digest_block = (
+                f"[MASTER BLUEPRINT (ACTIVE DB)]\n{blueprint_prompt_block_from_manifest(_bp_manifest, max_chars=DIRECTOR_DIGEST_MAX_CHARS)}\n"
+                if _bp_block and _bp_block != MASTER_BLUEPRINT_PROMPT_BLOCK.strip()
+                else ""
+            )
 
             base_prompt = (
                 f"POLYA AI DIRECTOR BATCH SHOT ARCHITECTURE (Act {act_number} | Preset: {eff_contract.name})\n"
@@ -702,7 +712,7 @@ class PolyaDirectorBlueprintEngine:
                 f"Transition Grammar: primary={tr_cfg.primary_transition}, secondary={tr_cfg.secondary_transition}, "
                 f"j_cut_offset={tr_cfg.j_cut_offset_sec}s, l_cut_offset={tr_cfg.l_cut_offset_sec}s, "
                 f"match_cut_policy={tr_cfg.match_cut_policy}, motif={tr_cfg.recurring_motif_mandate}\n"
-                f"Non-Verbal Lock: spoken_dialogue_allowed={dlg_cfg.spoken_dialogue_allowed}\n\n"
+                f"Non-Verbal Lock: spoken_dialogue_allowed={dlg_cfg.spoken_dialogue_allowed}\n{director_digest_block}\n"
                 f"[PORT 8765 DIRECTOR RAG GRAMMAR]\n{rag_context_str or 'No RAG grammar hits; adhere strictly to allowed matrices.'}\n\n"
                 f"SCENES IN BATCH:\n" + "\n".join(scene_specs_lines) + "\n\n"
                 "Return STRICT valid JSON:\n"

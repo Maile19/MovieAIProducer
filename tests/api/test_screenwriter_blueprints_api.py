@@ -98,14 +98,20 @@ async def test_service_create_list_get_and_update_sempurna(bp_session):
         bp_session,
         str(row.id),
         readiness_status="Sempurna",
-        content={"act_mandates": {"1": "Updated mandate"}},
+        content={
+            "prompt_block": "SERVICE PROMPT",
+            "act_mandates": {"1": "Updated mandate"},
+        },
         evaluation_srt_refs=[{"path": "evaluations/final.srt", "label": "Final", "scene_range": "1-50"}],
     )
     await bp_session.commit()
     await bp_session.refresh(updated)
     assert updated.readiness_status == "sempurna"
-    assert updated.content["prompt_block"] == "SERVICE PROMPT"  # shallow merge keeps prior keys
-    assert updated.content["act_mandates"] == {"1": "Updated mandate"}
+    # Phase 3: PUT content REPLACES stored content (no shallow-merge resurrection).
+    assert updated.content == {
+        "prompt_block": "SERVICE PROMPT",
+        "act_mandates": {"1": "Updated mandate"},
+    }
     assert updated.evaluation_srt_refs[0]["path"] == "evaluations/final.srt"
 
 
@@ -133,8 +139,8 @@ async def test_service_duplicate_slug_version_conflicts_and_bad_srt_rejected(bp_
 @pytest.mark.asyncio
 async def test_service_activation_keeps_exactly_one_active(bp_session):
     slug = _unique_slug("multi_bp")
-    first = await create_blueprint(bp_session, name="V1", slug=slug, version="1.0.0")
-    second = await create_blueprint(bp_session, name="V2", slug=slug, version="2.0.0")
+    first = await create_blueprint(bp_session, name="V1", slug=slug, version="1.0.0", readiness_status="siap_pakai")
+    second = await create_blueprint(bp_session, name="V2", slug=slug, version="2.0.0", readiness_status="siap_pakai")
     await bp_session.commit()
 
     await activate_blueprint(bp_session, str(first.id))
@@ -257,7 +263,10 @@ def test_api_screenwriter_blueprints_crud_and_activation(client, auth_headers):
         headers=auth_headers,
         json={
             "readiness_status": "sempurna",
-            "content": {"quality_rubric": {"cold_open_impact": "Updated rubric"}},
+            "content": {
+                "prompt_block": "API PROMPT BLOCK",
+                "quality_rubric": {"cold_open_impact": "Updated rubric"},
+            },
             "evaluation_srt_refs": [{"path": "evaluations/perfect.srt", "label": "Perfect"}],
         },
     )
@@ -295,7 +304,7 @@ def test_api_screenwriter_blueprints_crud_and_activation(client, auth_headers):
     second_created = client.post(
         "/api/v1/screenwriter-blueprints",
         headers=auth_headers,
-        json={"name": "API Blueprint Two", "slug": second_slug, "version": "1.0.0"},
+        json={"name": "API Blueprint Two", "slug": second_slug, "version": "1.0.0", "readiness_status": "siap_pakai"},
     )
     assert second_created.status_code == 201, second_created.text
     second_id = second_created.json()["data"]["id"]
@@ -356,10 +365,29 @@ def test_api_screenwriter_blueprints_bad_readiness_and_missing_blueprint(client,
         headers=auth_headers,
         json={"name": "Bad Readiness", "slug": slug, "version": "1.0.0", "readiness_status": "bogus"},
     )
-    assert bad.status_code == 400
+    # Phase 2: readiness is validated at the request boundary (422).
+    assert bad.status_code == 422
 
     missing_id = str(uuid.uuid4())
     detail = client.get(f"/api/v1/screenwriter-blueprints/{missing_id}", headers=auth_headers)
     assert detail.status_code == 404
     activate = client.post(f"/api/v1/screenwriter-blueprints/{missing_id}/activate", headers=auth_headers)
     assert activate.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_slug_alias_resolution_hyphen_resolves_underscore_row(bp_session):
+    from backend.app.services.screenwriter_blueprint_service import (
+        resolve_blueprint_row,
+        slug_aliases,
+    )
+
+    slug = _unique_slug("alias_bp")
+    row = await create_blueprint(
+        bp_session, name="Alias BP", slug=slug, version="1.0.0", readiness_status="siap_pakai"
+    )
+    await bp_session.commit()
+    hyphen_form = slug.replace("_", "-")
+    assert set(slug_aliases(hyphen_form)) == {slug, hyphen_form}
+    found = await resolve_blueprint_row(bp_session, hyphen_form)
+    assert str(found.id) == str(row.id)

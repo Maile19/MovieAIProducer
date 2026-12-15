@@ -15,8 +15,11 @@ import re
 import uuid
 from typing import Any
 
+import structlog
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+
+logger = structlog.get_logger(__name__)
 
 from backend.app.infrastructure.database.models.screenwriter_blueprint import (
     BLUEPRINT_READINESS_LABELS,
@@ -52,6 +55,13 @@ def normalize_readiness(value: str | None) -> str:
         allowed = ", ".join(BLUEPRINT_READINESS_VALUES)
         raise ValueError(f"Invalid readiness_status '{value}'. Allowed values: {allowed}")
     return normalized
+
+
+def slug_aliases(value: str | None) -> list[str]:
+    """Canonical underscore slug plus the raw form (legacy hyphen alias)."""
+    raw = str(value or "").strip()
+    normalized = normalize_slug(raw)
+    return [normalized] if normalized == raw else [normalized, raw]
 
 
 def normalize_slug(value: str | None, *, fallback_name: str = "") -> str:
@@ -114,12 +124,180 @@ def _merge_srt_refs(previous_refs: Any, incoming_refs: Any) -> list[dict[str, An
     return merged
 
 
+_CONTENT_TOP_KEYS = {
+    "prompt_block",
+    "pillars",
+    "quality_aspects",
+    "quality_rubric",
+    "act_mandates",
+    "contract_raw",
+}
+
+_CONTRACT_RAW_KEYS = {
+    "cold_open",
+    "dialogue_calibration",
+    "transition_rules",
+    "director_matrix_defaults",
+    "qc_thresholds",
+    "act_specs",
+    "emotional_arc_thesis",
+    "tagline",
+    "name",
+    "target_archetype",
+    "avoid_when",
+    "blueprint_manifest",
+}
+
+_CONTRACT_RAW_SECTION_MODELS = (
+    "cold_open",
+    "dialogue_calibration",
+    "transition_rules",
+    "director_matrix_defaults",
+    "qc_thresholds",
+)
+
+
+def _validate_contract_raw(contract_raw: Any) -> dict[str, Any]:
+    """Validate structured DB overrides against the consumed whitelist.
+
+    Dict sections are validated merged over the static defaults (partial
+    overrides are legal); anything else malformed is a clean ``ValueError``
+    at write time instead of a 500 at resolve time.
+    """
+    if contract_raw is None:
+        return {}
+    if not isinstance(contract_raw, dict):
+        raise ValueError("content.contract_raw must be an object")
+    unknown = sorted(set(contract_raw) - _CONTRACT_RAW_KEYS)
+    if unknown:
+        raise ValueError(f"content.contract_raw has unsupported keys: {unknown}")
+    from backend.app.domain.blueprint_presets import (
+        ColdOpenConfig,
+        DialogueCalibrationConfig,
+        DirectorMatrixDefaults,
+        QCThresholdsConfig,
+        TransitionRulesConfig,
+        _master_blueprint_raw,
+    )
+
+    defaults = _master_blueprint_raw(50)
+    section_models = {
+        "cold_open": ColdOpenConfig,
+        "dialogue_calibration": DialogueCalibrationConfig,
+        "transition_rules": TransitionRulesConfig,
+        "director_matrix_defaults": DirectorMatrixDefaults,
+        "qc_thresholds": QCThresholdsConfig,
+    }
+    for section in _CONTRACT_RAW_SECTION_MODELS:
+        value = contract_raw.get(section)
+        if value is None:
+            continue
+        if not isinstance(value, dict):
+            raise ValueError(f"content.contract_raw.{section} must be an object")
+        merged = dict(defaults.get(section) or {})
+        if section == "director_matrix_defaults" and isinstance(value.get("shot_split_policy"), dict):
+            nested = dict(merged.get("shot_split_policy") or {})
+            nested.update(value["shot_split_policy"])
+            merged.update(value)
+            merged["shot_split_policy"] = nested
+        else:
+            merged.update(value)
+        try:
+            section_models[section](**merged)
+        except Exception as exc:
+            raise ValueError(f"content.contract_raw.{section} is invalid: {exc}") from exc
+    act_specs = contract_raw.get("act_specs")
+    if act_specs is not None:
+        if not isinstance(act_specs, list) or not 3 <= len(act_specs) <= 5:
+            raise ValueError("content.contract_raw.act_specs must be a list of 3-5 act specs")
+        seen: set[int] = set()
+        for idx, spec in enumerate(act_specs):
+            if not isinstance(spec, (list, tuple)) or len(spec) != 5:
+                raise ValueError(f"content.contract_raw.act_specs[{idx}] must be [act_number, title, ratio, duration, mandate]")
+            act_num, title, ratio, duration, mandate = spec
+            if isinstance(act_num, bool) or not isinstance(act_num, int) or not 1 <= act_num <= 5 or act_num in seen:
+                raise ValueError(f"content.contract_raw.act_specs[{idx}].act_number must be a unique int 1-5")
+            seen.add(act_num)
+            if not isinstance(title, str) or not str(title).strip():
+                raise ValueError(f"content.contract_raw.act_specs[{idx}].title is required")
+            if isinstance(ratio, bool) or not isinstance(ratio, (int, float)) or not 0 < float(ratio) < 1:
+                raise ValueError(f"content.contract_raw.act_specs[{idx}].ratio must be between 0 and 1")
+            if isinstance(duration, bool) or not isinstance(duration, (int, float)) or float(duration) <= 0:
+                raise ValueError(f"content.contract_raw.act_specs[{idx}].duration must be positive")
+            if not isinstance(mandate, str):
+                raise ValueError(f"content.contract_raw.act_specs[{idx}].mandate must be a string")
+    for scalar_key in ("emotional_arc_thesis", "tagline", "name", "target_archetype", "avoid_when"):
+        scalar = contract_raw.get(scalar_key)
+        if scalar is not None and not isinstance(scalar, str):
+            raise ValueError(f"content.contract_raw.{scalar_key} must be a string")
+    manifest_override = contract_raw.get("blueprint_manifest")
+    if manifest_override is not None and not isinstance(manifest_override, dict):
+        raise ValueError("content.contract_raw.blueprint_manifest must be an object")
+    return dict(contract_raw)
+
+
 def normalize_content(raw_content: Any) -> dict[str, Any]:
+    """Validate blueprint content against the documented top-level schema."""
     if raw_content is None:
         return {}
     if not isinstance(raw_content, dict):
         raise ValueError("content must be an object")
-    return dict(raw_content)
+    unknown = sorted(set(raw_content) - _CONTENT_TOP_KEYS)
+    if unknown:
+        raise ValueError(f"content has unsupported keys: {unknown}")
+    normalized: dict[str, Any] = {}
+    prompt_block = raw_content.get("prompt_block")
+    if prompt_block is not None:
+        if not isinstance(prompt_block, str):
+            raise ValueError("content.prompt_block must be a string")
+        if len(prompt_block) > 60000:
+            raise ValueError("content.prompt_block exceeds 60000 characters")
+        normalized["prompt_block"] = prompt_block
+    pillars = raw_content.get("pillars")
+    if pillars is not None:
+        if not isinstance(pillars, dict):
+            raise ValueError("content.pillars must be an object")
+        for key, pillar in pillars.items():
+            if not isinstance(pillar, dict):
+                raise ValueError(f"content.pillars.{key} must be an object")
+            unknown_pillar = sorted(set(pillar) - {"directives", "separation_rule", "aspects"})
+            if unknown_pillar:
+                raise ValueError(f"content.pillars.{key} has unsupported keys: {unknown_pillar}")
+            directives = pillar.get("directives")
+            if directives is not None and (
+                not isinstance(directives, list)
+                or len(directives) > 50
+                or any(not isinstance(item, str) for item in directives)
+            ):
+                raise ValueError(f"content.pillars.{key}.directives must be a list of strings (max 50)")
+        normalized["pillars"] = pillars
+    quality_aspects = raw_content.get("quality_aspects")
+    if quality_aspects is not None:
+        if (
+            not isinstance(quality_aspects, list)
+            or len(quality_aspects) > 32
+            or any(not isinstance(item, str) or not item.strip() for item in quality_aspects)
+        ):
+            raise ValueError("content.quality_aspects must be a list of non-empty strings (max 32)")
+        normalized["quality_aspects"] = quality_aspects
+    quality_rubric = raw_content.get("quality_rubric")
+    if quality_rubric is not None:
+        if not isinstance(quality_rubric, dict) or any(
+            not isinstance(v, str) for v in quality_rubric.values()
+        ):
+            raise ValueError("content.quality_rubric must map aspect names to strings")
+        normalized["quality_rubric"] = quality_rubric
+    act_mandates = raw_content.get("act_mandates")
+    if act_mandates is not None:
+        if not isinstance(act_mandates, dict) or any(
+            str(k) not in {"1", "2", "3", "4", "5"} or not isinstance(v, str)
+            for k, v in act_mandates.items()
+        ):
+            raise ValueError("content.act_mandates must map act numbers 1-5 to strings")
+        normalized["act_mandates"] = act_mandates
+    if "contract_raw" in raw_content:
+        normalized["contract_raw"] = _validate_contract_raw(raw_content.get("contract_raw"))
+    return normalized
 
 
 def blueprint_to_dict(row: ScreenwriterBlueprintModel, *, include_content: bool = True) -> dict[str, Any]:
@@ -178,7 +356,9 @@ async def resolve_blueprint_row(
         bp_uuid = uuid.UUID(str(blueprint_id))
         stmt = select(ScreenwriterBlueprintModel).where(ScreenwriterBlueprintModel.id == bp_uuid)
     except (TypeError, ValueError):
-        stmt = select(ScreenwriterBlueprintModel).where(ScreenwriterBlueprintModel.slug == str(blueprint_id))
+        stmt = select(ScreenwriterBlueprintModel).where(
+            ScreenwriterBlueprintModel.slug.in_(slug_aliases(str(blueprint_id)))
+        )
         if version:
             stmt = stmt.where(ScreenwriterBlueprintModel.version == version)
         stmt = stmt.order_by(ScreenwriterBlueprintModel.sequence.desc(), ScreenwriterBlueprintModel.created_at.desc())
@@ -194,10 +374,10 @@ async def find_blueprint_by_slug_version(
     version: str,
 ) -> ScreenwriterBlueprintModel | None:
     stmt = select(ScreenwriterBlueprintModel).where(
-        ScreenwriterBlueprintModel.slug == slug,
+        ScreenwriterBlueprintModel.slug.in_(slug_aliases(slug)),
         ScreenwriterBlueprintModel.version == version,
     )
-    return (await session.execute(stmt)).scalar_one_or_none()
+    return (await session.execute(stmt)).scalars().first()
 
 
 async def get_active_blueprint_row(session: AsyncSession) -> ScreenwriterBlueprintModel | None:
@@ -211,12 +391,42 @@ async def get_active_blueprint_row(session: AsyncSession) -> ScreenwriterBluepri
 
 
 async def get_active_db_blueprint(session: AsyncSession) -> dict[str, Any] | None:
-    """Active blueprint payload for the resolver, or None for static fallback."""
+    """Active blueprint payload for the resolver, or None for static fallback.
+
+    Readiness policy (Phase 0): a ``draft`` row is never resolved for
+    production, even if flagged active in the DB (legacy/manual state);
+    fall back to the static blueprint and log the degradation.
+    """
+    info = getattr(session, "info", None)
+    if isinstance(info, dict) and "_active_blueprint" in info:
+        return info["_active_blueprint"]
+    result: dict[str, Any] | None
     try:
         row = await get_active_blueprint_row(session)
-    except Exception:
+    except Exception as exc:
+        logger.warning("blueprint_active_resolve_failed", error=str(exc))
         return None
-    return blueprint_to_db_payload(row) if row else None
+    if row is None:
+        result = None
+    elif str(row.readiness_status or "draft").lower() == "draft":
+        logger.warning(
+            "blueprint_active_draft_ignored",
+            blueprint_id=str(row.id),
+            slug=row.slug,
+            version=row.version,
+        )
+        result = None
+    else:
+        result = blueprint_to_db_payload(row)
+    if isinstance(info, dict):
+        info["_active_blueprint"] = result
+    return result
+
+
+def _invalidate_active_cache(session: AsyncSession) -> None:
+    info = getattr(session, "info", None)
+    if isinstance(info, dict):
+        info.pop("_active_blueprint", None)
 
 
 async def list_blueprints(
@@ -233,8 +443,8 @@ async def list_blueprints(
     stmt = select(ScreenwriterBlueprintModel)
     count_stmt = select(func.count()).select_from(ScreenwriterBlueprintModel)
     if slug:
-        stmt = stmt.where(ScreenwriterBlueprintModel.slug == slug)
-        count_stmt = count_stmt.where(ScreenwriterBlueprintModel.slug == slug)
+        stmt = stmt.where(ScreenwriterBlueprintModel.slug.in_(slug_aliases(slug)))
+        count_stmt = count_stmt.where(ScreenwriterBlueprintModel.slug.in_(slug_aliases(slug)))
     if readiness_status:
         normalized = normalize_readiness(readiness_status)
         stmt = stmt.where(ScreenwriterBlueprintModel.readiness_status == normalized)
@@ -291,6 +501,10 @@ async def create_blueprint(
     """Create a blueprint version. Never auto-activates; uniqueness is enforced."""
     resolved_slug = normalize_slug(slug, fallback_name=name)
     resolved_version = str(version or "1.0.0").strip() or "1.0.0"
+    if not re.fullmatch(r"v?\d+(\.\d+){0,2}([-.+][0-9A-Za-z.-]+)?", resolved_version):
+        raise ValueError(f"Invalid version '{resolved_version}': expected semver-like e.g. 1.0.0")
+    if quality_evaluation is not None and not isinstance(quality_evaluation, dict):
+        raise ValueError("quality_evaluation must be an object")
     if await find_blueprint_by_slug_version(session, resolved_slug, resolved_version):
         raise BlueprintConflictError(
             f"Blueprint '{resolved_slug}' version '{resolved_version}' already exists"
@@ -326,7 +540,18 @@ async def create_blueprint(
     )
     session.add(row)
     await session.flush()
+    _invalidate_active_cache(session)
     return row
+
+
+def _parse_expected_updated_at(value: str | datetime) -> datetime:
+    if isinstance(value, datetime):
+        parsed = value
+    else:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
 
 
 async def update_blueprint(
@@ -340,9 +565,32 @@ async def update_blueprint(
     evaluation_srt_refs: list[dict[str, Any]] | None = None,
     readiness_status: str | None = None,
     quality_evaluation: dict[str, Any] | None = None,
+    expected_updated_at: str | datetime | None = None,
 ) -> ScreenwriterBlueprintModel:
-    """Update editable fields. ``content`` merges shallowly over stored content."""
+    """Update editable fields.
+
+    ``content`` REPLACES the stored content when provided (``None`` leaves it
+    untouched) so deletions persist on reload. When ``expected_updated_at``
+    is supplied it must match the stored ``updated_at`` or a
+    ``BlueprintConflictError`` (HTTP 409) is raised — optimistic locking
+    against concurrent editors of the globally-active blueprint.
+    """
     row = await resolve_blueprint_row(session, blueprint_id)
+    if expected_updated_at is not None:
+        stored = row.updated_at
+        if stored is None:
+            raise BlueprintConflictError(
+                "Blueprint was modified by another writer; reload before saving."
+            )
+        stored_aware = stored if stored.tzinfo is not None else stored.replace(tzinfo=timezone.utc)
+        try:
+            expected = _parse_expected_updated_at(expected_updated_at)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid expected_updated_at: {expected_updated_at!r}") from exc
+        if stored_aware != expected:
+            raise BlueprintConflictError(
+                "Blueprint was modified by another writer; reload before saving."
+            )
     if name is not None:
         row.name = str(name).strip()
     if tagline is not None:
@@ -350,9 +598,7 @@ async def update_blueprint(
     if description is not None:
         row.description = description
     if content is not None:
-        merged = dict(row.content or {}) if isinstance(row.content, dict) else {}
-        merged.update(normalize_content(content))
-        row.content = merged
+        row.content = normalize_content(content)
     if evaluation_srt_refs is not None:
         row.evaluation_srt_refs = _merge_srt_refs(row.evaluation_srt_refs, evaluation_srt_refs)
     if readiness_status is not None:
@@ -363,6 +609,7 @@ async def update_blueprint(
         row.quality_evaluation = dict(quality_evaluation)
     row.updated_at = _now()
     await session.flush()
+    _invalidate_active_cache(session)
     return row
 
 
@@ -376,6 +623,11 @@ async def activate_blueprint(
     active rows mid-transaction. Caller owns commit/rollback.
     """
     row = await resolve_blueprint_row(session, blueprint_id)
+    if str(row.readiness_status or "draft").lower() == "draft":
+        raise BlueprintConflictError(
+            f"Blueprint '{row.slug}' v{row.version} is still draft; "
+            "set readiness to siap_pakai or sempurna before activating for production."
+        )
     now = _now()
     await session.execute(
         update(ScreenwriterBlueprintModel)
@@ -385,14 +637,27 @@ async def activate_blueprint(
     row.is_active = True
     row.updated_at = now
     await session.flush()
+    _invalidate_active_cache(session)
+    logger.info(
+        "blueprint_activated",
+        blueprint_id=str(row.id),
+        slug=row.slug,
+        version=row.version,
+        readiness_status=row.readiness_status,
+    )
     return row
 
 
 async def delete_blueprint(session: AsyncSession, blueprint_id: str) -> ScreenwriterBlueprintModel:
-    """Delete a blueprint row. Caller guards system/active rows if desired."""
+    """Delete a blueprint row; system and active rows are protected here."""
     row = await resolve_blueprint_row(session, blueprint_id)
+    if row.is_system:
+        raise ValueError("System blueprints cannot be deleted.")
+    if row.is_active:
+        raise ValueError("The active blueprint cannot be deleted; activate another blueprint first.")
     await session.delete(row)
     await session.flush()
+    _invalidate_active_cache(session)
     return row
 
 

@@ -1422,6 +1422,7 @@ export interface ScreenwriterBlueprintUpdateInput {
   evaluation_srt_refs?: BlueprintSrtRef[];
   readiness_status?: BlueprintReadinessStatus | string;
   quality_evaluation?: Record<string, any>;
+  expected_updated_at?: string | null;
 }
 
 /* =====================================================================

@@ -573,15 +573,35 @@ def evaluate_master_blueprint_quality(treatment: dict[str, Any] | None, contract
         "micro_fluctuation": _v(has_micro),
         "climax_convergence": _v(has_climax_choice and has_payoff),
     }
-    warnings = [f"{name}: {QUALITY_RUBRIC.get(name, '')}" for name in QUALITY_ASPECTS if aspects.get(name) != "pass"]
-    score = int(round(100 * sum(1 for v in aspects.values() if v == "pass") / max(1, len(aspects))))
-    return {"aspects": aspects, "score": score, "warnings": warnings, "rubric": dict(QUALITY_RUBRIC)}
+    # SSOT: prefer the contract's DB manifest aspects/rubric when present.
+    manifest = getattr(contract, "blueprint_manifest", None) if contract is not None else None
+    manifest = manifest if isinstance(manifest, dict) else {}
+    aspect_names = [str(a) for a in (manifest.get("quality_aspects") or []) if str(a).strip()] or list(QUALITY_ASPECTS)
+    rubric = manifest.get("quality_rubric") if isinstance(manifest.get("quality_rubric"), dict) and manifest.get("quality_rubric") else QUALITY_RUBRIC
+    scored_aspects = {name: aspects.get(name, "warn") for name in aspect_names}
+    warnings = [f"{name}: {rubric.get(name, '')}" for name in aspect_names if scored_aspects.get(name) != "pass"]
+    score = int(round(100 * sum(1 for v in scored_aspects.values() if v == "pass") / max(1, len(scored_aspects))))
+    return {"aspects": scored_aspects, "score": score, "warnings": warnings, "rubric": dict(rubric)}
 
 
-def build_blueprint_craft_block(contract: Any, genre_tone: str = "", premise: str = "") -> str:
-    """STEP 2 shared craft block injected into treatment + act prompts."""
-    from backend.app.domain.master_screenwriter_blueprint import MASTER_BLUEPRINT_PROMPT_BLOCK
-    lines = [MASTER_BLUEPRINT_PROMPT_BLOCK]
+def build_blueprint_craft_block(contract: Any, genre_tone: str = "", premise: str = "", *, full: bool = False) -> str:
+    """STEP 2 shared craft block injected into treatment + act prompts.
+
+    SSOT: when the contract carries a DB blueprint manifest, its
+    ``prompt_block`` drives this block (compact digest by default, verbatim
+    with ``full=True``). The static ``MASTER_BLUEPRINT_PROMPT_BLOCK`` is
+    only the fallback when no DB manifest/block is present.
+    """
+    from backend.app.domain.master_screenwriter_blueprint import (
+        TREATMENT_DIGEST_MAX_CHARS,
+        blueprint_prompt_block_from_manifest,
+    )
+    manifest = getattr(contract, "blueprint_manifest", None) if contract is not None else None
+    lines = [blueprint_prompt_block_from_manifest(
+        manifest if isinstance(manifest, dict) else None,
+        full=full,
+        max_chars=TREATMENT_DIGEST_MAX_CHARS,
+    )]
     lines.append(f"Conflict scale directive: {scale_directive(default_scale_mode(genre_tone, premise))}")
     if contract is not None:
         sc = getattr(contract, "screenwriter_config", None)
@@ -3091,6 +3111,20 @@ Return a strictly valid JSON object matching this schema:
             f"Act Boundaries:\n{acts_boundary_desc}\n"
             f"{cold_open_inst}\n"
         )
+        if contract is not None:
+            from backend.app.domain.master_screenwriter_blueprint import (
+                MASTER_BLUEPRINT_PROMPT_BLOCK as _STATIC_BLOCK,
+                blueprint_prompt_block_from_manifest as _bp_from_manifest,
+            )
+            _v_manifest = getattr(contract, "blueprint_manifest", None)
+            _v_manifest = _v_manifest if isinstance(_v_manifest, dict) else {}
+            _v_block = str(_v_manifest.get("prompt_block") or "").strip()
+            if _v_block and _v_block != _STATIC_BLOCK.strip():
+                prompt += (
+                    "\n[MASTER BLUEPRINT (ACTIVE DB)]\n"
+                    + _bp_from_manifest(_v_manifest, max_chars=2400)
+                    + "\n"
+                )
         if sw_block:
             prompt += f"\n[SCREENWRITER CRAFT & DRAMATURGY]\n{sw_block}\n"
         if dir_block:
@@ -3427,7 +3461,21 @@ Return a strictly valid JSON object matching this schema:
         act_retention_lines = ""
         transition_contract_block = ""
         dialogue_contract_block = ""
+        blueprint_digest_block = ""
         if contract is not None:
+            from backend.app.domain.master_screenwriter_blueprint import (
+                ACT_DIGEST_MAX_CHARS,
+                blueprint_prompt_block_from_manifest,
+            )
+            _manifest = getattr(contract, "blueprint_manifest", None)
+            _manifest = _manifest if isinstance(_manifest, dict) else {}
+            from backend.app.domain.master_screenwriter_blueprint import MASTER_BLUEPRINT_PROMPT_BLOCK
+            _db_block = str(_manifest.get("prompt_block") or "").strip()
+            if _db_block and _db_block != MASTER_BLUEPRINT_PROMPT_BLOCK.strip():
+                _digest = blueprint_prompt_block_from_manifest(
+                    _manifest, max_chars=ACT_DIGEST_MAX_CHARS,
+                )
+                blueprint_digest_block = f"\n[MASTER BLUEPRINT (ACTIVE DB)]\n{_digest}\n"
             act_blocks = [
                 b for b in contract.retention_blocks
                 if b.enabled and (b.act_number == act_number or (start_scene <= b.scene_anchor <= end_scene))
@@ -3561,7 +3609,7 @@ Target Scene Duration: {scene_duration} seconds per scene ({duration_tier}).
 
 Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence and active #State wear/wardrobe):
 {cast_str}
-{cold_open_instruction}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
+{cold_open_instruction}{blueprint_digest_block}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
 PERSISTENT CONTEXT FROM PREVIOUS ACTS:
 {context_str}
 
@@ -3751,10 +3799,23 @@ Return valid JSON in this exact structure:
         return results
 
     @staticmethod
-    def _compute_dialogue_pacing_metrics(dialogue_text: str, max_seconds: float = 10.0) -> dict[str, Any]:
-        """Deterministically compute spoken word count, syllables, duration, and pacing pass flags."""
+    def _compute_dialogue_pacing_metrics(
+        dialogue_text: str,
+        max_seconds: float = 10.0,
+        *,
+        wps: float = 2.8,
+        spoken_dialogue_allowed: bool = True,
+    ) -> dict[str, Any]:
+        """Deterministically compute spoken word count, syllables, duration, and pacing pass flags.
+
+        ``wps`` defaults to the historical 2.8 words/sec; blueprint dialogue
+        calibration (``wps_max``) threads through callers when configured.
+        Non-verbal contracts (``spoken_dialogue_allowed=False``) allow zero
+        spoken words.
+        """
+        safe_wps = float(wps) if isinstance(wps, (int, float)) and not isinstance(wps, bool) and float(wps) > 0 else 2.8
         safe_max_seconds = min(10.0, max_seconds) if max_seconds > 0 else 10.0
-        max_allowed_words = max(1, int(safe_max_seconds * 2.8))
+        max_allowed_words = 0 if not spoken_dialogue_allowed else max(1, int(safe_max_seconds * safe_wps))
 
         # Strip bracketed/parenthetical non-spoken cues like [NON-VERBAL], [SILENT], (beat)
         spoken_only = re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", dialogue_text or "").strip()
@@ -3778,7 +3839,7 @@ Return valid JSON in this exact structure:
                     if cleaned_w.endswith("e") and not cleaned_w.endswith(("le", "ye", "ee")) and syl > 1:
                         syl -= 1
                     syllable_count += max(1, syl)
-            estimated_duration = round(word_count / 2.8, 2)
+            estimated_duration = round(word_count / safe_wps, 2)
 
         passes_duration_limit = word_count <= max_allowed_words
         ratio = estimated_duration / safe_max_seconds if safe_max_seconds > 0 else 0.0
@@ -3811,8 +3872,11 @@ Return valid JSON in this exact structure:
         max_seconds: float,
         style_family: str,
         trimmed_hint: str | None = None,
+        *,
+        wps: float = 2.8,
+        spoken_dialogue_allowed: bool = True,
     ) -> list[dict[str, Any]]:
-        """Build 3 voice/style-aware dialogue takes with deterministic 2.8 wps metrics attached to every take."""
+        """Build 3 voice/style-aware dialogue takes with deterministic wps metrics attached to every take."""
         specs = [
             ("subtext_cut", "Subtext-Heavy", "Implies tension beneath calm phrasing; withholds overt exposition."),
             ("urgent_clipped", "Urgent / Clipped", "Staccato rhythm stripped to essentials for kinetic pacing."),
@@ -3833,7 +3897,8 @@ Return valid JSON in this exact structure:
 
         # Deterministic compression helpers when LLM omits or times out
         words = re.findall(r"\S+", re.sub(r"\[[^\]]*\]|\([^)]*\)", " ", dialogue_text or "").strip())
-        max_words = max(1, int((min(10.0, max_seconds) if max_seconds > 0 else 10.0) * 2.8))
+        safe_wps = float(wps) if isinstance(wps, (int, float)) and not isinstance(wps, bool) and float(wps) > 0 else 2.8
+        max_words = 0 if not spoken_dialogue_allowed else max(1, int((min(10.0, max_seconds) if max_seconds > 0 else 10.0) * safe_wps))
         trimmed_base = (trimmed_hint or "").strip() or " ".join(words[:max_words]).rstrip(",;:")
         clipped_fallback = " ".join(words[: max(1, min(len(words), max(3, max_words - 4)))]).rstrip(",;:")
         if clipped_fallback and clipped_fallback[-1] not in ".!?":
@@ -3849,12 +3914,20 @@ Return valid JSON in this exact structure:
             "urgent_clipped": clipped_fallback or subtext_fallback,
             "emotional_poetic": poetic_fallback,
         }
+        if not spoken_dialogue_allowed:
+            fallback_texts = {
+                "subtext_cut": "[SFX: Heavy silence]",
+                "urgent_clipped": "[SFX: Sharp prop impact and kinetic footstep surge]",
+                "emotional_poetic": "[SFX: Quiet ambient breath in room tone]",
+            }
 
         alternatives: list[dict[str, Any]] = []
         for take_id, default_label, default_note in specs:
             src = by_id.get(take_id, {})
             take_dialogue = str(src.get("dialogue") or src.get("text") or fallback_texts[take_id]).strip()
-            det_alt = self._compute_dialogue_pacing_metrics(take_dialogue, max_seconds)
+            det_alt = self._compute_dialogue_pacing_metrics(
+                take_dialogue, max_seconds, wps=safe_wps, spoken_dialogue_allowed=spoken_dialogue_allowed
+            )
             alternatives.append({
                 "id": take_id,
                 "label": str(src.get("label") or default_label).strip(),
@@ -3879,11 +3952,21 @@ Return valid JSON in this exact structure:
         style_code: str | None = None,
         voice_dna_profile: str | None = None,
         active_state: dict[str, Any] | str | None = None,
+        *,
+        dialogue_calibration: Any = None,
     ) -> dict[str, Any]:
         """Analyze acoustic syllable pacing, cut bridge, and 3 voice-aligned alternative spoken takes.
-        Uses unified 2.8 words/sec pacing math deterministically across primary line & all alternatives.
+        Uses blueprint dialogue-calibration WPS when supplied (default 2.8 words/sec)
+        deterministically across primary line & all alternatives.
         """
-        det = self._compute_dialogue_pacing_metrics(dialogue_text, max_seconds)
+        _cal = dialogue_calibration if isinstance(dialogue_calibration, dict) else {}
+        _wps_raw = _cal.get("wps_max") if isinstance(dialogue_calibration, dict) else getattr(dialogue_calibration, "wps_max", None)
+        _spoken_raw = _cal.get("spoken_dialogue_allowed", True) if isinstance(dialogue_calibration, dict) else getattr(dialogue_calibration, "spoken_dialogue_allowed", True)
+        eff_wps = float(_wps_raw) if isinstance(_wps_raw, (int, float)) and not isinstance(_wps_raw, bool) and float(_wps_raw) > 0 else 2.8
+        eff_spoken = bool(_spoken_raw)
+        det = self._compute_dialogue_pacing_metrics(
+            dialogue_text, max_seconds, wps=eff_wps, spoken_dialogue_allowed=eff_spoken
+        )
         safe_max_seconds = det["max_seconds"]
         max_allowed_words = det["max_allowed_words"]
 
@@ -3908,7 +3991,8 @@ Return valid JSON in this exact structure:
             "Analyze the spoken line for acoustic pacing and sound bridge, AND write 3 distinct spoken rewrites under max_allowed_words honoring the speaker's Voice DNA and active physical/emotional State.\n\n"
             f"CHARACTER: {character_name or 'Unspecified'}\n"
             f"DIALOGUE LINE: \"{dialogue_text}\"\n"
-            f"MAX DURATION TARGET: {safe_max_seconds:.1f} seconds (max {max_allowed_words} words @ 2.8 wps)\n"
+            f"MAX DURATION TARGET: {safe_max_seconds:.1f} seconds (max {max_allowed_words} words @ {eff_wps:g} wps)\n"
+            f"{'NON-VERBAL BLUEPRINT LOCK: spoken dialogue is FORBIDDEN — every alternative MUST be an [SFX: ...] or [VOCALIZATION: ...] cue with zero spoken words.' if not eff_spoken else ''}\n"
             f"STYLE: {style_code or 'Default'} ({resolved_family}) — {style_directive}\n"
             f"SCENE CONTEXT: {context or 'Standard dramatic pacing'}\n"
         )
@@ -3954,6 +4038,8 @@ Return valid JSON in this exact structure:
                     max_seconds=safe_max_seconds,
                     style_family=resolved_family,
                     trimmed_hint=parsed.get("trimmed_suggestion"),
+                    wps=eff_wps,
+                    spoken_dialogue_allowed=eff_spoken,
                 )
                 return {
                     "word_count": det["word_count"],
@@ -3971,14 +4057,16 @@ Return valid JSON in this exact structure:
                     "source": "llm",
                 }
         except Exception as exc:
-            logger.warning("llm_dialogue_calibration_fallback: %s. Using deterministic word_count / 2.8s fallback", exc)
+            logger.warning("llm_dialogue_calibration_fallback: %s. Using deterministic word_count / %.1fs fallback", exc, eff_wps)
 
-        # Deterministic fallback calculation: word_count / 2.8s
+        # Deterministic fallback calculation at the effective blueprint WPS.
         fallback_alts = self._finalize_dialogue_alternatives(
             None,
             dialogue_text=dialogue_text,
             max_seconds=safe_max_seconds,
             style_family=resolved_family,
+            wps=eff_wps,
+            spoken_dialogue_allowed=eff_spoken,
         )
         return {
             "word_count": det["word_count"],
@@ -3991,7 +4079,7 @@ Return valid JSON in this exact structure:
             "transition_type": det["transition_type"],
             "audio_lead_seconds": det["audio_lead_seconds"],
             "analysis": (
-                f"Deterministic pacing calculation ({det['word_count']} words @ 2.8 words/sec = {det['estimated_duration_seconds']}s). "
+                f"Deterministic pacing calculation ({det['word_count']} words @ {eff_wps:g} words/sec = {det['estimated_duration_seconds']}s). "
                 f"{'Adheres to limit.' if det['passes_duration_limit'] else f'Exceeds {safe_max_seconds}s limit; consider trimming.'}"
             ),
             "trimmed_suggestion": fallback_alts[0]["dialogue"] if not det["passes_duration_limit"] else None,

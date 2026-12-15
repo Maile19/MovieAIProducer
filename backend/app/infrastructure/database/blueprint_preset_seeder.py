@@ -32,7 +32,9 @@ def seed_master_blueprint_presets_sync(connection: Any) -> int:
     any existing row — including user-modified ``preset_data`` — untouched.
     Returns 1 when the canonical slug exists after the call, else 0.
     """
-    payload = build_preset_db_payload("master_screenwriter_blueprint")
+    from backend.app.domain.master_screenwriter_blueprint import MASTER_BLUEPRINT_ID
+
+    payload = build_preset_db_payload(MASTER_BLUEPRINT_ID)
     now = datetime.now(timezone.utc)
     existing = connection.execute(
         text("SELECT id FROM production_presets WHERE slug = :slug"),

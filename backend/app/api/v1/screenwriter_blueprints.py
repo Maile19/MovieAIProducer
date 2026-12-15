@@ -11,7 +11,7 @@ from __future__ import annotations
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -25,10 +25,26 @@ from backend.app.services.screenwriter_blueprint_service import (
     create_blueprint,
     delete_blueprint,
     list_blueprints,
+    normalize_readiness,
     record_srt_evaluation,
     resolve_blueprint_row,
     update_blueprint,
 )
+
+
+def _validate_readiness_value(value: Any) -> Any:
+    if value is None:
+        return value
+    return normalize_readiness(value)
+
+
+def _validate_version_value(value: Any) -> Any:
+    import re
+
+    text = str(value or "1.0.0").strip() or "1.0.0"
+    if not re.fullmatch(r"v?\d+(\.\d+){0,2}([-.+][0-9A-Za-z.-]+)?", text):
+        raise ValueError(f"Invalid version '{text}': expected semver-like e.g. 1.0.0")
+    return text
 
 router = APIRouter(tags=["Screenwriter Blueprints"])
 
@@ -36,10 +52,18 @@ BLUEPRINT_BASE_PATH = "/screenwriter-blueprints"
 
 
 class SrtRefRequest(BaseModel):
-    path: str = Field(min_length=1, description="Reference to a .srt evaluation file")
-    label: str | None = None
-    project_id: str | None = None
-    scene_range: str | None = None
+    path: str = Field(min_length=1, max_length=1024, description="Reference to a .srt evaluation file")
+    label: str | None = Field(default=None, max_length=255)
+    project_id: str | None = Field(default=None, max_length=64)
+    scene_range: str | None = Field(default=None, max_length=64)
+
+    @field_validator("path", mode="before")
+    @classmethod
+    def _val_path(cls, value: Any) -> Any:
+        text = str(value or "").strip()
+        if not text.lower().endswith(".srt"):
+            raise ValueError("SRT reference path must reference a .srt file")
+        return text
 
 
 class BlueprintCreateRequest(BaseModel):
@@ -54,15 +78,31 @@ class BlueprintCreateRequest(BaseModel):
     quality_evaluation: dict[str, Any] = Field(default_factory=dict)
     supersedes_id: str | None = None
 
+    @field_validator("readiness_status", mode="before")
+    @classmethod
+    def _val_readiness(cls, value: Any) -> Any:
+        return _validate_readiness_value(value)
+
+    @field_validator("version", mode="before")
+    @classmethod
+    def _val_version(cls, value: Any) -> Any:
+        return _validate_version_value(value)
+
 
 class BlueprintUpdateRequest(BaseModel):
-    name: str | None = Field(default=None, max_length=255)
+    name: str | None = Field(default=None, min_length=1, max_length=255)
     tagline: str | None = None
     description: str | None = None
     content: dict[str, Any] | None = None
     evaluation_srt_refs: list[SrtRefRequest] | None = None
     readiness_status: str | None = None
     quality_evaluation: dict[str, Any] | None = None
+    expected_updated_at: str | None = None
+
+    @field_validator("readiness_status", mode="before")
+    @classmethod
+    def _val_readiness(cls, value: Any) -> Any:
+        return _validate_readiness_value(value)
 
 
 class SrtEvaluationRequest(BaseModel):
@@ -81,6 +121,24 @@ class SrtEvaluationRequest(BaseModel):
         description="Merged into the stored quality_evaluation payload",
     )
     note: str | None = Field(default=None, max_length=2000)
+
+    @field_validator("readiness_status", mode="before")
+    @classmethod
+    def _val_readiness(cls, value: Any) -> Any:
+        return _validate_readiness_value(value)
+
+
+_BLUEPRINT_MANAGER_ROLES = {"SUPERADMIN", "SHOWRUNNER", "ADMIN", "OWNER"}
+
+
+def _require_blueprint_manager(current_user: UserModel) -> None:
+    """Mutations are manager-gated; reads stay available to any authenticated user."""
+    role = str(getattr(current_user, "role", "") or "").upper()
+    if role not in _BLUEPRINT_MANAGER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Blueprint mutations require a manager role (SUPERADMIN/SHOWRUNNER/ADMIN/OWNER).",
+        )
 
 
 def _raise_for_value_error(exc: ValueError) -> NoReturn:
@@ -140,6 +198,7 @@ async def create_screenwriter_blueprint(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Create a new blueprint version (created inactive; activate explicitly)."""
+    _require_blueprint_manager(current_user)
     try:
         row = await create_blueprint(
             session,
@@ -193,6 +252,7 @@ async def update_screenwriter_blueprint(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Update name/tagline/description/content/readiness/.srt refs/evaluation."""
+    _require_blueprint_manager(current_user)
     try:
         row = await update_blueprint(
             session,
@@ -208,6 +268,7 @@ async def update_screenwriter_blueprint(
             ),
             readiness_status=payload.readiness_status,
             quality_evaluation=payload.quality_evaluation,
+            expected_updated_at=payload.expected_updated_at,
         )
         await session.commit()
         await session.refresh(row)
@@ -224,6 +285,7 @@ async def activate_screenwriter_blueprint(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Atomically activate one blueprint; all others are deactivated first."""
+    _require_blueprint_manager(current_user)
     try:
         row = await activate_blueprint(session, blueprint_id)
         await session.commit()
@@ -231,6 +293,9 @@ async def activate_screenwriter_blueprint(
     except BlueprintNotFoundError as exc:
         await session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        await session.rollback()
+        _raise_for_value_error(exc)
     except IntegrityError as exc:
         await session.rollback()
         raise HTTPException(
@@ -248,6 +313,7 @@ async def record_screenwriter_blueprint_srt_evaluation(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Record reviewed .srt files and optionally advance readiness in one call."""
+    _require_blueprint_manager(current_user)
     try:
         row, summary = await record_srt_evaluation(
             session,
@@ -276,6 +342,7 @@ async def delete_screenwriter_blueprint(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Delete a non-system, inactive blueprint version."""
+    _require_blueprint_manager(current_user)
     try:
         row = await resolve_blueprint_row(session, blueprint_id)
         if row.is_system:
@@ -293,6 +360,9 @@ async def delete_screenwriter_blueprint(
         deleted_version = row.version
         await delete_blueprint(session, blueprint_id)
         await session.commit()
+    except ValueError as exc:
+        await session.rollback()
+        _raise_for_value_error(exc)
     except BlueprintNotFoundError as exc:
         await session.rollback()
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

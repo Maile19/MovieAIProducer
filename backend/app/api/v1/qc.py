@@ -20,6 +20,7 @@ router = APIRouter(tags=["Quality Control"])
 
 
 class QCEvaluateRequest(BaseModel):
+    project_id: str | None = Field(default=None, description="Optional project UUID/slug; when set, blueprint QC thresholds from the project snapshot are applied")
     scene_id: str | None = Field(default=None, description="Optional scene UUID for real DB-backed audit")
     shot_id: str | None = Field(default=None, description="Target shot UUID")
     asset_id: str | None = Field(default=None, description="Evaluated asset UUID")
@@ -326,12 +327,40 @@ async def evaluate_qc(
     if payload.scene_id and not explicit_numeric:
         return {"data": await _execute_scene_audit(payload.scene_id, session)}
 
+    # Phase 5: apply the project's blueprint QC thresholds when a project is
+    # named; otherwise historical engine defaults apply unchanged.
+    _custom_thresholds: dict[str, Any] | None = None
+    if payload.project_id:
+        _proj, _bible = None, None
+        try:
+            _pid = uuid.UUID(str(payload.project_id))
+        except (ValueError, TypeError):
+            _slug_row = (
+                await session.execute(select(ProjectModel).where(ProjectModel.slug == str(payload.project_id)))
+            ).scalar_one_or_none()
+            _pid = _slug_row.id if _slug_row is not None else None
+        if _pid is not None:
+            _proj, _bible, _chars, _states = await _load_project_qc_context(_pid, session)
+        if _proj is not None:
+            _settings = _proj.settings if isinstance(_proj.settings, dict) else {}
+            _snapshot = _settings.get("blueprint_contract") if isinstance(_settings.get("blueprint_contract"), dict) else {}
+            _candidates = [
+                _settings.get("qc_gate_thresholds"),
+                _snapshot.get("qc_thresholds") if isinstance(_snapshot, dict) else None,
+                (getattr(_bible, "world_rules", None) or {}).get("qc_gate_thresholds") if isinstance(getattr(_bible, "world_rules", None), dict) else None,
+            ]
+            for _cand in _candidates:
+                if isinstance(_cand, dict) and _cand:
+                    _custom_thresholds = _cand
+                    break
+
     result = QCEvaluationEngine.evaluate(
         face_similarity=payload.face_similarity,
         clip_score=payload.clip_score,
         aesthetic_score=payload.aesthetic_score,
         temporal_jitter=payload.temporal_jitter,
         audio_snr_db=payload.audio_snr_db,
+        custom_thresholds=_custom_thresholds,
     )
 
     shot_uuid: uuid.UUID | None = None

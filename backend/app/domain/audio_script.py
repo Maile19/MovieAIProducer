@@ -65,10 +65,38 @@ def _is_non_spoken_cue(text: str) -> bool:
     return len(spoken_only) == 0
 
 
+def _calibration_bounds(dialogue_calibration: Any) -> tuple[float | None, float | None]:
+    """Extract (wps_min, wps_max) from a dict or config object calibration."""
+    if isinstance(dialogue_calibration, dict):
+        lo, hi = dialogue_calibration.get("wps_min"), dialogue_calibration.get("wps_max")
+    elif dialogue_calibration is not None:
+        lo, hi = getattr(dialogue_calibration, "wps_min", None), getattr(dialogue_calibration, "wps_max", None)
+    else:
+        lo = hi = None
+    lo_f = float(lo) if isinstance(lo, (int, float)) and not isinstance(lo, bool) and float(lo) > 0 else None
+    hi_f = float(hi) if isinstance(hi, (int, float)) and not isinstance(hi, bool) and float(hi) > 0 else None
+    return lo_f, hi_f
+
+
+def _dialogue_calibration_from_project(project: Any) -> dict[str, Any] | None:
+    settings = getattr(project, "settings", None)
+    if not isinstance(settings, dict):
+        return None
+    snapshot = settings.get("blueprint_contract")
+    if not isinstance(snapshot, dict):
+        return None
+    cfg = snapshot.get("screenwriter_config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("dialogue_calibration"), dict):
+        return cfg["dialogue_calibration"]
+    return None
+
+
 def _derive_prosody(
     voice_dna_profile: str | None,
     emotional_anchor: str | None,
     transition_type: str,
+    *,
+    dialogue_calibration: Any = None,
 ) -> dict[str, Any]:
     voice_low = (voice_dna_profile or "").lower()
     emo_low = (emotional_anchor or "").lower()
@@ -103,6 +131,13 @@ def _derive_prosody(
     elif transition_type == "L_CUT":
         pause_after_ms = pause_after_ms + 180
 
+    # Phase 5: clamp delivery rate into the blueprint dialogue envelope.
+    _wps_min, _wps_max = _calibration_bounds(dialogue_calibration)
+    if _wps_min is not None:
+        speaking_rate_wps = max(speaking_rate_wps, _wps_min)
+    if _wps_max is not None:
+        speaking_rate_wps = min(speaking_rate_wps, _wps_max)
+
     return {
         "speaking_rate_wps": speaking_rate_wps,
         "prosody_rate": prosody_rate,
@@ -136,8 +171,24 @@ class AudioScriptCompiler:
         characters: list[Any],
         char_states: dict[Any, list[Any]],
         total_acts: int = 4,
+        *,
+        dialogue_calibration: Any = None,
     ) -> dict[str, Any]:
-        """Compile ordered scenes/shots with Voice DNA, #State emotion, SSML, and J/L-Cut cumulative timestamps."""
+        """Compile ordered scenes/shots with Voice DNA, #State emotion, SSML, and J/L-Cut cumulative timestamps.
+
+        ``dialogue_calibration`` (blueprint ``dialogue_calibration``) clamps
+        prosody rates and drives pacing WPS; when omitted it is read from the
+        project's persisted blueprint-contract snapshot.
+        """
+        if dialogue_calibration is None:
+            dialogue_calibration = _dialogue_calibration_from_project(project)
+        _cal_lo, _cal_hi = _calibration_bounds(dialogue_calibration)
+        _pacing_wps = _cal_hi if _cal_hi is not None else 2.8
+        _spoken_allowed = True
+        if isinstance(dialogue_calibration, dict) and "spoken_dialogue_allowed" in dialogue_calibration:
+            _spoken_allowed = bool(dialogue_calibration.get("spoken_dialogue_allowed"))
+        elif dialogue_calibration is not None and hasattr(dialogue_calibration, "spoken_dialogue_allowed"):
+            _spoken_allowed = bool(getattr(dialogue_calibration, "spoken_dialogue_allowed"))
         chars = characters or []
         cues: list[dict[str, Any]] = []
         cumulative_cursor = 0.0
@@ -237,7 +288,9 @@ class AudioScriptCompiler:
                 else:
                     audio_lead = 0.0
 
-                pacing = PolyaScreenwriterEngine._compute_dialogue_pacing_metrics(raw_dialogue, unit["duration"])
+                pacing = PolyaScreenwriterEngine._compute_dialogue_pacing_metrics(
+                    raw_dialogue, unit["duration"], wps=_pacing_wps, spoken_dialogue_allowed=_spoken_allowed
+                )
                 est_dur = float(pacing["estimated_duration_seconds"] or 0.0)
 
                 if transition == "J_CUT":
@@ -250,7 +303,9 @@ class AudioScriptCompiler:
                     audio_start = round(unit_start, 3)
                     audio_end = round(max(audio_start + 0.5, unit_end), 3)
 
-                prosody = _derive_prosody(voice_dna, emotion_cue, transition)
+                prosody = _derive_prosody(
+                    voice_dna, emotion_cue, transition, dialogue_calibration=dialogue_calibration
+                )
                 ssml = _build_ssml_line(raw_dialogue, prosody)
 
                 cues.append({
@@ -344,7 +399,7 @@ class AudioScriptCompiler:
                     f"- **Speaker:** **{cue['speaker']}** (`{cue['active_state_code']}` — {cue['emotion_cue']})",
                     f"- **Voice DNA:** {cue['voice_profile']}",
                     f"- **Timeline:** `{cue['start_seconds']:.2f}s -> {cue['end_seconds']:.2f}s` (`{cue['transition_type']}`, lead `{cue['audio_lead_seconds']}s`)",
-                    f"- **Delivery:** rate `{cue['prosody_rate']}`, pitch `{cue['prosody_pitch']}`, `{cue['word_count']}w` (~{cue['estimated_duration_seconds']}s @ 2.8 wps)",
+                    f"- **Delivery:** rate `{cue['prosody_rate']}`, pitch `{cue['prosody_pitch']}`, `{cue['word_count']}w` (~{cue['estimated_duration_seconds']}s @ {cue.get('speaking_rate_wps', 2.8)} wps)",
                     f"- **Line:** {cue['text']}",
                     f"- **SSML:** `{cue['ssml']}`",
                     "",

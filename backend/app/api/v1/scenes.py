@@ -735,14 +735,15 @@ async def _resolve_active_blueprint_contract(
     if db_blueprint is None and session is not None:
         try:
             db_blueprint = await get_active_db_blueprint(session)
-        except Exception:
+        except Exception as exc:
+            logger.warning("blueprint_active_resolve_failed fallback=static error=%s", exc)
             db_blueprint = None
     settings_dict = project.settings if isinstance(project.settings, dict) else {}
     saved_contract = settings_dict.get("blueprint_contract")
     eff_preset = preset_id or (saved_contract.get("preset_id") if isinstance(saved_contract, dict) else None)
     if not eff_preset:
         preset_slug = settings_dict.get("preset_slug") or ""
-        if preset_slug.startswith("blueprint-"):
+        if preset_slug.startswith("blueprint-") or preset_slug == "master_screenwriter_blueprint":
             eff_preset = (settings_dict.get("preset_data") or {}).get("storyboard_defaults", {}).get("preset_id")
     if not eff_preset:
         # STEP 3: Master Screenwriter Blueprint is canonical — always resolve a
@@ -857,7 +858,8 @@ async def _resolve_current_blueprint_contract(
     """
     try:
         active_db = await get_active_db_blueprint(session)
-    except Exception:
+    except Exception as exc:
+        logger.warning("blueprint_current_resolve_failed fallback=snapshot error=%s", exc)
         active_db = None
     if not isinstance(active_db, dict):
         return None, None
@@ -875,7 +877,8 @@ async def _resolve_current_blueprint_contract(
             session=session,
             db_blueprint=active_db,
         )
-    except Exception:
+    except Exception as exc:
+        logger.warning("blueprint_current_contract_failed fallback=snapshot error=%s", exc)
         contract = None
     return active_db, contract
 
@@ -2062,10 +2065,24 @@ async def calibrate_scene_dialogue(
     )
     resolved_style = ctx_info["style_code"]
 
-    # Compute cache key incorporating style & speaker identity
+    # Phase 5: blueprint dialogue calibration from the project snapshot drives
+    # WPS caps (and the non-verbal lock); absent snapshot keeps 2.8 defaults.
+    _dlg_calibration: dict[str, Any] | None = None
+    _scene_project = (
+        await session.execute(select(ProjectModel).where(ProjectModel.id == scene.project_id))
+    ).scalar_one_or_none()
+    _proj_settings = _scene_project.settings if _scene_project is not None and isinstance(_scene_project.settings, dict) else {}
+    _snapshot = _proj_settings.get("blueprint_contract") if isinstance(_proj_settings.get("blueprint_contract"), dict) else {}
+    _snapshot_cfg = _snapshot.get("screenwriter_config") if isinstance(_snapshot.get("screenwriter_config"), dict) else {}
+    if isinstance(_snapshot_cfg.get("dialogue_calibration"), dict):
+        _dlg_calibration = _snapshot_cfg["dialogue_calibration"]
+    _cache_wps = (_dlg_calibration or {}).get("wps_max", 2.8)
+    _cache_spoken = (_dlg_calibration or {}).get("spoken_dialogue_allowed", True)
+
+    # Compute cache key incorporating style, speaker identity & blueprint WPS
     raw_hash = hashlib.sha256(raw_text.encode("utf-8")).hexdigest()
     cache_key = hashlib.sha256(
-        f"{scene_id}:{raw_hash}:{max_seconds:.1f}:{resolved_style}:{(ctx_info['speaker_name'] or '').lower()}".encode("utf-8")
+        f"{scene_id}:{raw_hash}:{max_seconds:.1f}:{resolved_style}:{(ctx_info['speaker_name'] or '').lower()}:wps={_cache_wps}:spoken={_cache_spoken}".encode("utf-8")
     ).hexdigest()
 
     # 1. Check DB cache
@@ -2092,6 +2109,7 @@ async def calibrate_scene_dialogue(
         style_code=resolved_style,
         voice_dna_profile=ctx_info["voice_dna_profile"],
         active_state=ctx_info["active_state"],
+        dialogue_calibration=_dlg_calibration,
     )
 
     result_data = {

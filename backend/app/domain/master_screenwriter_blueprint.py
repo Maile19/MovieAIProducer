@@ -18,7 +18,12 @@ from typing import Any, Literal
 
 MASTER_BLUEPRINT_ID = "master_screenwriter_blueprint"
 MASTER_BLUEPRINT_VERSION = "2.0.0"
+# Legacy alias retained ONLY for the production_presets table boundary
+# (its seeded row uses the hyphen slug). The canonical registry slug is
+# MASTER_BLUEPRINT_ID (underscore), matching normalize_slug() and all
+# live screenwriter_blueprints rows. Do not rename DB rows to this form.
 MASTER_BLUEPRINT_SLUG = "master-screenwriter-blueprint"
+CANONICAL_BLUEPRINT_SLUG = MASTER_BLUEPRINT_ID
 MASTER_BLUEPRINT_NAME = "Master Screenwriter Blueprint"
 MASTER_BLUEPRINT_TAGLINE = (
     "Cold open berdaya tarik, plant-and-payoff, fair-play twist, "
@@ -198,6 +203,121 @@ def build_retention_skeleton(total_scenes: int) -> list[dict[str, Any]]:
             "locked": False,
         })
     return blocks
+
+
+# Two-tier token budgets for DB prompt_block injection (Phase 0 decision):
+# standard per-call paths use a compact digest; the verbatim block is only
+# returned when a caller explicitly requests the full text.
+TREATMENT_DIGEST_MAX_CHARS = 2400
+ACT_DIGEST_MAX_CHARS = 1500
+DIRECTOR_DIGEST_MAX_CHARS = 700
+
+_SECTION_HEADER_RE = re.compile(r"^\s*(\d+\.|#{1,6}\s|\[)")
+
+
+def _first_sentence(text: str, cap: int = 320) -> str:
+    """First sentence of a section body, capped."""
+    flat = " ".join(str(text).split())
+    if not flat:
+        return ""
+    head = flat.split(". ")[0]
+    if not head.endswith("."):
+        head = head + "."
+    return head[:cap]
+
+
+def compact_blueprint_digest(
+    prompt_block: str | None,
+    pillars: dict[str, Any] | None = None,
+    quality_aspects: list[str] | None = None,
+    *,
+    max_chars: int = ACT_DIGEST_MAX_CHARS,
+) -> str:
+    """Deterministic compact digest of a DB ``prompt_block`` within budget.
+
+    Keeps the header line plus, per section, its header and first sentence;
+    falls back to pillar first-directives when the block is absent/short and
+    to a plain truncation when the block has no section headers. A block
+    identical to the static ``MASTER_BLUEPRINT_PROMPT_BLOCK`` is returned
+    unchanged so legacy static-resolution prompts stay byte-identical.
+    """
+    block = str(prompt_block or "").strip()
+    if not block:
+        block = MASTER_BLUEPRINT_PROMPT_BLOCK
+    if block == MASTER_BLUEPRINT_PROMPT_BLOCK:
+        return block
+    if len(block) <= max_chars:
+        digest = block
+    else:
+        lines = block.splitlines()
+        header = next((ln.strip() for ln in lines if ln.strip()), "")
+        sections: list[str] = []
+        current_header = ""
+        current_body: list[str] = []
+
+        def _flush() -> None:
+            if current_header:
+                first = _first_sentence(" ".join(current_body))
+                sections.append(f"{current_header} {first}".strip())
+
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped == header:
+                continue
+            if _SECTION_HEADER_RE.match(stripped):
+                _flush()
+                current_header = stripped
+                current_body = []
+            else:
+                current_body.append(stripped)
+        _flush()
+        if sections:
+            digest = "\n".join([header, *sections]).strip()
+        else:
+            cut = block[: max_chars + 1]
+            last_stop = max(cut.rfind(". "), cut.rfind("\n"))
+            digest = (cut[:last_stop + 1] if last_stop > 0 else cut[:max_chars]).strip()
+        if len(digest) > max_chars:
+            digest = digest[:max_chars].rsplit(" ", 1)[0].strip()
+    if len(block) < 200 and isinstance(pillars, dict):
+        extras: list[str] = []
+        for pillar in pillars.values():
+            directives = pillar.get("directives") if isinstance(pillar, dict) else None
+            if directives:
+                extras.append(str(directives[0])[:140])
+        if extras:
+            digest = digest + "\n" + "\n".join(f"- {item}" for item in extras)
+    aspects = [str(a) for a in (quality_aspects or []) if str(a).strip()]
+    if aspects:
+        suffix = "Quality aspects: " + ", ".join(aspects)
+        if len(digest) + len(suffix) + 1 <= max_chars + 400:
+            digest = digest + "\n" + suffix
+    return digest[: max_chars + 400] if len(digest) > max_chars + 400 else digest
+
+
+def blueprint_prompt_block_from_manifest(
+    manifest: dict[str, Any] | None,
+    *,
+    full: bool = False,
+    max_chars: int = ACT_DIGEST_MAX_CHARS,
+) -> str:
+    """Resolve prompt text from a DB blueprint manifest (SSOT), static fallback.
+
+    With ``full=True`` the verbatim DB block is returned (on-demand use only).
+    Otherwise a compact digest within ``max_chars`` is returned.
+    """
+    if isinstance(manifest, dict):
+        block = manifest.get("prompt_block")
+        if isinstance(block, str) and block.strip():
+            if full:
+                return block
+            return compact_blueprint_digest(
+                block,
+                manifest.get("pillars") if isinstance(manifest.get("pillars"), dict) else None,
+                manifest.get("quality_aspects") if isinstance(manifest.get("quality_aspects"), list) else None,
+                max_chars=max_chars,
+            )
+    return MASTER_BLUEPRINT_PROMPT_BLOCK
 
 
 def blueprint_manifest() -> dict[str, Any]:

@@ -202,14 +202,26 @@ class QCEvaluationEngine:
             )
 
         scene_dialogue = QCEvaluationEngine._extract_dialogue_from_shots(shots)
-        pacing = PolyaScreenwriterEngine._compute_dialogue_pacing_metrics(scene_dialogue, duration_target)
+        _dlg_cal: dict[str, Any] = {}
+        _snap = proj_settings.get("blueprint_contract") if isinstance(proj_settings.get("blueprint_contract"), dict) else {}
+        _snap_cfg = _snap.get("screenwriter_config") if isinstance(_snap.get("screenwriter_config"), dict) else {}
+        if isinstance(_snap_cfg.get("dialogue_calibration"), dict):
+            _dlg_cal = _snap_cfg["dialogue_calibration"]
+        _audit_wps_raw = _dlg_cal.get("wps_max")
+        _audit_wps = float(_audit_wps_raw) if isinstance(_audit_wps_raw, (int, float)) and not isinstance(_audit_wps_raw, bool) and float(_audit_wps_raw) > 0 else 2.8
+        pacing = PolyaScreenwriterEngine._compute_dialogue_pacing_metrics(
+            scene_dialogue,
+            duration_target,
+            wps=_audit_wps,
+            spoken_dialogue_allowed=bool(_dlg_cal.get("spoken_dialogue_allowed", True)),
+        )
         if not scene_dialogue or pacing["passes_duration_limit"]:
             narrative_pts += 25
         else:
             _add_issue(
                 "narrative_pacing",
                 "CRITICAL",
-                f"Dialogue overflow: {pacing['word_count']} words (~{pacing['estimated_duration_seconds']}s @ 2.8 wps) exceeds {duration_target:.1f}s ({pacing['max_allowed_words']}w max).",
+                f"Dialogue overflow: {pacing['word_count']} words (~{pacing['estimated_duration_seconds']}s @ {_audit_wps:g} wps) exceeds {duration_target:.1f}s ({pacing['max_allowed_words']}w max).",
                 "Use Dialogue Calibrator to pick a tighter spoken take or increase scene duration.",
             )
 

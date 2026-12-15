@@ -4,6 +4,7 @@ import SpecialGenreSettings from "@/components/settings/SpecialGenreSettings";
 import VideoAudioProviders from "@/components/settings/VideoAudioProviders";
 
 import React, { useEffect, useState, useCallback } from "react";
+import Link from "next/link";
 import AppShell from "@/components/layout/AppShell";
 import { api, FlowAccount, FlowSettings, FlowJob, FlowProxyStatus } from "@/lib/api";
 import {
@@ -330,6 +331,27 @@ export default function SettingsPage() {
             </button>
           </div>
         </div>
+
+        {/* Master Blueprint (registry) */}
+        <section className="p-6 rounded-xl bg-panel border border-border shadow-studio space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <div>
+              <h2 className="font-cinzel text-sm font-bold uppercase tracking-wider text-obsidian-primary">
+                Master Blueprint
+              </h2>
+              <p className="mt-1 text-xs text-obsidian-muted">
+                Registry dinamis screenwriter blueprint aktif (sumber kebenaran produksi): versi,
+                status kesiapan (draft / siap pakai / sempurna), dan rujukan evaluasi .srt.
+              </p>
+            </div>
+            <Link
+              href="/master-blueprints"
+              className="shrink-0 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-bold text-xs transition-colors"
+            >
+              Buka Master Blueprint
+            </Link>
+          </div>
+        </section>
 
         {/* Video & Audio API Providers */}
         <section className="p-6 rounded-xl bg-panel border border-border shadow-studio space-y-4">

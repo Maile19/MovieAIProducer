@@ -354,6 +354,8 @@ _RAW_MASTER_PRESETS: list[dict[str, Any]] = [
 
 MASTER_PRESETS_BY_ID: dict[str, dict[str, Any]] = {p["preset_id"]: p for p in _RAW_MASTER_PRESETS}
 MASTER_PRESETS_BY_SLUG: dict[str, dict[str, Any]] = {p["slug"]: p for p in _RAW_MASTER_PRESETS}
+# Alias-aware lookup: canonical underscore ID resolves the hyphen legacy slug too.
+MASTER_PRESETS_BY_SLUG[MASTER_BLUEPRINT_ID] = _RAW_MASTER_PRESETS[0]
 
 
 
@@ -387,7 +389,7 @@ def _master_blueprint_raw(
     # Editable text layer: manifest rebuilt from DB content when supplied.
     if db_content.get("prompt_block") or db_content.get("pillars"):
         manifest = {
-            "preset_id": (db_blueprint or {}).get("slug") or manifest.get("preset_id"),
+            "preset_id": MASTER_BLUEPRINT_ID,
             "version": (db_blueprint or {}).get("version") or manifest.get("version"),
             "slug": (db_blueprint or {}).get("slug") or manifest.get("slug"),
             "name": (db_blueprint or {}).get("name") or manifest.get("name"),
@@ -406,7 +408,7 @@ def _master_blueprint_raw(
         (4, "Act 4 — Convergent Climax & Echo", 0.20, 10.0, act_mandates.get("4") or ACT_MANDATES[4]),
     ]
     raw: dict[str, Any] = {
-        "preset_id": (db_blueprint or {}).get("slug") or MASTER_BLUEPRINT_ID,
+        "preset_id": MASTER_BLUEPRINT_ID,
         "slug": (db_blueprint or {}).get("slug") or MASTER_BLUEPRINT_SLUG,
         "name": (db_blueprint or {}).get("name") or MASTER_BLUEPRINT_NAME,
         "category": "master_blueprint",
@@ -467,8 +469,20 @@ def _master_blueprint_raw(
         "blueprint_manifest": manifest,
     }
     # Structured DB overrides (contract_raw) win over static defaults.
+    # Dict sections merge over the static defaults so partial overrides stay
+    # valid; legacy rows written before write-time validation still resolve.
     for key, value in contract_raw.items():
-        if value is not None:
+        if value is None:
+            continue
+        if isinstance(value, dict) and isinstance(raw.get(key), dict):
+            merged_section = dict(raw[key])
+            merged_section.update(value)
+            if key == "director_matrix_defaults" and isinstance(value.get("shot_split_policy"), dict) and isinstance(merged_section.get("shot_split_policy"), dict):
+                nested_policy = dict(raw[key].get("shot_split_policy") or {})
+                nested_policy.update(value["shot_split_policy"])
+                merged_section["shot_split_policy"] = nested_policy
+            raw[key] = merged_section
+        else:
             raw[key] = value
     if isinstance(raw.get("cold_open"), dict) and "separation_rule" not in raw["cold_open"]:
         raw["cold_open"]["separation_rule"] = COLD_OPEN_SEPARATION_RULE

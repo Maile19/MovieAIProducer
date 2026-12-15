@@ -1,0 +1,77 @@
+# Master Blueprint Remediation Report
+
+## Phase 0 — Design Decisions & Guardrails
+- **Files inspected:** `phase_automation.md`, audit findings (registry API/service/model, `master_screenwriter_blueprint.py`, `blueprint_presets.py`, `screenwriter.py`, `director_blueprint.py`, `scenes.py`, `audio.py`, `qc.py`, live DB read-only probe), sub-agent maps for Phases 1/5, 2–4, 6/7.
+- **Key decisions:**
+  1. **SSOT:** active `screenwriter_blueprints` DB row is primary; static constants in `master_screenwriter_blueprint.py` are bootstrap/fallback only. Legacy `production_presets.preset_data` remains a read-only legacy fallback for cold-open/director legacy paths in this run (removal deferred — see Phase 6 notes).
+  2. **Token budget (two-tier):** standard calls use a deterministic compact digest of the DB `prompt_block` (+ pillars/aspects when present): treatment ≤2400 chars, act chunks ≤1500 chars, director ≤700 chars. Full verbatim `prompt_block` only via explicit `full=True` helper. Static-identical blocks pass through byte-identical (no prompt regressions).
+  3. **Readiness:** `draft` blueprints cannot be activated and cannot be resolved as the production-active blueprint (resolver falls back to static with a warning log). `siap_pakai`/`sempurna` are activatable. Direct DB rows already active as draft are treated as inactive by the resolver (defense in depth).
+  4. **AuthZ:** blueprint mutations (create/update/activate/evaluate/delete) require role in {SUPERADMIN, SHOWRUNNER, ADMIN, OWNER}; reads remain any-authenticated. (SUPERADMIN-only would break the existing SHOWRUNNER test fixtures.)
+  5. **Slug:** canonical slug = underscore form `master_screenwriter_blueprint` (= `MASTER_BLUEPRINT_ID`, matches `normalize_slug` and all live registry rows). Hyphen form remains only as the legacy `production_presets.slug` alias; registry lookups accept either form via normalization.
+- **Tests/checks run:** none yet (decisions only); baseline suites from prior session: non-API 374 passed, API identical-to-HEAD failures.
+- **Blockers/follow-ups:** Phase 1 must keep static-identical prompts byte-identical; Phase 4 changes affect draft-activation fixtures (update tests to `siap_pakai`).
+
+
+## Phase 1 — Wire DB Prompt Block & Pillars to LLM (C1)
+- **Files inspected/modified:** `master_screenwriter_blueprint.py` (+digest helpers/budgets), `screenwriter.py` (craft block, quality evaluator, act chunk prompt, treatment-variants prompt), `director_blueprint.py` (digest after Non-Verbal Lock), new `tests/domain/test_blueprint_digest.py` (6 tests).
+- **Key changes:** two-tier injection — DB `prompt_block` from `contract.blueprint_manifest` now drives treatment craft block (digest ≤2400ch, `full=True` verbatim on demand), act chunks (≤1500ch, only when DB block differs from static), treatment-variants, and director batches (≤700ch). Static-identical/absent manifest falls back byte-identical. Quality evaluator prefers manifest aspects/rubric.
+- **Tests/checks:** `test_blueprint_digest` + presets/registry/runtime-srt/api suites — **36 passed**.
+- **Blockers/follow-ups:** Phase 2 validation next; live DB v5.1 prompt_block (20k) will now be digested into treatment/act/director prompts.
+
+## Phase 2 — Schema & Validation Hardening (M1)
+- **Files inspected/modified:** `screenwriter_blueprint_service.py` (`normalize_content` whitelist+types, `_validate_contract_raw` merged-over-defaults pydantic validation, semver + quality_evaluation guard), `blueprint_presets.py` (resolver dict-sections merge over defaults), `api/v1/screenwriter_blueprints.py` (readiness/version/SRT validators → 422), new `tests/api/test_blueprint_validation.py` (10 tests), updated 2 existing assertions (400→422 boundary semantics).
+- **Key changes:** unknown content/contract_raw keys rejected 400 at write time; invalid qc/dialogue/transition/director sections rejected instead of 500 at resolve; partial dict-section overrides remain legal via merge-over-defaults in both validator and resolver.
+- **Tests/checks:** validation + registry + runtime-srt + api + digest suites — **38 passed** (after updating the 2 status assertions).
+- **Blockers/follow-ups:** Phase 3 PUT semantics will change 2 merge-asserting tests by design.
+
+## Phase 3 — Semantic Writes, Optimistic Locking & Safe Deletes (M2, M3)
+- **Files inspected/modified:** service (`update_blueprint` replace semantics + `expected_updated_at` conflict, delete guards moved into service), router (`expected_updated_at` field, delete ValueError mapping), `frontend/src/lib/api.ts` + `master-blueprints/page.tsx` (draftUpdatedAt token), tests (2 merge-asserting tests updated to replace semantics; new replace+lock API test).
+- **Key changes:** PUT content now replaces (deletions persist); stale writers get 409; system/active delete guards enforced in service layer.
+- **Tests/checks:** validation + registry + runtime-srt + api + digest suites — **39 passed**.
+- **Blockers/follow-ups:** Phase 4 readiness gate will require draft-activation fixtures to use `siap_pakai`.
+
+## Phase 4 — Gateways, AuthZ & Safe Rollouts (C3, M10)
+- **Files inspected/modified:** service (`activate_blueprint` rejects draft →409, `get_active_db_blueprint` ignores draft-active rows + structlog fallback logging), router (`_require_blueprint_manager` on create/update/activate/evaluation/delete; activate ValueError→409 mapping), tests (draft fixtures → `siap_pakai`; new draft-activation + role-gate tests).
+- **Key changes:** readiness policy enforced at activation and resolution; mutations manager-gated (SUPERADMIN/SHOWRUNNER/ADMIN/OWNER), reads unchanged; fallback degradation now logged.
+- **Tests/checks:** validation + api + registry + runtime suites — **35 passed**.
+- **Blockers/follow-ups:** Phase 5 threading next.
+
+## Phase 5 — Downstream Audio, QC & Calibration Alignment (M5, M8)
+- **Files inspected/modified:** `screenwriter.py` (pacing metrics `wps`/`spoken_dialogue_allowed` kwargs defaulting to legacy 2.8/True; alternatives SFX fallbacks under non-verbal lock; calibrate threading), `api/v1/scenes.py` (calibrate endpoint loads snapshot calibration + WPS in cache key), `audio_script.py` (prosody clamp to blueprint envelope, pacing WPS, markdown rate label), `api/v1/audio.py` (explicit calibration passthrough at 3 call sites), `domain/qc.py` (audit pacing uses snapshot WPS/spoken), `api/v1/qc.py` (optional `project_id` → blueprint `custom_thresholds`).
+- **Tests/checks:** digest + presets-master + polish + act2 + presets + wave4 suites — **66 passed, 1 failed** (`test_presets::test_cold_open_treatment_and_act_scenes_generation` — identical failure at baseline HEAD 73fd404, pre-existing).
+- **Blockers/follow-ups:** Phase 6 slug/seed consolidation (minimal alias-aware, no row renames).
+
+## Phase 6 — Identity Consolidation & Slug/Seed Consistency (C2, M9)
+- **Files inspected/modified:** `master_screenwriter_blueprint.py` (canonical underscore slug documented; hyphen retained only as legacy `production_presets` alias), `blueprint_presets.py` (preset_id de-conflated from DB slug → constant ID; slug-alias key in `MASTER_PRESETS_BY_SLUG`), `screenwriter_blueprint_service.py` (`slug_aliases()` alias-aware resolve/find/list), `scenes.py` (canonical preset_slug gate), `blueprint_preset_seeder.py` (constant instead of literal).
+- **Key changes:** no DB renames/migrations (live rows untouched); hyphen-form lookups resolve underscore rows; seeder remains insert-if-absent/idempotent.
+- **Tests/checks:** api + registry + master-presets + validation suites — **34 passed** (incl. new slug-alias resolution test).
+- **Blockers/follow-ups:** legacy `production_presets.preset_data` reads kept as documented fallback (removal would break legacy cold-open/director paths for user presets); Phase 7 UI next.
+
+## Phase 7 — Frontend UI/UX, Caching & Observability
+- **Files inspected/modified:** `frontend/src/app/settings/page.tsx` (Master Blueprint entry card), `frontend/src/app/master-blueprints/page.tsx` (fetch-all pagination with 25/page slice + Prev/Next, draft-activate disabled in list+editor, persistent inline save error with 409-specific text, client semver + .srt validation), `screenwriter_blueprint_service.py` (per-session memoization of active blueprint, invalidated on create/update/delete/activate), `api/v1/scenes.py` (fallback logging in resolver paths).
+- **Tests/checks:** blueprint suites **41 passed**; `tsc --noEmit` clean.
+- **Blockers/follow-ups:** final full verification + commit next.
+
+## Final Deliverable
+Pending final verification run (see below appended after full suite).
+
+## Verification Summary (final)
+- Non-API suites (`application`, `domain`, `architecture`, `infrastructure`, `test_health`): **383 passed** (baseline 374 + 9 new Phase 1/5 tests).
+- API suites per-file (excluding `test_flow_account_failover.py`, hangs identically at baseline): **42 files passed**; 4 files fail with exactly the 7 pre-existing HEAD failures (`test_director_wave2_bible` ×2, `test_polya_world_props_director` ×1, `test_presets::test_cold_open...` ×1, `test_scenes_shots` ×3). **Zero new regressions vs baseline `bb7f2a4`.**
+- Frontend `tsc --noEmit`: clean. `git diff --check`: clean.
+
+| Phase | Status | Notes |
+|---|---|---|
+| 0 | Done | SSOT=DB registry; two-tier digest budgets; draft policy; manager roles |
+| 1 | Done | DB prompt_block/pillars/rubric reach treatment/act/variants/director prompts; quality evaluator uses manifest |
+| 2 | Done | Content schema + contract_raw whitelist, merged-over-defaults validation, semver/readiness/SRT boundary validators (422), write-time 400s |
+| 3 | Done | PUT replace semantics, `expected_updated_at` optimistic locking (409), service-level delete guards, client token wiring |
+| 4 | Done | Draft cannot activate or resolve for production; manager-role gate on mutations; fallback/activation logging |
+| 5 | Done | Calibrate/audio/QC consume snapshot dialogue calibration & QC thresholds; WPS in calibrate cache key |
+| 6 | Partial | Canonical underscore slug + alias-aware lookups + preset_id de-conflation + seeder constant; legacy `production_presets` reads kept as documented fallback (removal deferred to avoid breaking legacy cold-open/director paths); no DB row renames |
+| 7 | Done | Settings entry card, list pagination (fetch-all + 25/page), draft-activate disabled, inline save errors, client semver/SRT checks, per-session active-blueprint memoization, resolver fallback logging |
+
+Remaining manual checks:
+- Live DB: 5 legacy registry rows (incl. typo slug) untouched by design; dedupe/rename would need an explicit data migration decision.
+- Prompt token impact: active v5.1 DB prompt_block (20k chars) now digested into treatment/act/director prompts — verify output quality/cost on staging before prod.
+- Role model: manager allowlist includes SHOWRUNNER (existing default role); tighten to SUPERADMIN-only later with a dedicated test-user fixture if desired.

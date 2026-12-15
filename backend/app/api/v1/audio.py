@@ -45,6 +45,20 @@ async def _active_blueprint_review_block(session: AsyncSession) -> dict[str, Any
     }
 
 
+def _dialogue_calibration_from_project(project: Any) -> dict[str, Any] | None:
+    """Blueprint dialogue calibration from the project snapshot (Phase 5)."""
+    settings = getattr(project, "settings", None)
+    if not isinstance(settings, dict):
+        return None
+    snapshot = settings.get("blueprint_contract")
+    if not isinstance(snapshot, dict):
+        return None
+    cfg = snapshot.get("screenwriter_config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("dialogue_calibration"), dict):
+        return cfg["dialogue_calibration"]
+    return None
+
+
 def _blueprint_provenance_headers(
     project: ProjectModel,
     active_block: dict[str, Any] | None,
@@ -154,6 +168,7 @@ async def get_project_audio_script(
         characters=characters,
         char_states=char_states,
         total_acts=total_acts,
+        dialogue_calibration=_dialogue_calibration_from_project(project),
     )
 
     fmt = script_format.lower().strip()
@@ -194,6 +209,7 @@ async def get_project_subtitles(
         characters=characters,
         char_states=char_states,
         total_acts=total_acts,
+        dialogue_calibration=_dialogue_calibration_from_project(project),
     )
     fmt = subtitle_format.lower().strip()
     if fmt not in ("srt", "vtt"):
@@ -235,6 +251,7 @@ async def review_project_subtitles(
         characters=characters,
         char_states=char_states,
         total_acts=total_acts,
+        dialogue_calibration=_dialogue_calibration_from_project(project),
     )
     fmt = subtitle_format.lower().strip()
     if fmt not in ("srt", "vtt"):
