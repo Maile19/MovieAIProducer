@@ -807,7 +807,19 @@ def build_blueprint_craft_block(
             lines.append(f"Convergence motif mandate: {getattr(contract.transition_rules, 'recurring_motif_mandate', '')}")
     return "\n".join(str(x) for x in lines if str(x).strip())
 def _determine_scene_duration(act: int, duration_mode: str = "flat_10s") -> float:
-    """STEP 1 neutral: uniform 10.0s default; no legacy mode/act duration lock."""
+    """Scene duration by explicit mode.
+
+    flat_10s (default, backward compatible) and any unknown mode return a
+    uniform 10.0s. flat_5s returns 5.0s. dynamic gives longer late-act
+    scenes (15/20/20/30/30s) so dialogue depth and voice separation are
+    not capped by the 28-word micro-scene ceiling; the dialogue word cap
+    scales with duration via WPS in the act prompt.
+    """
+    mode = str(duration_mode or "flat_10s").strip().lower()
+    if mode == "flat_5s":
+        return 5.0
+    if mode == "dynamic":
+        return {1: 15.0, 2: 20.0, 3: 20.0, 4: 30.0, 5: 30.0}.get(int(act or 1), 20.0)
     return 10.0
 
 class ProjectNarrativeContext(BaseModel):
@@ -3854,7 +3866,7 @@ Return a strictly valid JSON object matching this schema:
                 rag_aesthetic_directives = rag_aesthetic_directives or cat_entry.get("aesthetic_directives", "")
 
         rag_style_family = get_style_family(rag_style_code or "")
-        duration_tier = "5s_max14" if scene_duration <= 5.0 else "10s_max28"
+        duration_tier = f"{int(scene_duration)}s_max{max_words}"
         rag_scene_beat = f"{act_title}: {act_goal} {key_beat}".strip() or f"Act {act_number}"
 
         technique_slugs = _resolve_technique_slugs(project_context, kwargs.get("cinematic_techniques"))

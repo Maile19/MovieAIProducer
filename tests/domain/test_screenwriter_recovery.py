@@ -292,6 +292,56 @@ def test_complete_screenplay_passes_completeness_gate():
     assert result["score_cap"] == 100
 
 
+def test_dynamic_duration_mapping_scales_dialogue():
+    from backend.app.domain.screenwriter import _determine_scene_duration
+
+    assert _determine_scene_duration(1) == 10.0
+    assert _determine_scene_duration(1, "flat_5s") == 5.0
+    assert _determine_scene_duration(1, "dynamic") == 15.0
+    assert _determine_scene_duration(2, "dynamic") == 20.0
+    assert _determine_scene_duration(4, "dynamic") == 30.0
+    assert _determine_scene_duration(3, "unknown-mode") == 10.0
+
+
+def test_evidence_packet_contains_full_beats_dialogue_and_payoff_state():
+    from backend.app.domain.screenplay_evaluation import build_evidence_packet
+
+    treatment = _rich_treatment(with_beats=True)
+    beats = [SceneBeat(**b) for b in _beats()]
+    scenes = [
+        {
+            "scene_number": 1,
+            "act_number": 1,
+            "slugline": "INT. PLACE 1 - DAY",
+            "narrative_goal": "Hero locks the brass key anchor motif into the console",
+            "dialogue": "Full attributed line one with subtext and pressure in it.",
+            "speaking_character": "Hero",
+            "scene_metadata": {
+                "plant_phrases": ["brass key"],
+                "payoff_targets": [{"payoff_action": "turns the key"}],
+                "retention_mechanisms": ["tension_compression"],
+            },
+        }
+    ]
+    packet = build_evidence_packet(
+        treatment,
+        scenes,
+        beats=beats,
+        completeness={"status": "COMPLETE", "present_scenes": 1, "required_scenes": 12},
+    )
+    # Full beat fields, not one-line summaries.
+    assert "conflict: Opposition force 1" in packet
+    assert "obstacle: Concrete obstacle 1" in packet
+    assert "reveals: Fresh information 1" in packet
+    # Speaker-attributed full dialogue.
+    assert "SPEAKER: Hero" in packet
+    assert "Full attributed line one with subtext" in packet
+    # Payoff/continuity state.
+    assert "CONTINUITY & PAYOFF STATE" in packet
+    assert "brass key" in packet
+    assert "Beat decisions carried forward" in packet
+
+
 def test_effective_api_key_prefers_dedicated_llm_key():
     # Regression (2026-12-16): a stale OPENAI_API_KEY shadowed the valid
     # dedicated LLM_API_KEY and every 9Router call failed HTTP 401.

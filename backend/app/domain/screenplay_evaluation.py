@@ -65,10 +65,12 @@ def build_evidence_packet(
     scenes: list[dict[str, Any]] | None,
     *,
     beats: list[SceneBeat] | None = None,
-    max_chars: int = 36000,
+    integrity: dict[str, Any] | None = None,
+    completeness: dict[str, Any] | None = None,
+    max_chars: int = 60000,
 ) -> str:
-    """Deterministic evidence packet: plans first, then every scene goal,
-    with dialogue sampled systematically when the film is long."""
+    """Deterministic evidence packet: plans, full beat fields per scene,
+    full speaker-attributed scenes, and payoff/continuity state."""
     t = treatment or {}
     scene_list = sorted(
         [s for s in (scenes or []) if isinstance(s, dict)],
@@ -90,15 +92,22 @@ def build_evidence_packet(
                 f"{act.get('act_title')} | goal: {act.get('dramatic_goal')} | beat: {act.get('key_beat')}"
             )
     if beats:
-        lines.append(f"Beat sheet: {len(beats)} planned scenes")
+        lines.append(f"Beat sheet: {len(beats)} planned scenes (full fields)")
         for beat in beats:
             lines.append(
-                f"Beat Sc{beat.scene_number} A{beat.act_number}: {beat.narrative_goal} "
-                f"[{beat.emotional_state_before} -> {beat.emotional_state_after}; decision: {beat.decision_or_reversal}]"
+                f"Beat Sc{beat.scene_number} A{beat.act_number} [{beat.slugline}]\n"
+                f"  goal: {beat.narrative_goal}\n"
+                f"  objective: {beat.dramatic_objective} | character: {beat.character_objective}\n"
+                f"  conflict: {beat.conflict} | obstacle: {beat.obstacle}\n"
+                f"  emotion: {beat.emotional_state_before} -> {beat.emotional_state_after}\n"
+                f"  reveals: {beat.information_revealed} | decision: {beat.decision_or_reversal}\n"
+                f"  setups: {beat.setup_references} | payoffs: {beat.payoff_references}\n"
+                f"  transition: {beat.transition_to_next_scene}"
             )
     lines.append(f"Generated scenes: {len(scene_list)}")
-    # Dialogue sampling: full dialogue for feature-scale films (<=60 scenes)
-    # so voice/subtext can actually be judged; systematic spread beyond that.
+    # Dialogue evidence: full speaker-attributed dialogue for feature-scale
+    # films (<=60 scenes) so voice/subtext can actually be judged;
+    # systematic spread beyond that.
     dialogue_numbers: set[int]
     if len(scene_list) <= 60:
         dialogue_numbers = {int(s.get('scene_number') or 0) for s in scene_list}
@@ -108,13 +117,50 @@ def build_evidence_packet(
         dialogue_numbers.add(int(scene_list[-1].get('scene_number') or 0))
     for sc in scene_list:
         number = int(sc.get("scene_number") or 0)
-        line = (
-            f"Sc{number} A{sc.get('act_number')}: {sc.get('slugline')} | "
-            f"{sc.get('speaking_character') or ''}: {sc.get('narrative_goal') or ''}"
+        meta = sc.get("scene_metadata") if isinstance(sc.get("scene_metadata"), dict) else {}
+        lines.append(
+            f"Sc{number} A{sc.get('act_number')}: {sc.get('slugline')}\n"
+            f"  SPEAKER: {sc.get('speaking_character') or meta.get('speaking_character') or '(unattributed)'}\n"
+            f"  GOAL: {sc.get('narrative_goal') or ''}"
         )
         if number in dialogue_numbers and str(sc.get("dialogue") or "").strip():
-            line += f" | DIALOGUE: {str(sc.get('dialogue'))[:420]}"
-        lines.append(line)
+            lines.append(f"  DIALOGUE: {str(sc.get('dialogue'))[:700]}")
+        plants = (meta or {}).get("plant_phrases") or []
+        payoffs = (meta or {}).get("payoff_targets") or []
+        mechanics = (meta or {}).get("retention_mechanisms") or sc.get("retention_mechanisms") or []
+        if plants or payoffs or mechanics:
+            lines.append(
+                f"  plants: {plants} | payoffs: {payoffs} | mechanics: {mechanics}"
+            )
+    # Continuity & payoff state (derived deterministically from the packet).
+    lines.append("=== CONTINUITY & PAYOFF STATE ===")
+    if completeness:
+        lines.append(
+            f"Completeness: {completeness.get('status')} "
+            f"({completeness.get('present_scenes')}/{completeness.get('required_scenes')} scenes)"
+        )
+    payoff_check = ((integrity or {}).get("checks") or {}).get("setup_payoff") or {}
+    unresolved = payoff_check.get("unresolved") or []
+    lines.append(f"Unresolved mandatory payoffs: {len(unresolved)}")
+    for item in unresolved[:10]:
+        lines.append(f"  - {item}")
+    referenced: list[str] = []
+    for sc in scene_list:
+        meta = sc.get("scene_metadata") if isinstance(sc.get("scene_metadata"), dict) else {}
+        for phrase in (meta or {}).get("plant_phrases") or []:
+            if str(phrase) not in referenced:
+                referenced.append(str(phrase))
+    if referenced:
+        lines.append(f"Plants referenced in scenes: {referenced[:12]}")
+    if beats:
+        decisions = [
+            f"Sc{b.scene_number}: {b.decision_or_reversal}"
+            for b in beats
+            if str(b.decision_or_reversal or "").strip()
+        ]
+        if decisions:
+            lines.append("Beat decisions carried forward:")
+            lines.extend(f"  - {d}" for d in decisions[-8:])
     text = "\n".join(lines)
     if len(text) > max_chars:
         text = text[:max_chars] + "\n[evidence truncated for judge context]"
@@ -204,7 +250,9 @@ async def evaluate_screenplay_independent(
         f"[EVALUATION RUBRIC]\n{criteria_lines}\n"
         + (f"{rubric_block}\n" if rubric_block else "")
         + f"[DETERMINISTIC INTEGRITY FINDINGS]\n{integrity}\n\n"
-        + build_evidence_packet(treatment, scenes, beats=beats)
+        + build_evidence_packet(
+            treatment, scenes, beats=beats, integrity=integrity, completeness=completeness
+        )
         + "\n\nReturn STRICT JSON matching this schema exactly:\n"
         + _judge_schema_example()
     )
