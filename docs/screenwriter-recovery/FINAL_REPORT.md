@@ -210,8 +210,38 @@ integrity 85 — within judge run variance; the stricter summary now
 criticises stacked climaxes and late re-twists instead. The 95-100 bar
 remains unmet for the packet-depth and channel reasons above.
 
+### Dynamic-duration run with expanded judge packet (2026-12-16 later still)
+
+Judge packet expanded to full beat fields per scene, full
+speaker-attributed dialogue (700 chars/scene), and an explicit
+continuity/payoff-state section. Duration mode `dynamic` made real
+(Act 1-4 scenes at 15/20/20/30s, dialogue cap scales via WPS).
+Batch-write regeneration of the recovery project in dynamic mode
+(treatment+beats regenerated, acts on muse), then independent
+evaluation through the endpoint:
+
+- 50/50 scenes COMPLETE, durations verified in DB (15s x12, 20s x26,
+  30s x12), 100 shots, integrity 98, zero critical violations.
+- Judge six dimensions: story 50, character 36, conflict 40,
+  dialogue 22, cinematic 30, originality 33. Weighted/effective: 36.
+- Bar 95: NOT crossed. Dynamic duration did not raise the ceiling
+  (flat-10s run: 41/39; dynamic: 36, within judge variance).
+- Measured ceiling/blocker: the scene schema itself — one
+  speaking_character and one dialogue string per scene. Every scene is
+  therefore a single-speaker monologue; counter-speakers (Sarah,
+  antagonist) never speak, exchanges and subtext volleys cannot exist,
+  and goals narrate rather than stage action. Dialogue (22) and
+  cinematic (30) are capped by this schema, not by duration or packet
+  depth. Crossing 95 requires a multi-line dialogue schema
+  (speaker-attributed line list per scene, distributed across shots)
+  plus staged-action fields — a generator/persistence change, not a
+  scoring change. Evidence: production-dynamic-report.json.
+
 ## 14. Remaining defects
 
+- Scene schema allows one speaker and one dialogue line per scene
+  (monologue ceiling measured above; multi-line dialogue is the next
+  architectural step toward the 95-100 bar).
 - gc/* pro channels quota-limited at probe time (env-restorable).
 - ds/* paid channels insufficient balance.
 - Pre-existing ffmpeg chaining test failures (out of scope).

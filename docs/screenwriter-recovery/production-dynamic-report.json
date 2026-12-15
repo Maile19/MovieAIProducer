@@ -1,0 +1,33 @@
+{
+  "project_id": "cc1a1a69-7c41-49f0-af6b-84cec7b0a2c1",
+  "duration_mode": "dynamic",
+  "elapsed_seconds": 706.5,
+  "evaluation_status": "evaluated",
+  "dimensions": {
+    "story_structure": 50,
+    "character_psychology": 36,
+    "dramatic_conflict": 40,
+    "dialogue_quality": 22,
+    "cinematic_storytelling": 30,
+    "originality_emotional_impact": 33
+  },
+  "weighted_score_uncapped": 36,
+  "effective_score": 36,
+  "completeness": {
+    "complete": true,
+    "status": "COMPLETE",
+    "required_scenes": 50,
+    "present_scenes": 50,
+    "missing_acts": [],
+    "missing_scenes": [],
+    "missing_scenes_count": 0,
+    "numbering_gaps": [],
+    "payoff_violations": [],
+    "missing_beats": [],
+    "final_act_present": true,
+    "score_cap": 100
+  },
+  "integrity_overall": 98,
+  "integrity_critical": [],
+  "judge_summary": "The screenplay has a legible four-act spine with attributable beats (inciting directive Scene 6, midpoint prison reveal Scene 24, mentor twist Scene 36, climax Scene 44) but the Act 3/4 hinge is unmotivated, the midpoint decision is abandoned, and the declared watch payoff is self-contradictory across Scenes 42, 44, and 48. Its craft-level execution is the decisive weakness: all 50 scenes are single-speaker monologues that narrate their own goals and subtext, Sarah and the antagonist never speak for themselves, and no scene contains staged action, so the strong symbolic ideas (stopped watch, red-tape manual, eclipse) are stated rather than dramatized."
+}
