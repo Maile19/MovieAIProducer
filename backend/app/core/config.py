@@ -155,7 +155,10 @@ class Settings(BaseSettings):
     # SCREENWRITER_MODEL_TREATMENT / _ACT / _SCENE / _DIALOGUE /
     # _CONTINUITY / _JUDGE. No silent downgrade: failures raise with the
     # requested phase+model recorded in the error and provenance log.
-    screenwriter_model_treatment: str = "muse"
+    # Treatment runs on geminis: the single treatment+50-beats response
+    # times out on muse even at 600s (measured twice); geminis completes
+    # it in seconds. Act/scene chunks stay on muse (verified per-chunk).
+    screenwriter_model_treatment: str = "geminis"
     screenwriter_model_act: str = "muse"
     screenwriter_model_scene: str = "muse"
     screenwriter_model_dialogue: str = "muse"
