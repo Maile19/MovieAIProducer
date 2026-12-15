@@ -95,6 +95,7 @@ export default function MasterBlueprintsPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [listPage, setListPage] = useState(0);
+  const [selectedDetail, setSelectedDetail] = useState<ScreenwriterBlueprint | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const LIST_PAGE_SIZE = 25;
 
@@ -139,16 +140,12 @@ export default function MasterBlueprintsPage() {
   );
 
   const selectedBlueprint = useMemo(
-    () => blueprints.find((bp) => bp.id === selectedId) || null,
-    [blueprints, selectedId]
+    () => blueprints.find((bp) => bp.id === selectedId) || selectedDetail,
+    [blueprints, selectedId, selectedDetail]
   );
 
-  const totalPages = Math.max(1, Math.ceil(blueprints.length / LIST_PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(total / LIST_PAGE_SIZE));
   const safeListPage = Math.min(listPage, totalPages - 1);
-  const pagedBlueprints = blueprints.slice(
-    safeListPage * LIST_PAGE_SIZE,
-    (safeListPage + 1) * LIST_PAGE_SIZE
-  );
 
   const activeBlueprint = useMemo(
     () => blueprints.find((bp) => bp.is_active) || null,
@@ -169,32 +166,25 @@ export default function MasterBlueprintsPage() {
     setDraftContentJson(JSON.stringify(rest, null, 2));
     setDraftSrtText(srtRefsToText(bp.evaluation_srt_refs));
     setDraftUpdatedAt(bp.updated_at || null);
+    setSelectedDetail(bp);
   }, []);
 
   const loadBlueprints = useCallback(
-    async (preferId?: string | null) => {
+    async (preferId?: string | null, pageOverride?: number) => {
       if (!isAuthenticated) return;
       setIsLoading(true);
       setLoadError(null);
+      const page = pageOverride ?? listPage;
       try {
-        // Fetch every page (backend caps limit at 100) so rows beyond the
-        // first page stay reachable; display is paged client-side below.
-        const first = await api.screenwriterBlueprints.list({
-          limit: 100,
+        const res = await api.screenwriterBlueprints.list({
+          limit: LIST_PAGE_SIZE,
+          offset: page * LIST_PAGE_SIZE,
           include_content: true,
         });
-        let rows = first.data || [];
-        const totalRows = first.pagination?.total ?? rows.length;
-        for (let offset = 100; offset < totalRows; offset += 100) {
-          const next = await api.screenwriterBlueprints.list({
-            limit: 100,
-            offset,
-            include_content: true,
-          });
-          rows = [...rows, ...(next.data || [])];
-        }
+        const rows = res.data || [];
         setBlueprints(rows);
-        setTotal(first.pagination?.total ?? rows.length);
+        setTotal(res.pagination?.total ?? rows.length);
+        setListPage(page);
 
         const targetId =
           preferId ||
@@ -204,14 +194,24 @@ export default function MasterBlueprintsPage() {
           null;
         setSelectedId(targetId);
         const target = rows.find((r) => r.id === targetId);
-        if (target) loadDraftsFromBlueprint(target);
+        if (target) {
+          loadDraftsFromBlueprint(target);
+        } else if (targetId) {
+          // Selected row lives on another page: load it directly by id.
+          try {
+            const detail = await api.screenwriterBlueprints.get(targetId);
+            if (detail?.data) loadDraftsFromBlueprint(detail.data);
+          } catch {
+            // Keep previous editor content; list remains usable.
+          }
+        }
       } catch (err) {
         setLoadError(getErrorMessage(err, "Gagal memuat Master Blueprint."));
       } finally {
         setIsLoading(false);
       }
     },
-    [isAuthenticated, selectedId, loadDraftsFromBlueprint]
+    [isAuthenticated, selectedId, loadDraftsFromBlueprint, listPage]
   );
 
   useEffect(() => {
@@ -295,6 +295,36 @@ export default function MasterBlueprintsPage() {
       showNotification(msg, "error");
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const handleRecordEvaluation = async () => {
+    if (!selectedBlueprint) return;
+    const refs = textToSrtRefs(draftSrtText);
+    if (!refs.length) {
+      setSaveError("Tambahkan minimal satu rujukan .srt sebelum mencatat evaluasi.");
+      return;
+    }
+    const bad = refs.find((r) => !r.path.toLowerCase().endsWith(".srt"));
+    if (bad) {
+      setSaveError(`Rujukan SRT tidak valid (harus .srt): ${bad.path}`);
+      return;
+    }
+    setSaveError(null);
+    try {
+      const res = await api.screenwriterBlueprints.recordEvaluation(selectedBlueprint.id, {
+        srt_refs: refs,
+        readiness_status: draftReadiness,
+        note: "Recorded from Master Blueprint UI",
+      });
+      const suggestion = res.evaluation?.readiness_suggestion;
+      showNotification(
+        `Evaluasi tercatat untuk "${res.data.name}" v${res.data.version}` +
+          (suggestion ? ` — saran kesiapan: ${suggestion}` : "")
+      );
+      await loadBlueprints(res.data.id);
+    } catch (err) {
+      setSaveError(getErrorMessage(err, "Gagal mencatat evaluasi SRT."));
     }
   };
 
@@ -592,7 +622,7 @@ export default function MasterBlueprintsPage() {
               </div>
             ) : (
               <div className="max-h-[70vh] overflow-y-auto divide-y divide-border/50">
-                {pagedBlueprints.map((bp) => {
+                {blueprints.map((bp) => {
                   const badge = readinessBadge(bp.readiness_status);
                   const isSelected = bp.id === selectedId;
                   return (
@@ -689,11 +719,11 @@ export default function MasterBlueprintsPage() {
                 })}
               </div>
             )}
-            {blueprints.length > LIST_PAGE_SIZE && (
+            {total > LIST_PAGE_SIZE && (
               <div className="flex items-center justify-between px-4 py-2 border-t border-border/60 text-[11px] font-mono text-obsidian-muted">
                 <button
                   type="button"
-                  onClick={() => setListPage((p) => Math.max(0, p - 1))}
+                  onClick={() => loadBlueprints(selectedId, Math.max(0, safeListPage - 1))}
                   disabled={safeListPage === 0}
                   className="px-2 py-1 rounded border border-border disabled:opacity-40"
                 >
@@ -704,7 +734,7 @@ export default function MasterBlueprintsPage() {
                 </span>
                 <button
                   type="button"
-                  onClick={() => setListPage((p) => Math.min(totalPages - 1, p + 1))}
+                  onClick={() => loadBlueprints(selectedId, Math.min(totalPages - 1, safeListPage + 1))}
                   disabled={safeListPage >= totalPages - 1}
                   className="px-2 py-1 rounded border border-border disabled:opacity-40"
                 >
@@ -888,6 +918,14 @@ export default function MasterBlueprintsPage() {
                       Satu rujukan per baris: <span className="font-mono">path.srt</span> atau{" "}
                       <span className="font-mono">path.srt | label</span>.
                     </p>
+                    <button
+                      type="button"
+                      onClick={handleRecordEvaluation}
+                      disabled={isSaving}
+                      className="px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary hover:text-amber-400 text-xs font-semibold transition-colors disabled:opacity-50"
+                    >
+                      Catat Evaluasi SRT (terapkan kesiapan saat ini)
+                    </button>
                   </div>
 
                   {saveError && (

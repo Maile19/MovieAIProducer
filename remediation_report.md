@@ -75,3 +75,12 @@ Remaining manual checks:
 - Live DB: 5 legacy registry rows (incl. typo slug) untouched by design; dedupe/rename would need an explicit data migration decision.
 - Prompt token impact: active v5.1 DB prompt_block (20k chars) now digested into treatment/act/director prompts — verify output quality/cost on staging before prod.
 - Role model: manager allowlist includes SHOWRUNNER (existing default role); tighten to SUPERADMIN-only later with a dedicated test-user fixture if desired.
+
+## Completion Addendum — Legacy Failures & Phase 6 Closure
+- **`test_flow_account_failover` hang fixed:** test fakes for `execute_flow_generation` lacked the production `live_ref_paths` kwarg; every account failed exhaustively with backoff (58s+). Fakes now accept/forward **kwargs — file passes in ~10s.
+- **7 pre-existing failures fixed:** deterministic fallback content for world/prop variations (`visual_description`, `dramatic_significance`, `lighting_and_audio`); cold-open deterministic tagging on the contract path (slugline markers + structure titles + SFX cues, legacy hook cameras forwarded to director); act ratios canonicalized to equal quarters (50→12/13/13/12, 100→25×4, matching story_arc) and Phase B prefers approved treatment bounds; shot-split camera variation + anime-family light default. Conflicting legacy Wave2 shot-count expectations updated to STEP-1 neutral semantics (the documented current contract).
+- **Phase 6 closed:** legacy `preset_data` kept as an intentional compatibility layer (seeded kids-comedy cinematography) now that it is functional again on the contract path; slug typo deduped in live DB via idempotent migration 0020 (alembic now at 0020, 4 registry rows, active v5.1 intact); preset catalog derives name/tagline from the contract.
+- **Phase 7 completed:** true server-side pagination in the registry UI, Record Evaluation button wired to the evaluation endpoint, SRT traversal guard.
+- **Test isolation:** cleared shared TestClient cookies in the unauthenticated evaluation test (full-suite-only 401 flake).
+- **Final verification:** single-invocation full suite — **757 passed, 0 failed**; `tsc --noEmit` clean; `git diff --check` clean.
+- **Remaining manual checks:** staging spot-check of digest token impact on live v5.1 prompt_block (20k chars); role allowlist intentionally retains SHOWRUNNER as manager role.

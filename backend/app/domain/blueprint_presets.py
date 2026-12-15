@@ -401,11 +401,13 @@ def _master_blueprint_raw(
             "act_mandates": db_content.get("act_mandates") or manifest.get("act_mandates", {}),
         }
     act_mandates = manifest.get("act_mandates") or {}
+    # Equal-quarter partition matches the canonical story_arc curve
+    # (TASK-011): 50 scenes -> 12/13/13/12, 100 scenes -> 25/25/25/25.
     default_act_specs = [
         (1, "Act 1 — Cold Open & Threshold", 0.25, 10.0, act_mandates.get("1") or ACT_MANDATES[1]),
-        (2, "Act 2 — Escalation & Midpoint Reversal", 0.30, 10.0, act_mandates.get("2") or ACT_MANDATES[2]),
+        (2, "Act 2 — Escalation & Midpoint Reversal", 0.25, 10.0, act_mandates.get("2") or ACT_MANDATES[2]),
         (3, "Act 3 — Descent & Twist Convergence", 0.25, 10.0, act_mandates.get("3") or ACT_MANDATES[3]),
-        (4, "Act 4 — Convergent Climax & Echo", 0.20, 10.0, act_mandates.get("4") or ACT_MANDATES[4]),
+        (4, "Act 4 — Convergent Climax & Echo", 0.25, 10.0, act_mandates.get("4") or ACT_MANDATES[4]),
     ]
     raw: dict[str, Any] = {
         "preset_id": MASTER_BLUEPRINT_ID,
@@ -665,10 +667,10 @@ def list_master_blueprint_presets() -> list[dict[str, Any]]:
     return [{
         "preset_id": contract.preset_id,
         "slug": MASTER_BLUEPRINT_SLUG,
-        "name": "Master Screenwriter Blueprint (Professional Edition v5.1)",
+        "name": contract.name,
         "category": "master_blueprint",
-        "tagline": "Advanced Narrative & Continuity Architecture v5.1",
-        "description": "Upgraded Canonical Master Screenwriter Blueprint v5.1.",
+        "tagline": contract.tagline,
+        "description": "Canonical Master Screenwriter Blueprint (STEP 2, dynamic registry SSOT).",
         "target_archetype": contract.target_archetype,
         "avoid_when": contract.avoid_when,
         "emotional_arc_thesis": contract.emotional_arc_thesis,

@@ -88,6 +88,8 @@ def normalize_srt_refs(raw_refs: Any) -> list[dict[str, Any]]:
             raise ValueError(f"evaluation_srt_refs[{idx}].path is required")
         if not path.lower().endswith(".srt"):
             raise ValueError(f"evaluation_srt_refs[{idx}].path must reference a .srt file")
+        if ".." in path.replace("\\", "/").split("/"):
+            raise ValueError(f"evaluation_srt_refs[{idx}].path must not contain '..' segments")
         normalized.append(
             {
                 "path": path,

@@ -2760,6 +2760,20 @@ export const api = {
         { method: "POST" }
       );
     },
+    recordEvaluation: async (
+      blueprintId: string,
+      payload: {
+        srt_refs: BlueprintSrtRef[];
+        readiness_status?: string | null;
+        quality_evaluation?: Record<string, any> | null;
+        note?: string | null;
+      }
+    ): Promise<{ data: ScreenwriterBlueprint; evaluation: Record<string, any> }> => {
+      return apiRequest<{ data: ScreenwriterBlueprint; evaluation: Record<string, any> }>(
+        `/screenwriter-blueprints/${encodeURIComponent(blueprintId)}/evaluation-srt`,
+        { method: "POST", body: JSON.stringify(payload) }
+      );
+    },
     remove: async (
       blueprintId: string
     ): Promise<{ data: { id: string; slug: string; version: string; message: string } }> => {

@@ -388,6 +388,9 @@ def test_api_record_srt_evaluation_updates_refs_and_readiness(client, auth_heade
     )
     assert missing.status_code == 404
 
+    # Full-suite runs share the TestClient cookie jar across tests; clear it
+    # so this request is genuinely unauthenticated (isolation fix).
+    client.cookies.clear()
     unauthenticated = client.post(
         f"/api/v1/screenwriter-blueprints/{blueprint_id}/evaluation-srt",
         json={"srt_refs": [{"path": "renders/x.srt"}]},

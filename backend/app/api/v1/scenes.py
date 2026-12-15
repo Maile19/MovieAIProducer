@@ -1242,7 +1242,11 @@ async def generate_blueprint_act(
     sw_rag_telemetry = list(act_result.get("rag_telemetry") or [])
 
     # Normalize scene targets & legacy cold-open tags before Polya Director batch shot planning
-    legacy_preset_data = (project.settings or {}).get("preset_data") if contract is None else None
+    # Legacy preset cinematography (raw_authentic_touch hook cameras) applies
+    # whenever the project carries preset_data, on both contract and legacy
+    # paths — gating on ``contract is None`` disabled it once the contract
+    # became always-resolved.
+    legacy_preset_data = (project.settings or {}).get("preset_data") if isinstance((project.settings or {}).get("preset_data"), dict) else None
     prepared_scenes: list[dict[str, Any]] = []
     for sc_info in scenes_data:
         s_num = sc_info["scene_number"]
@@ -1259,32 +1263,47 @@ async def generate_blueprint_act(
         slugline = sc_info.get("slugline") or f"SCENE {str(s_num).zfill(pad)} - INT. LOCATION - NIGHT"
         narrative_goal = sc_info.get("narrative_goal") or f"Act {payload.act_number} dramatic progression."
 
-        if cold_open_active and contract is None:
-            co_struct = (cold_open_cfg or {}).get("structure") or {}
-            s2_title = str((co_struct.get("scene_02") or {}).get("title") or "Escalating Kinetic Obstacle").strip()
-            if s_num == 1:
+        if cold_open_active:
+            # Deterministic cold-open tagging applies on both the contract and
+            # legacy paths (contract is now always resolved, so gating on
+            # ``contract is None`` silently disabled it).
+            _legacy_co = _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open)
+            _preset_co = (
+                (project.settings or {}).get("preset_data", {}).get("storyboard_defaults", {}).get("cold_open_30s")
+                if isinstance((project.settings or {}).get("preset_data"), dict)
+                else None
+            )
+            co_struct = (
+                (_preset_co or {}).get("structure")
+                or ((_legacy_co or {}).get("structure"))
+                or (cold_open_cfg or {}).get("structure")
+                or {}
+            )
+            _co_range = (cold_open_cfg or {}).get("scene_range") or [1, 3]
+            try:
+                _co_start, _co_end = int(_co_range[0]), int(_co_range[1])
+            except (TypeError, ValueError, IndexError):
+                _co_start, _co_end = 1, 3
+            _co_titles = [
+                str((co_struct.get("scene_01") or {}).get("title") or "In-Media-Res Shock Hook").strip(),
+                str((co_struct.get("scene_02") or {}).get("title") or "Escalating Kinetic Obstacle").strip(),
+                str((co_struct.get("scene_03") or {}).get("title") or "Peak Climax Preview").strip(),
+            ]
+            if _co_start <= s_num <= _co_end:
                 if "COLD OPEN" not in slugline:
-                    slugline = f"{slugline} (COLD OPEN 0-10S)"
-                if "In-Media-Res Shock Hook" not in narrative_goal:
-                    narrative_goal = f"In-Media-Res Shock Hook + Hero Prop Reveal: {narrative_goal}"
-            elif s_num == 2:
-                if "COLD OPEN" not in slugline:
-                    slugline = f"{slugline} (COLD OPEN 10-20S)"
-                if s2_title.lower() not in narrative_goal.lower():
-                    narrative_goal = f"{s2_title} + Main Threat/Rival: {narrative_goal}"
-            elif s_num == 3:
-                if "COLD OPEN" not in slugline:
-                    slugline = f"{slugline} (COLD OPEN 20-30S)"
-                if "Peak Climax Preview" not in narrative_goal:
-                    narrative_goal = f"Peak Climax Preview + Time-Cut Transition to Scene 04: {narrative_goal}"
-            elif s_num == 4:
+                    slugline = f"{slugline} (COLD OPEN)"
+                _pos = s_num - _co_start
+                _title = _co_titles[_pos] if 0 <= _pos < len(_co_titles) else "Cold Open Escalation"
+                if _title.lower() not in narrative_goal.lower():
+                    narrative_goal = f"{_title}: {narrative_goal}"
+            elif s_num == _co_end + 1:
                 if "ORDINARY WORLD BEGINS" not in slugline:
                     slugline = f"{slugline} (ACT I: ORDINARY WORLD BEGINS)"
                 if "Ordinary World" not in narrative_goal:
                     narrative_goal = f"Linear Narrative Setup (Act I: Ordinary World): {narrative_goal}"
 
         dlg_str = str(sc_info.get("dialogue") or "")
-        if cold_open_active and contract is None and s_num in (1, 2, 3) and not dlg_str.strip():
+        if cold_open_active and _co_start <= s_num <= _co_end and not dlg_str.strip():
             dlg_str, _ = _build_cold_open_shot_cue(
                 scene_num=s_num,
                 shot_idx=0,

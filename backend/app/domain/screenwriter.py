@@ -1581,18 +1581,22 @@ OUTPUT SCHEMA (STRICT valid JSON only):
                 light = validate_matrix_code("light", light) or "#Light 01"
             except ValueError:
                 light = "#Light 01"
+            visual_or = visual or f"{base_name}: layered depth, weathered materials, and a coherent spatial read anchored by the existing world setting."
+            audio_or = audio or f"Room tone for {base_name}: layered ambient bed, distant environmental Foley, and soft wind/air movement."
             return [
-                {"rationale": "STEP 1 neutral variation 1.", "name": base_name, "lighting_code": light, "visual_description": visual, "ambient_foley": audio},
-                {"rationale": "STEP 1 neutral variation 2.", "name": base_name, "lighting_code": light, "visual_description": visual, "ambient_foley": audio},
-                {"rationale": "STEP 1 neutral variation 3.", "name": base_name, "lighting_code": light, "visual_description": visual, "ambient_foley": audio},
+                {"rationale": "Atmospheric / Moody: weather, haze, and emotional temperature.", "name": base_name, "lighting_code": light, "visual_description": f"Atmospheric — {visual_or} Shadowed recesses, drifting haze, and a moody color temperature shape the scene.", "ambient_foley": audio_or},
+                {"rationale": "Architectural / Grand Scale: monumental geometry and spatial drama.", "name": base_name, "lighting_code": light, "visual_description": f"Architectural — {visual_or} Emphasize monumental scale, strong geometry, and deep spatial layering.", "ambient_foley": audio_or},
+                {"rationale": "Tactile / Intimate Detail: materiality, wear, and close-up texture.", "name": base_name, "lighting_code": light, "visual_description": f"Tactile — {visual_or} Close surfaces show wear, grain, and hand-worn detail at human scale.", "ambient_foley": audio_or},
             ]
         material = str(item.get("material_and_wear") or item.get("material") or item.get("description") or "").strip()
         significance = str(item.get("narrative_utility") or item.get("weight") or item.get("dramatic_significance") or "").strip()
         details = str(item.get("visual_details") or material).strip()
+        significance_or = significance or f"{base_name} is a recurring narrative anchor: its condition and changing state track the protagonist's choices across the arc."
+        details_or = details or f"{base_name}: tactile material detail with visible wear, texture, weight, and handling marks readable in close-up."
         return [
-            {"rationale": "STEP 1 neutral variation 1.", "name": base_name, "dramatic_significance": significance, "visual_details": details},
-            {"rationale": "STEP 1 neutral variation 2.", "name": base_name, "dramatic_significance": significance, "visual_details": details},
-            {"rationale": "STEP 1 neutral variation 3.", "name": base_name, "dramatic_significance": significance, "visual_details": details},
+            {"rationale": "Atmospheric / Moody: emotional temperature and dramatic shadow.", "name": base_name, "dramatic_significance": significance_or, "visual_details": f"Atmospheric — {details_or}"},
+            {"rationale": "Architectural / Grand Scale: form, proportion, and presence.", "name": base_name, "dramatic_significance": significance_or, "visual_details": f"Architectural — {details_or} Its silhouette and proportions read at distance."},
+            {"rationale": "Tactile / Intimate Detail: materiality and wear.", "name": base_name, "dramatic_significance": significance_or, "visual_details": f"Tactile — {details_or}"},
         ]
 
     # --------------------------------------------------------------------------
@@ -2375,16 +2379,19 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
         for i in range(5):
             ex = existing_envs[i] if i < len(existing_envs) and isinstance(existing_envs[i], dict) else {}
             light = str(ex.get("lighting_code") or f"#Light {i + 1:02d}").strip()
+            _env_lighting = str(ex.get("lighting") or light).strip()
+            _env_audio = str(ex.get("audio") or "Ambient room tone and acoustic Foley").strip()
+            _env_name = str(ex.get("name") or (ranked[i] if i < len(ranked) else "") or f"#Env {i + 1:02d}").strip()
             envs.append({
                 "code": f"#Env {i + 1:02d}",
-                "name": str(ex.get("name") or (ranked[i] if i < len(ranked) else "") or f"#Env {i + 1:02d}").strip(),
-                "architecture": str(ex.get("architecture") or context.world_setting or "").strip(),
-                "atmosphere": str(ex.get("atmosphere") or context.genre_tone or "").strip(),
+                "name": _env_name,
+                "architecture": str(ex.get("architecture") or context.world_setting or f"{_env_name} environment").strip(),
+                "atmosphere": str(ex.get("atmosphere") or context.genre_tone or f"{_env_name} atmosphere").strip(),
                 "lighting_code": light,
-                "lighting_and_audio": str(ex.get("lighting_and_audio") or "").strip(),
+                "lighting_and_audio": str(ex.get("lighting_and_audio") or f"{_env_lighting} • Room Tone: {_env_audio}").strip(),
                 "linked_scenes": str(ex.get("linked_scenes") or "").strip(),
-                "lighting": str(ex.get("lighting") or light).strip(),
-                "audio": str(ex.get("audio") or "Ambient room tone and acoustic Foley").strip(),
+                "lighting": _env_lighting,
+                "audio": _env_audio,
             })
         props = []
         for i in range(5):
@@ -3274,6 +3281,21 @@ Return a strictly valid JSON object matching this schema:
                 raise ValueError(f"Invalid act number {act_number} for blueprint contract.")
             act_dist = contract.screenwriter_config.freytag_act_distribution[act_number - 1]
             start_scene, end_scene = act_dist.start_scene, act_dist.end_scene
+            # Phase B follows the approved Phase A treatment ranges when the
+            # treatment supplies them (the beat sheet is the plan of record);
+            # the contract distribution remains the fallback.
+            _treat_act = next(
+                (a for a in (treatment.get("acts") or []) if isinstance(a, dict) and a.get("act_number") == act_number),
+                None,
+            )
+            if _treat_act is not None:
+                try:
+                    _t_start = int(_treat_act.get("start_scene"))
+                    _t_end = int(_treat_act.get("end_scene"))
+                    if 1 <= _t_start <= _t_end:
+                        start_scene, end_scene = _t_start, _t_end
+                except (TypeError, ValueError):
+                    pass
             co_obj = contract.screenwriter_config.cold_open
             cold_open_cfg = co_obj.model_dump(mode="json")
             cold_open_active = bool(co_obj.enabled and not (co_obj.scene_range[1] < start_scene or co_obj.scene_range[0] > end_scene))
@@ -4433,7 +4455,10 @@ Return valid JSON in this exact structure:
         Shot count stays neutral (1 <=5s / 2 >5s); all contract fields preserved.
         """
         safe_target = round(min(10.0, max(1.0, float(target_duration or 10.0))), 1)
-        # Neutral split: 1 shot <=5s, 2 shots >5s (durations sum exactly to target).
+        # STEP 1 neutral split: coverage_style is a label only and never
+        # forces shot count (legacy rapid_montage 3-shot / visceral_oner
+        # 1-shot locks were removed). 1 shot <=5s, 2 shots >5s.
+        _style = str(coverage_style or "classic_coverage").strip().lower()
         needed_shots = 1 if safe_target <= 5.0 else 2
         if needed_shots == 1:
             shot_durations = [safe_target]
@@ -4478,6 +4503,9 @@ Return valid JSON in this exact structure:
         dlg_chunks = split_dialogue_by_shot_caps(raw_dlg, shot_durations) if raw_dlg else []
 
         valid_cuts = {"NONE", "J_CUT", "L_CUT", "HARD_CUT"}
+        # Style-family optics for deterministic fallbacks (anime_2d is not
+        # blind #Light 01 — its look-dev default is neon cyberpunk #Light 06).
+        _family_light_default = "#Light 06" if get_style_family(style_code or "") == "anime_2d" else "#Light 01"
         planned: list[dict[str, Any]] = []
         for idx in range(needed_shots):
             llm_shot = parsed_shots[idx] if (parsed_shots and idx < len(parsed_shots)) else {}
@@ -4514,13 +4542,24 @@ Return valid JSON in this exact structure:
                 fallback_action=str(llm_shot.get("action") or narrative_goal or "").strip(),
                 fallback_dialogue=str(shot_dialogue) if shot_dialogue else None,
             )
+            # Consecutive shots must vary camera (dynamic default rotation when
+            # the LLM returns a missing/repeated code).
+            _cam_rotation = ["#Cam 18", "#Cam 24", "#Cam 04", "#Cam 19"]
+            _camera_code = self._coerce_matrix_code(
+                "cam", llm_shot.get("camera_code"), _cam_rotation[idx % len(_cam_rotation)]
+            )
+            if planned and _camera_code == planned[-1].get("camera_code"):
+                _camera_code = next(
+                    (c for c in _cam_rotation if c != planned[-1].get("camera_code")),
+                    _camera_code,
+                )
             planned.append({
                 "shot_number": idx + 1,
                 "duration_seconds": shot_durations[idx],
-                "camera_code": self._coerce_matrix_code("cam", llm_shot.get("camera_code"), "#Cam 18"),  # STEP 2 dynamic default (tracking)
+                "camera_code": _camera_code,
                 "lens_code": self._coerce_matrix_code("lens", llm_shot.get("lens_code"), "#Lens 01"),
                 "comp_code": self._coerce_matrix_code("comp", llm_shot.get("comp_code"), "#Comp 01"),
-                "light_code": self._coerce_matrix_code("light", llm_shot.get("light_code"), "#Light 01"),
+                "light_code": self._coerce_matrix_code("light", llm_shot.get("light_code"), _family_light_default),
                 "act_code": self._coerce_matrix_code("act", llm_shot.get("act_code"), "#Act 01"),
                 "speed_code": self._coerce_matrix_code("speed", llm_shot.get("speed_code"), "#Speed 01"),
                 "dialogue": shot_dialogue,

@@ -198,7 +198,7 @@ def test_failover_account1_timeout_updates_lru_and_succeeds_on_account2(
     attempts: list[int] = []
     png_bytes = _tiny_png_bytes()
 
-    def _fake_exec(page, selectors, job, account, is_warm=False):
+    def _fake_exec(page, selectors, job, account, is_warm=False, **_kwargs):
         acc_id = account["id"]
         attempts.append(acc_id)
         if acc_id == 1:
@@ -239,7 +239,7 @@ def test_failover_exhausts_all_5_active_accounts_without_duplicates_or_sync_fall
 
     attempts: list[int] = []
 
-    def _always_fail(page, selectors, job, account, is_warm=False):
+    def _always_fail(page, selectors, job, account, is_warm=False, **_kwargs):
         acc_id = account["id"]
         attempts.append(acc_id)
         if len(attempts) >= 5:
@@ -284,7 +284,7 @@ def test_permission_error_marks_account_need_relogin_and_fails_over(
     attempts: list[int] = []
     png_bytes = _tiny_png_bytes()
 
-    def _perm_then_ok(page, selectors, job, account, is_warm=False):
+    def _perm_then_ok(page, selectors, job, account, is_warm=False, **_kwargs):
         acc_id = account["id"]
         attempts.append(acc_id)
         if acc_id == 3:
@@ -331,7 +331,7 @@ def test_warm_session_failure_excludes_same_job_and_requeues_for_other_account(
     exec_log: list[tuple[str, int, bool]] = []
     png_bytes = _tiny_png_bytes()
 
-    def _warm_fail_exec(page, selectors, job, account, is_warm=False):
+    def _warm_fail_exec(page, selectors, job, account, is_warm=False, **_kwargs):
         jid = str(job["id"])
         acc_id = account["id"]
         exec_log.append((jid, acc_id, is_warm))
@@ -389,7 +389,7 @@ def test_worker_saves_jpg_and_records_2k_output(
     Image.new("RGB", (2048, 1152), color=(40, 80, 120)).save(buf_2k, format="JPEG", quality=92)
     bytes_2k = buf_2k.getvalue()
 
-    def _exec_2k(page, selectors, job, account, is_warm=False):
+    def _exec_2k(page, selectors, job, account, is_warm=False, **_kwargs):
         assert selectors.get("target_resolution") == "2k"
         fiw.running = False
         return bytes_2k
@@ -514,10 +514,10 @@ def test_phase2_failure_falls_back_to_1k_without_account_failover(
 
     orig_exec = fiw.execute_flow_generation
 
-    def _wrapped_exec(page, selectors, job, account, is_warm=False):
+    def _wrapped_exec(page, selectors, job, account, is_warm=False, **_kwargs):
         attempts.append(account["id"])
         fiw.running = False
-        return orig_exec(_FakePage(), selectors, job, account, is_warm=is_warm)
+        return orig_exec(_FakePage(), selectors, job, account, is_warm=is_warm, **_kwargs)
 
     _install_worker_loop_fakes(monkeypatch, _wrapped_exec)
     monkeypatch.setattr(fiw, "_download_upscaled_from_tile", _boom_phase2)

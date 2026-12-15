@@ -752,8 +752,10 @@ def test_wave2_api_polish_takes_dialogue_alternatives_autosplit_coverage_and_tre
         assert split_rapid.status_code == 200
         sr_data = split_rapid.json()["data"]
         assert sr_data["coverage_style"] == "rapid_montage"
-        assert sr_data["shots_count"] == 3
-        assert [s["duration_seconds"] for s in sr_data["shots"]] == [3.3, 3.3, 3.4]
+        # STEP 1 neutral split: coverage_style is a label only (legacy
+        # rapid_montage 3-shot lock removed); 10s -> 2 shots of 5.0s.
+        assert sr_data["shots_count"] == 2
+        assert [s["duration_seconds"] for s in sr_data["shots"]] == [5.0, 5.0]
         assert sr_data["shots"][0]["light_code"] == "#Light 06"  # anime_2d style optics, not blind #Light 01
         first_shot_id = sr_data["shots"][0]["id"]
 
@@ -763,8 +765,9 @@ def test_wave2_api_polish_takes_dialogue_alternatives_autosplit_coverage_and_tre
             headers=auth_headers,
         )
         assert split_oner.status_code == 200
-        assert split_oner.json()["data"]["shots_count"] == 1
-        assert split_oner.json()["data"]["shots"][0]["duration_seconds"] == 10.0
+        # STEP 1: visceral_oner no longer forces a single shot either.
+        assert split_oner.json()["data"]["shots_count"] == 2
+        assert split_oner.json()["data"]["shots"][0]["duration_seconds"] == 5.0
         assert split_oner.json()["data"]["shots"][0]["id"] == first_shot_id
 
     shot_put = client.put(
