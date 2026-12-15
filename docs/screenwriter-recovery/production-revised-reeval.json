@@ -1,0 +1,19 @@
+{
+  "project_id": "cc1a1a69-7c41-49f0-af6b-84cec7b0a2c1",
+  "packet_max_chars": 150000,
+  "elapsed_seconds": 94.7,
+  "evaluation_status": "evaluated",
+  "dimensions": {
+    "story_structure": 42,
+    "character_psychology": 38,
+    "dramatic_conflict": 45,
+    "dialogue_quality": 30,
+    "cinematic_storytelling": 45,
+    "originality_emotional_impact": 38
+  },
+  "weighted_score_uncapped": 40,
+  "effective_score": 40,
+  "completeness_status": "COMPLETE",
+  "integrity_overall": 100,
+  "judge_summary": "The script has a legible engine (a security chief turning his own lockdown fob against the company before eclipse totality) with real, if predictable, setup-payoff on the fob and heartbeat static, and a handful of genuinely filmable images (Sc6, Sc21, Sc30, Sc39). It is held back by an opposition that is an unnamed voice repeating one threat for thirty scenes, an eleven-scene climax that retries the same failed action, dialogue in which protagonist and antagonist share a single voice, and no resolution image to earn the sacrifice."
+}

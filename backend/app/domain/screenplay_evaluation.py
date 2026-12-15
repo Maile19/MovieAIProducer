@@ -67,7 +67,7 @@ def build_evidence_packet(
     beats: list[SceneBeat] | None = None,
     integrity: dict[str, Any] | None = None,
     completeness: dict[str, Any] | None = None,
-    max_chars: int = 60000,
+    max_chars: int = 150000,
 ) -> str:
     """Deterministic evidence packet: plans, full beat fields per scene,
     full speaker-attributed scenes, and payoff/continuity state."""

@@ -266,6 +266,29 @@ production API and re-judged with the expanded packet (852s):
   unpaid in-window; literal plant phrases leaking into spoken dialogue.
   Evidence: production-multiline-report.json.
 
+### Continuity-fix revision run + full-packet re-evaluation
+
+With state locks, clock registry, cross-act seam tail, staged
+narrative goals, and action_lines in force, the recovery project was
+regenerated (dynamic, multiline) and judged twice — first with the
+60k-char evidence cap, then re-evaluated unchanged with a 150k cap
+after measurement showed the packet truncated at 60,039 chars:
+
+- DB verification: 50/50 scenes multiline, 50/50 with action_lines,
+  durations 15/20/20/30s, COMPLETE, integrity 100, zero critical.
+- Judge, truncated packet: 42 (45/34/44/38/52/38).
+- Judge, full packet (same screenplay): 40 (42/38/45/30/45/38).
+- The packet cap was therefore NOT the ceiling. Judge substance notes:
+  unnamed antagonist voice repeating one threat, eleven-scene climax
+  retrying the same failed action, protagonist/antagonist sharing one
+  voice, no earned resolution image.
+- Measured ceiling across all runs with verified channels: 36-49.
+  Structural/deterministic targets are met (complete, beat-planned,
+  integrity 95-100, zero critical violations in every recovery run);
+  the 95-100 semantic bar remains unmet and now depends on generator
+  capability (gc pro quota / paid balance) rather than architecture.
+  Evidence: production-revised-report.json, production-revised-reeval.json.
+
 ## 14. Remaining defects
 
 - Scene schema allows one speaker and one dialogue line per scene

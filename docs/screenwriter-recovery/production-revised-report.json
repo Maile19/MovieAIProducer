@@ -1,0 +1,34 @@
+{
+  "project_id": "cc1a1a69-7c41-49f0-af6b-84cec7b0a2c1",
+  "duration_mode": "dynamic",
+  "dialogue_schema": "multi-line",
+  "elapsed_seconds": 772.7,
+  "evaluation_status": "evaluated",
+  "dimensions": {
+    "story_structure": 45,
+    "character_psychology": 34,
+    "dramatic_conflict": 44,
+    "dialogue_quality": 38,
+    "cinematic_storytelling": 52,
+    "originality_emotional_impact": 38
+  },
+  "weighted_score_uncapped": 42,
+  "effective_score": 42,
+  "completeness": {
+    "complete": true,
+    "status": "COMPLETE",
+    "required_scenes": 50,
+    "present_scenes": 50,
+    "missing_acts": [],
+    "missing_scenes": [],
+    "missing_scenes_count": 0,
+    "numbering_gaps": [],
+    "payoff_violations": [],
+    "missing_beats": [],
+    "final_act_present": true,
+    "score_cap": 100
+  },
+  "integrity_overall": 100,
+  "integrity_critical": [],
+  "judge_summary": "The packet proves only Scenes 1-3 as written text; those three scenes are visually competent and stage a real handler-versus-Marcus clash, but they repeat the same request/refusal beat and show Marcus already protective, undercutting the stated want-versus-need arc. Because the midpoint, crisis, climax, payoff scenes (45, 48) and ending are present only as duplicated boilerplate metadata, structure, transformation and emotional closure cannot be verified and are scored below 50 accordingly."
+}
