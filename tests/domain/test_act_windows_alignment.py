@@ -27,6 +27,20 @@ def _db_blueprint_with_specs(n: int):
     }
 
 
+def test_default_contract_50_windows_match_canonical_story_arc():
+    """Canonical production structure (PROMPTS.md Step 3 / UI_UX 4.2):
+    Act I 1-12, II-A 13-25, II-B 26-38, III/IV 39-50 at the flagship total."""
+    contract = resolve_blueprint_contract(total_scenes=50)
+    dist = contract.screenwriter_config.freytag_act_distribution
+    assert contract.screenwriter_config.structure_type == "4_act"
+    assert [(a.start_scene, a.end_scene) for a in dist] == [
+        (1, 12),
+        (13, 25),
+        (26, 38),
+        (39, 50),
+    ]
+
+
 def test_default_contract_is_4_act_and_structure_matches_distribution():
     contract = resolve_blueprint_contract(total_scenes=100)
     dist = contract.screenwriter_config.freytag_act_distribution
