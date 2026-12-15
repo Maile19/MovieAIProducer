@@ -44,12 +44,11 @@ TECHNIQUE_KEYS: tuple[str, ...] = tuple(
 _VIDEO_EXTENSIONS: tuple[str, ...] = (".pdf", ".txt", ".md", ".docx", ".mp4")
 
 # Additive usage map: which consumer may read each technique namespace.
-# Unknown techniques default to both consumers (no restriction).
+# Unknown techniques default to the chain compiler (no restriction).
 _TECHNIQUE_CONSUMERS: dict[str, list[str]] = {
-    "cold_open": ["screenwriter"],
     "continuous_flow": ["chain_compiler"],
 }
-_DEFAULT_TECHNIQUE_CONSUMERS: tuple[str, ...] = ("screenwriter", "chain_compiler")
+_DEFAULT_TECHNIQUE_CONSUMERS: tuple[str, ...] = ("chain_compiler",)
 
 VISUAL_STYLE_KEYS: tuple[str, ...] = tuple(
     f"style_{idx:02d}" for idx in range(1, len(STYLE_CATALOG) + 1)
@@ -125,8 +124,7 @@ def _build_visual_style_entries() -> list[dict[str, Any]]:
                 "description": description,
                 "fallback_directives": fallback,
                 "director_namespace": style["code"],
-                "screenwriter_namespace": style["code"],
-                "target_agents": ["screenwriter", "director"],
+                "target_agents": ["director"],
                 "kind": "visual_style",
                 "video_ingest": True,
                 "accepted_extensions": list(_VIDEO_EXTENSIONS),
@@ -154,8 +152,7 @@ def _build_special_genre_entries() -> list[dict[str, Any]]:
                     or ""
                 ).strip(),
                 "director_namespace": slug,
-                "screenwriter_namespace": slug,
-                "target_agents": ["screenwriter", "director"],
+                "target_agents": ["director"],
                 "kind": "special_genre",
                 "video_ingest": True,
                 "accepted_extensions": list(_VIDEO_EXTENSIONS),
@@ -183,8 +180,7 @@ def _build_technique_entries() -> list[dict[str, Any]]:
                     or ""
                 ).strip(),
                 "director_namespace": slug,
-                "screenwriter_namespace": slug,
-                "target_agents": ["screenwriter", "director"],
+                "target_agents": ["director"],
                 "kind": "cinematic_technique",
                 "consumers": list(_TECHNIQUE_CONSUMERS.get(slug, _DEFAULT_TECHNIQUE_CONSUMERS)),
                 "stackable": bool(tech.get("stackable", True)),

@@ -29,18 +29,19 @@ def _client(tmp_path: Path, monkeypatch) -> tuple[IsolatedTrainingStore, TestCli
 def test_technique_consumers_additive_and_namespaces_unchanged():
     cold = get_isolated_training_target("cold_open")
     flow = get_isolated_training_target("continuous_flow")
-    assert cold["consumers"] == ["screenwriter"]
+    assert cold["consumers"] == ["chain_compiler"]  # screenwriter consumer removed
     assert flow["consumers"] == ["chain_compiler"]
     assert cold["director_namespace"] == "cold_open"
     assert flow["director_namespace"] == "continuous_flow"
 
 
 def test_is_technique_usable_for_matrix():
-    assert is_technique_usable_for("cold_open", "screenwriter") is True
-    assert is_technique_usable_for("cold_open", "chain_compiler") is False
+    # Screenwriter consumer removed: cold_open now defaults to chain_compiler.
+    assert is_technique_usable_for("cold_open", "screenwriter") is False
+    assert is_technique_usable_for("cold_open", "chain_compiler") is True
     assert is_technique_usable_for("continuous_flow", "chain_compiler") is True
     assert is_technique_usable_for("continuous_flow", "screenwriter") is False
-    assert is_technique_usable_for("COLD_OPEN", "screenwriter") is True
+    assert is_technique_usable_for("COLD_OPEN", "chain_compiler") is True
     assert is_technique_usable_for("style_01", "anything") is True
     assert is_technique_usable_for("nope", "screenwriter") is False
     assert is_technique_usable_for("cold_open", "") is False

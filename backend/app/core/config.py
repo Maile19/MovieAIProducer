@@ -162,10 +162,8 @@ class Settings(BaseSettings):
     polia_rag_token: str = ""
     polia_rag_timeout_sec: float = 8.0
 
-    # Polia AI Screenwriter RAG Bridge (Local Port 8766)
-    screenwriter_rag_enabled: bool = True
-    screenwriter_rag_url: str = "http://127.0.0.1:8766"
-    screenwriter_rag_timeout: float = 8.0
+    # Screenwriter RAG bridge removed (2026-12-15): generation and isolated
+    # training no longer use a screenwriter trainer (formerly port 8766).
 
     @property
     def allowed_users_list(self) -> list[str]:

@@ -20,8 +20,6 @@ from backend.app.domain.screenwriter import (
     STYLE_TAXONOMY_FAMILIES,
     get_style_family,
 )
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
-
 logger = logging.getLogger(__name__)
 
 # Canonical YouTube Trend Archetypes (100% matched to studio-constants.ts & catalog.py)
@@ -232,11 +230,7 @@ class HermesNovaEngine:
     ) -> dict[str, Any]:
         """Generate exactly 10 high-CTR, style-aligned production title recommendations."""
         style_ctx = self._resolve_style_writing_context(target_style_code, target_style_desc)
-        rag_res = await ScreenwriterRAGClient.retrieve_structure_rules(
-            style_code=style_ctx["style_code"],
-            query=f"{category} {preset_name} {seed_premise}".strip(),
-            top_k=2,
-        )
+        rag_res: dict[str, Any] = {}  # Screenwriter RAG removed.
         sw_block = str(rag_res.get("prompt_block") or "").strip()
         sw_directives = rag_res.get("writing_directives") or {}
         resolved_family = rag_res.get("style_family") or style_ctx["style_family"]
@@ -323,14 +317,9 @@ class HermesNovaEngine:
         seed_premise: str = "",
         trend_keywords: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Generate exactly 10 style-grounded, dramatic premise synopses wired into Screenwriter RAG (8766)."""
+        """Generate exactly 10 style-grounded, dramatic premise synopses."""
         style_ctx = self._resolve_style_writing_context(target_style_code)
-        rag_res = await ScreenwriterRAGClient.retrieve_treatment_beats(
-            style_code=style_ctx["style_code"],
-            genre_tone=preset_name,
-            premise=f"{locked_title} {seed_premise}".strip(),
-            top_k=3,
-        )
+        rag_res: dict[str, Any] = {}  # Screenwriter RAG removed.
         sw_block = str(rag_res.get("prompt_block") or "").strip()
         sw_directives = rag_res.get("writing_directives") or {}
         resolved_family = rag_res.get("style_family") or style_ctx["style_family"]

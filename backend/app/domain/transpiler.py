@@ -29,8 +29,6 @@ from backend.app.domain.time_segments import (
     format_timestamp_tenths,
     normalize_time_segments,
 )
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
-
 # Providers whose prompt is a temporal sequence: only these receive explicit
 # [mm:ss-mm:ss] segment timestamps. Still-image engines (flux, sd35, comfyui)
 # keep a plain visual description built from the same segment actions.
@@ -883,23 +881,15 @@ class LivePromptTranspiler:
         scene_beat = ". ".join(beat_parts) or f"{style_code} {camera_code} {light_code} cinematic shot"
         resolved_rag_style = rag_style_code or style_code
 
-        rag_result, sw_result = await asyncio.gather(
-            DirectorRAGClient.retrieve(
-                scene_beat=scene_beat,
-                genre=genre,
-                style_code=resolved_rag_style,
-                engine=provider_target,
-                top_k=top_k,
-                technique_slugs=technique_slugs,
-            ),
-            ScreenwriterRAGClient.retrieve_scene_craft(
-                style_code=resolved_rag_style,
-                act_number=act_number,
-                narrative_goal=scene_beat,
-                top_k=2,
-                technique_slugs=technique_slugs,
-            ),
+        rag_result = await DirectorRAGClient.retrieve(
+            scene_beat=scene_beat,
+            genre=genre,
+            style_code=resolved_rag_style,
+            engine=provider_target,
+            top_k=top_k,
+            technique_slugs=technique_slugs,
         )
+        sw_result: dict[str, Any] = {}  # Screenwriter RAG removed.
         cues_text, rag_refs = DirectorRAGClient.format_transpile_cues(rag_result, max_shots=top_k)
 
         sw_directives = sw_result.get("writing_directives") or {}

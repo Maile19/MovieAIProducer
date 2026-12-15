@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from backend.app.domain.director_rag import DirectorRAGClient
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
+# ScreenwriterRAGClient deleted with the screenwriter RAG system.
 
 SEGS_10 = [
     {
@@ -129,13 +129,7 @@ def test_shot_update_replaces_time_segments(client: TestClient, auth_headers):
 
 def _mock_rag():
     mock_dir = {"director_context": "", "grammars": [], "shots": []}
-    mock_sw = {"writing_directives": {}, "items": [], "style_family": "photorealistic"}
-    return (
-        patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=mock_dir)),
-        patch.object(
-            ScreenwriterRAGClient, "retrieve_scene_craft", new=AsyncMock(return_value=mock_sw)
-        ),
-    )
+    return patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=mock_dir))
 
 
 def test_transpile_timecoded_scene_level_is_cumulative(client: TestClient, auth_headers):
@@ -165,8 +159,8 @@ def test_transpile_timecoded_scene_level_is_cumulative(client: TestClient, auth_
         headers=auth_headers,
     )
 
-    p_dir, p_sw = _mock_rag()
-    with p_dir, p_sw:
+    p_dir = _mock_rag()
+    with p_dir:
         resp = client.post(
             "/api/v1/transpile",
             json={
@@ -195,8 +189,8 @@ def test_transpile_default_single_block_ignores_stored_segments(client: TestClie
         json={"shot_number": 1, "duration_seconds": 10.0, "time_segments": SEGS_10},
         headers=auth_headers,
     )
-    p_dir, p_sw = _mock_rag()
-    with p_dir, p_sw:
+    p_dir = _mock_rag()
+    with p_dir:
         resp = client.post(
             "/api/v1/transpile",
             json={"provider_target": "veo", "project_id": project_id, "scene_id": scene_id},
@@ -215,8 +209,8 @@ def test_transpile_explicit_duration_and_shot(client: TestClient, auth_headers):
         json={"shot_number": 1, "duration_seconds": 5.0},
         headers=auth_headers,
     ).json()["data"]["id"]
-    p_dir, p_sw = _mock_rag()
-    with p_dir, p_sw:
+    p_dir = _mock_rag()
+    with p_dir:
         resp = client.post(
             "/api/v1/transpile",
             json={

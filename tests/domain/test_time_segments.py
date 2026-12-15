@@ -201,15 +201,9 @@ def test_transpile_with_rag_footer_once_per_prompt():
         "items": [{"subtext_visual_cue": "Knuckles whitening"}],
         "style_family": "photorealistic",
     }
-    with (
-        patch(
-            "backend.app.domain.transpiler.DirectorRAGClient.retrieve",
-            new=AsyncMock(return_value=mock_dir),
-        ),
-        patch(
-            "backend.app.domain.transpiler.ScreenwriterRAGClient.retrieve_scene_craft",
-            new=AsyncMock(return_value=mock_sw),
-        ),
+    with patch(
+        "backend.app.domain.transpiler.DirectorRAGClient.retrieve",
+        new=AsyncMock(return_value=mock_dir),
     ):
         res = asyncio.run(
             LivePromptTranspiler.transpile_with_rag(

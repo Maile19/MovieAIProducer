@@ -1,5 +1,6 @@
-"""Master Screenwriter Blueprint (STEP 2) preset registry.
-Single canonical blueprint owns dramaturgy; legacy five presets + heuristics stay removed (STEP 1)."""
+"""Blueprint contract resolver: contracts are built only from the
+user-selected dynamic blueprint (screenwriter_blueprints). Static
+blueprint content has been removed."""
 
 from __future__ import annotations
 
@@ -21,13 +22,7 @@ from backend.app.domain.catalog import (
 PresetIdType = str  # STEP 2: only MASTER_BLUEPRINT_ID is canonical; legacy IDs resolve to it.
 
 from backend.app.domain.master_screenwriter_blueprint import (  # noqa: E402
-    ACT_MANDATES,
-    COLD_OPEN_SEPARATION_RULE,
     MASTER_BLUEPRINT_ID,
-    MASTER_BLUEPRINT_NAME,
-    MASTER_BLUEPRINT_SLUG,
-    MASTER_BLUEPRINT_TAGLINE,
-    MASTER_BLUEPRINT_VERSION,
     build_retention_skeleton,
 )
 
@@ -163,7 +158,7 @@ class ScreenwriterConfig(BaseModel):
     rag_craft_filters: RAGCraftFilters = Field(default_factory=RAGCraftFilters)
     # STEP 2 — Master Screenwriter Blueprint pipeline fields (additive, backward-compatible)
     blueprint_id: str = MASTER_BLUEPRINT_ID
-    blueprint_version: str = MASTER_BLUEPRINT_VERSION
+    blueprint_version: str = ""
     theme_statement: str = ""
     want_vs_need: str = ""
     plant_and_payoff_map: list[dict[str, Any]] = Field(default_factory=list)
@@ -336,26 +331,8 @@ class BlueprintRuntimeContract(BaseModel):
     evaluation_srt_refs: list[dict[str, Any]] = Field(default_factory=list)
 
 
-# ==============================================================================
-# Canonical 5 Master Blueprint Presets (Grounded in Polya 8766 + 8765 KBs)
-# ==============================================================================
-
-# STEP 2: single canonical Master Screenwriter Blueprint. Legacy five presets stay removed.
-_RAW_MASTER_PRESETS: list[dict[str, Any]] = [
-    {
-        "preset_id": MASTER_BLUEPRINT_ID,
-        "slug": MASTER_BLUEPRINT_SLUG,
-        "name": MASTER_BLUEPRINT_NAME,
-        "category": "master_blueprint",
-        "tagline": MASTER_BLUEPRINT_TAGLINE,
-        "description": "Canonical dramaturgy core injected in STEP 2.",
-    }
-]
-
-MASTER_PRESETS_BY_ID: dict[str, dict[str, Any]] = {p["preset_id"]: p for p in _RAW_MASTER_PRESETS}
-MASTER_PRESETS_BY_SLUG: dict[str, dict[str, Any]] = {p["slug"]: p for p in _RAW_MASTER_PRESETS}
-# Alias-aware lookup: canonical underscore ID resolves the hyphen legacy slug too.
-MASTER_PRESETS_BY_SLUG[MASTER_BLUEPRINT_ID] = _RAW_MASTER_PRESETS[0]
+# Static preset registry removed: the dynamic selected blueprint is the
+# only blueprint source (no preset catalog, no legacy preset ids).
 
 
 
@@ -372,13 +349,12 @@ def _master_blueprint_raw(
     ``contract_raw`` overrides (cold_open, dialogue_calibration,
     transition_rules, act_specs, emotional_arc_thesis, tagline, ...).
     Structural defaults (director matrices, QC thresholds) stay static
-    unless overridden. Without ``db_blueprint`` the output is byte-identical
-    to the historical static blueprint.
+    unless overridden. ``db_blueprint`` is required (enforced by the
+    resolver); there is no static-blueprint output path.
     """
-    from backend.app.domain.master_screenwriter_blueprint import blueprint_manifest
 
     style = validate_matrix_code("style", project_style_code or "#Style 01") or "#Style 01"
-    manifest = blueprint_manifest()
+    manifest: dict[str, Any] = {}
     db_content: dict[str, Any] = {}
     if isinstance(db_blueprint, dict):
         raw_content = db_blueprint.get("content")
@@ -386,42 +362,46 @@ def _master_blueprint_raw(
     contract_raw: dict[str, Any] = {}
     if isinstance(db_content.get("contract_raw"), dict):
         contract_raw = dict(db_content["contract_raw"])
-    # Editable text layer: manifest rebuilt from DB content when supplied.
-    if db_content.get("prompt_block") or db_content.get("pillars"):
+    # Editable text layer: the manifest is built ONLY from the selected
+    # blueprint's content — no static backfill — so the selected blueprint
+    # is the sole quality source (resolver enforces db_blueprint presence).
+    _db_selected = isinstance(db_blueprint, dict)
+    if _db_selected:
         manifest = {
             "preset_id": MASTER_BLUEPRINT_ID,
-            "version": (db_blueprint or {}).get("version") or manifest.get("version"),
-            "slug": (db_blueprint or {}).get("slug") or manifest.get("slug"),
-            "name": (db_blueprint or {}).get("name") or manifest.get("name"),
-            "tagline": (db_blueprint or {}).get("tagline") or manifest.get("tagline"),
-            "pillars": db_content.get("pillars") or manifest.get("pillars", {}),
-            "quality_aspects": db_content.get("quality_aspects") or manifest.get("quality_aspects", []),
-            "quality_rubric": db_content.get("quality_rubric") or manifest.get("quality_rubric", {}),
-            "prompt_block": db_content.get("prompt_block") or manifest.get("prompt_block", ""),
-            "act_mandates": db_content.get("act_mandates") or manifest.get("act_mandates", {}),
+            "version": db_blueprint.get("version") or "",
+            "slug": db_blueprint.get("slug") or "",
+            "name": db_blueprint.get("name") or "",
+            "tagline": db_blueprint.get("tagline") or "",
+            "pillars": db_content.get("pillars") or {},
+            "quality_aspects": db_content.get("quality_aspects") or [],
+            "quality_rubric": db_content.get("quality_rubric") or {},
+            "prompt_block": db_content.get("prompt_block") or "",
+            "act_mandates": db_content.get("act_mandates") or {},
         }
     act_mandates = manifest.get("act_mandates") or {}
+
+    def _mandate(key: str) -> str:
+        # Selected blueprint is the sole source: missing mandate stays empty.
+        return act_mandates.get(key) or ""
     # Equal-quarter partition matches the canonical story_arc curve
     # (TASK-011): 50 scenes -> 12/13/13/12, 100 scenes -> 25/25/25/25.
     default_act_specs = [
-        (1, "Act 1 — Cold Open & Threshold", 0.25, 10.0, act_mandates.get("1") or ACT_MANDATES[1]),
-        (2, "Act 2 — Escalation & Midpoint Reversal", 0.25, 10.0, act_mandates.get("2") or ACT_MANDATES[2]),
-        (3, "Act 3 — Descent & Twist Convergence", 0.25, 10.0, act_mandates.get("3") or ACT_MANDATES[3]),
-        (4, "Act 4 — Convergent Climax & Echo", 0.25, 10.0, act_mandates.get("4") or ACT_MANDATES[4]),
+        (1, "Act 1 — Cold Open & Threshold", 0.25, 10.0, _mandate("1")),
+        (2, "Act 2 — Escalation & Midpoint Reversal", 0.25, 10.0, _mandate("2")),
+        (3, "Act 3 — Descent & Twist Convergence", 0.25, 10.0, _mandate("3")),
+        (4, "Act 4 — Convergent Climax & Echo", 0.25, 10.0, _mandate("4")),
     ]
     raw: dict[str, Any] = {
         "preset_id": MASTER_BLUEPRINT_ID,
-        "slug": (db_blueprint or {}).get("slug") or MASTER_BLUEPRINT_SLUG,
-        "name": (db_blueprint or {}).get("name") or MASTER_BLUEPRINT_NAME,
+        "slug": (db_blueprint or {}).get("slug") or "",
+        "name": (db_blueprint or {}).get("name") or "",
         "category": "master_blueprint",
-        "tagline": (db_blueprint or {}).get("tagline") or MASTER_BLUEPRINT_TAGLINE,
+        "tagline": (db_blueprint or {}).get("tagline") or "",
         "description": "Canonical Master Screenwriter Blueprint (STEP 2): cold open, plant-and-payoff, fair-play twist, micro-fluctuation, convergent climax.",
         "target_archetype": "Any genre/scale, including premise-driven epic warfare",
         "avoid_when": "",
-        "emotional_arc_thesis": (
-            "External conflict mirrors want vs need; planted anchors pay off as the protagonist's "
-            "active choice resolves the theme with a philosophical echo of the cold open."
-        ),
+        "emotional_arc_thesis": "",
         "kb_grounding": [MASTER_BLUEPRINT_ID],
         "aspect_ratio": "16:9",
         "act_specs": default_act_specs,
@@ -430,7 +410,7 @@ def _master_blueprint_raw(
             "enabled": True,
             "scene_range": (1, 3),
             "duration_seconds": 30.0,
-            "separation_rule": COLD_OPEN_SEPARATION_RULE,
+            "separation_rule": "",
         },
         "dialogue_calibration": {
             "spoken_dialogue_allowed": True,
@@ -439,11 +419,7 @@ def _master_blueprint_raw(
             "subtext_ratio": 0.7,
             "visual_to_dialogue_ratio": "65:35",
             "max_words_by_duration": {"5s": 14, "10s": 28},
-            "directives": [
-                "Fast sharp volleys; say one thing, mean another (subtext).",
-                "Dialogue triggers blocking/framing/angle/dynamic camera movement.",
-                "Register plants in plant_and_payoff_map; twists must be fair play.",
-            ],
+            "directives": [],
         },
         "retention_blocks": build_retention_skeleton(
             total_scenes,
@@ -457,9 +433,9 @@ def _master_blueprint_raw(
             "secondary_transition": "L_CUT",
             "j_cut_offset_sec": -1.2,
             "l_cut_offset_sec": 1.5,
-            "match_cut_policy": "Echo cold-open anchor image at climax payoff via match cut when the plant returns.",
+            "match_cut_policy": "",
             "dialogue_carry_over": True,
-            "recurring_motif_mandate": "Cold-open planted anchor recurs at midpoint, crisis, and climax payoff.",
+            "recurring_motif_mandate": "",
         },
         "director_matrix_defaults": {
             "default_style_code": style,
@@ -492,8 +468,6 @@ def _master_blueprint_raw(
             raw[key] = merged_section
         else:
             raw[key] = value
-    if isinstance(raw.get("cold_open"), dict) and "separation_rule" not in raw["cold_open"]:
-        raw["cold_open"]["separation_rule"] = COLD_OPEN_SEPARATION_RULE
     return raw
 
 
@@ -519,10 +493,14 @@ def resolve_blueprint_contract(
     Dynamic registry: when ``db_blueprint`` (a screenwriter_blueprints row
     payload with slug/version/name/tagline/content/evaluation_srt_refs/
     readiness_status/is_active) is supplied, its editable text drives the
-    manifest and its registry fields are copied onto the contract. Without
-    it, behavior is exactly the historical static resolution.
+    manifest and its registry fields are copied onto the contract. The
+    payload is required: without a selected blueprint this raises.
     """
-    from backend.app.domain.master_screenwriter_blueprint import QUALITY_ASPECTS
+    if not isinstance(db_blueprint, dict):
+        raise ValueError(
+            "resolve_blueprint_contract requires a selected blueprint "
+            "(db_blueprint payload); the static blueprint has been removed."
+        )
 
     raw = _master_blueprint_raw(total_scenes, project_style_code, db_blueprint=db_blueprint)
     safe_total = max(4, min(500, int(total_scenes or 50)))
@@ -606,19 +584,19 @@ def resolve_blueprint_contract(
         blueprint_id=MASTER_BLUEPRINT_ID,
         blueprint_version=(
             (db_blueprint or {}).get("version") if isinstance(db_blueprint, dict) else None
-        ) or MASTER_BLUEPRINT_VERSION,
-        theme_statement="External conflict mirrors want vs need; subtext carries the theme, never exposition.",
-        want_vs_need="Protagonist WANT (stated goal) vs NEED (unacknowledged truth) — resolved by active choice at climax.",
+        ) or "",
+        theme_statement="",
+        want_vs_need="",
         plant_and_payoff_map=[],
-        fair_play_twist_plan=f"Plan at least one fair-play twist: plant re-readable clues in Acts 1-{max(1, _num_acts - 2)}, converge in Act {max(1, _num_acts - 1)}, pay off by protagonist choice in Act {_num_acts}.",
-        micro_fluctuation_plan="Vary micro-rhythm every 2-4 scenes (tension / organic comedy-irony / intimacy / complication); honor retention block order.",
-        quality_aspects=list(manifest_qa) if manifest_qa else list(QUALITY_ASPECTS),
+        fair_play_twist_plan="",
+        micro_fluctuation_plan="",
+        quality_aspects=list(manifest_qa),
     )
     db_slug = (db_blueprint or {}).get("slug") if isinstance(db_blueprint, dict) else None
     db_version = (db_blueprint or {}).get("version") if isinstance(db_blueprint, dict) else None
     return BlueprintRuntimeContract(
         preset_id=MASTER_BLUEPRINT_ID,
-        preset_version=db_version or MASTER_BLUEPRINT_VERSION,
+        preset_version=db_version or "",
         name=raw["name"],
         tagline=raw["tagline"],
         target_archetype=raw["target_archetype"],
@@ -647,41 +625,12 @@ def resolve_blueprint_contract(
 
 
 
-def build_preset_db_payload(preset_id: str) -> dict[str, Any]:
-    """STEP 2 payload: canonical Master Screenwriter Blueprint (any legacy id maps here)."""
-    contract = resolve_blueprint_contract(preset_id=preset_id, total_scenes=50)
-    return {
-        "name": contract.name,
-        "slug": MASTER_BLUEPRINT_SLUG,
-        "category": "master_blueprint",
-        "description": contract.screenwriter_config.structure_type,
-        "is_system": True,
-        "preset_data": {
-            "blueprint_contract": contract.model_dump(mode="json"),
-            "project_defaults": {"aspect_ratio": "16:9", "target_style_code": contract.director_matrix_defaults.default_style_code, "format_type": "Master Screenwriter Blueprint (STEP 2)", "operational_stage": 1},
-            "bible_blueprint": {"style_parameters": {"master_style_code": contract.director_matrix_defaults.default_style_code, "aspect_ratio": "16:9"}, "world_rules": {"visual_non_verbal_mode": {"enabled": False, "spoken_dialogue_allowed": contract.screenwriter_config.dialogue_calibration.spoken_dialogue_allowed}}},
-            "storyboard_defaults": {"preset_id": contract.preset_id, "structure_type": contract.screenwriter_config.structure_type, "total_scenes": 50, "duration_mode": "flat_10s", "cold_open_30s": {"enabled": contract.screenwriter_config.cold_open.enabled, "mode": contract.screenwriter_config.cold_open.mode, "scene_range": list(contract.screenwriter_config.cold_open.scene_range), "duration_seconds": contract.screenwriter_config.cold_open.duration_seconds}, "pacing": {"shot_duration_min": contract.director_matrix_defaults.shot_split_policy.shot_duration_min_sec, "shot_duration_max": contract.director_matrix_defaults.shot_split_policy.shot_duration_max_sec, "pacing_profile": "master_blueprint"}},
-            "qc_gate_thresholds": contract.qc_thresholds.model_dump(mode="json"),
-        },
-    }
+# build_preset_db_payload removed: static preset payloads are gone; the
+# dynamic selected blueprint (screenwriter_blueprints) is the sole source.
 
 
 
 
 def list_master_blueprint_presets() -> list[dict[str, Any]]:
-    """STEP 2 catalog: the single canonical Master Screenwriter Blueprint entry."""
-    contract = resolve_blueprint_contract(total_scenes=50)
-    return [{
-        "preset_id": contract.preset_id,
-        "slug": MASTER_BLUEPRINT_SLUG,
-        "name": contract.name,
-        "category": "master_blueprint",
-        "tagline": contract.tagline,
-        "description": "Canonical Master Screenwriter Blueprint (STEP 2, dynamic registry SSOT).",
-        "target_archetype": contract.target_archetype,
-        "avoid_when": contract.avoid_when,
-        "emotional_arc_thesis": contract.emotional_arc_thesis,
-        "kb_grounding": [MASTER_BLUEPRINT_ID],
-        "aspect_ratio": "16:9",
-        "contract": contract.model_dump(mode="json"),
-    }]
+    """Static preset catalog removed: blueprints come only from the dynamic registry."""
+    return []

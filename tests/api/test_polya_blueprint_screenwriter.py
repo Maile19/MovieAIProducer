@@ -14,6 +14,30 @@ from backend.app.domain.screenwriter import (
     get_act_bounds,
     _determine_scene_duration,
 )
+from backend.app.domain.blueprint_presets import resolve_blueprint_contract
+
+
+def _contract():
+    return resolve_blueprint_contract(
+        total_scenes=50,
+        db_blueprint={
+            "id": "test-bp",
+            "slug": "master_screenwriter_blueprint",
+            "name": "Test Selected Blueprint",
+            "version": "6.1.0",
+            "tagline": "test",
+            "content": {
+                "pillars": {},
+                "quality_aspects": [],
+                "quality_rubric": {},
+                "prompt_block": "TEST SELECTED BLUEPRINT BLOCK",
+                "act_mandates": {"1": "m1", "2": "m2", "3": "m3", "4": "m4"},
+            },
+            "evaluation_srt_refs": [],
+            "readiness_status": "siap_pakai",
+            "is_active": True,
+        },
+    )
 
 
 def test_get_act_bounds_scaling():
@@ -88,6 +112,7 @@ def test_generate_master_treatment_with_cast_and_bible():
                 total_scenes=50,
                 characters=characters,
                 project_context=project_ctx,
+                blueprint_contract=_contract(),
             )
 
     result = asyncio.run(run())
@@ -105,41 +130,30 @@ def test_generate_master_treatment_with_cast_and_bible():
 
 
 def test_generate_act_scenes_chunking_and_intra_act_handover():
-    """Verify intra-act sub-chunking (>18 scenes) passes last 3 scenes as context to next chunk."""
+    """Verify intra-act sub-chunking (>6 scenes) passes last 3 scenes as context to next chunk."""
     engine = PolyaScreenwriterEngine()
 
     characters = [{"name": "Arya Vance", "role": "Protagonist"}]
     messages_received = []
 
-    # Simulate generating Act 1 of a 100-scene project (Act 1 = scenes 1 to 25 -> Chunk 1: 1-18, Chunk 2: 19-25)
+    # Simulate generating Act 1 of a 100-scene project (Act 1 = scenes 1 to 25
+    # -> CHUNK_SIZE=6: 1-6, 7-12, 13-18, 19-24, 25)
     async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True) -> dict:
         messages_received.append(messages)
-        user_prompt = messages[1]["content"]
-        # Determine if this is chunk 1 or chunk 2 from prompt
-        if "Scene 1 to Scene 18" in user_prompt:
-            scenes = [
-                {
-                    "scene_number": i,
-                    "slugline": f"EXT. SECTOR {i} - NIGHT",
-                    "narrative_goal": f"Beat {i} progression",
-                    "primary_character": "Arya Vance",
-                    "dialogue": f"Lines for scene {i}.",
-                    "duration_seconds": 15.0,
-                }
-                for i in range(1, 19)
-            ]
-        else:
-            scenes = [
-                {
-                    "scene_number": i,
-                    "slugline": f"EXT. SECTOR {i} - DAWN",
-                    "narrative_goal": f"Beat {i} progression",
-                    "primary_character": "Arya Vance",
-                    "dialogue": f"Follow-up lines for scene {i}.",
-                    "duration_seconds": 15.0,
-                }
-                for i in range(19, 26)
-            ]
+        call_idx = len(messages_received) - 1
+        start = call_idx * 6 + 1
+        end = min(start + 5, 25)
+        scenes = [
+            {
+                "scene_number": i,
+                "slugline": f"EXT. SECTOR {i} - NIGHT",
+                "narrative_goal": f"Beat {i} progression",
+                "primary_character": "Arya Vance",
+                "dialogue": f"Lines for scene {i}.",
+                "duration_seconds": 15.0,
+            }
+            for i in range(start, end + 1)
+        ]
         return {
             "act_number": 1,
             "act_title": "Setup",
@@ -163,12 +177,12 @@ def test_generate_act_scenes_chunking_and_intra_act_handover():
     assert len(result["scenes"]) == 25
     assert result["scenes"][0]["scene_number"] == 1
     assert result["scenes"][-1]["scene_number"] == 25
-    # Two LLM calls were made due to chunking
-    assert len(messages_received) == 2
+    # Five LLM calls were made due to 6-scene chunking (25 scenes)
+    assert len(messages_received) == 5
     # Verify second chunk received intra-act handover of the preceding scenes
     second_prompt = messages_received[1][1]["content"]
     assert "Direct Narrative Handover from previous scenes" in second_prompt
-    assert "Scene 18" in second_prompt
+    assert "Scene 6" in second_prompt
 
 
 def test_json_clean_and_repair():
@@ -244,7 +258,7 @@ def test_blueprint_api_treatment_and_generate_act(client: TestClient, auth_heade
         "title": "Polya Screenplay Feature",
         "logline": "Detective Vane investigates a rogue intelligence.",
         "theme": "Free will in the machine age",
-        "dramatic_premise": "Vane uncovers a shadow AI network.",
+        "dramatic_premise": "Vane uncovers a shadow AI network. Cold open plants a brass anchor motif; want vs need subtext theme; fair-play twist clue revelation; comic irony intimacy complication release; active choice sacrifice payoff echo converges.",
         "total_scenes": 50,
         "acts": [
             {"act_number": 1, "act_title": "Setup", "start_scene": 1, "end_scene": 12, "dramatic_goal": "Discovery", "key_beat": "Inciting Incident"},
@@ -262,7 +276,7 @@ def test_blueprint_api_treatment_and_generate_act(client: TestClient, auth_heade
             {
                 "scene_number": i,
                 "slugline": f"INT. NEON HUB {i} - NIGHT",
-                "narrative_goal": f"Investigate node {i}",
+                "narrative_goal": f"Investigate node {i}; cold open plant anchor motif payoff echo, want need subtext theme, fair twist clue revelation, comic irony intimacy complication release, active choice sacrifice converges",
                 "primary_character": "Detective Vane",
                 "dialogue": f"Tracing signal {i} to the core.",
                 "duration_seconds": 15.0,
@@ -366,6 +380,7 @@ def test_strict_llm_mode_no_mock_fallback_on_failure():
                     project_title="Strict Test",
                     premise="Failure scenario",
                     total_scenes=50,
+                    blueprint_contract=_contract(),
                 )
             )
         err_msg = str(exc_info.value)
@@ -383,6 +398,7 @@ def test_strict_llm_mode_no_mock_fallback_on_failure():
                     total_scenes=50,
                     duration_mode="dynamic",
                     premise="Failure scenario",
+                    blueprint_contract=_contract(),
                 )
             )
         err_msg2 = str(exc_info2.value)

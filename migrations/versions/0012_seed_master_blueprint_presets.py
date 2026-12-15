@@ -10,8 +10,10 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
-from backend.app.domain.blueprint_presets import _RAW_MASTER_PRESETS
-from backend.app.infrastructure.database.blueprint_preset_seeder import seed_master_blueprint_presets_sync
+# Static preset data inlined for historical downgrade correctness; runtime
+# static blueprint/preset seeding has been removed (the dynamic selected
+# blueprint is the source of truth). Upgrade intentionally seeds nothing.
+_MASTER_PRESET_SLUGS = ["master-screenwriter-blueprint"]
 
 # revision identifiers, used by Alembic.
 revision: str = "0012_seed_master_blueprint_presets"
@@ -21,11 +23,8 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    bind = op.get_bind()
-    insp = sa.inspect(bind)
-    if "production_presets" not in insp.get_table_names():
-        return
-    seed_master_blueprint_presets_sync(bind)
+    # Historical seeding removed: no static preset row is inserted.
+    return
 
 
 def downgrade() -> None:
@@ -33,7 +32,7 @@ def downgrade() -> None:
     insp = sa.inspect(bind)
     if "production_presets" not in insp.get_table_names():
         return
-    slugs = [p["slug"] for p in _RAW_MASTER_PRESETS]
+    slugs = _MASTER_PRESET_SLUGS
     for slug in slugs:
         bind.execute(
             sa.text("DELETE FROM production_presets WHERE slug = :slug AND is_system = 1"),

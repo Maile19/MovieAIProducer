@@ -158,7 +158,27 @@ def test_cumulative_fallback_never_uses_dialogue_as_action():
 
 
 def _contract():
-    return resolve_blueprint_contract(preset_id="mythic_freytag_saga", total_scenes=50)
+    return resolve_blueprint_contract(
+        preset_id="mythic_freytag_saga",
+        total_scenes=50,
+        db_blueprint={
+            "id": "test-bp",
+            "slug": "master_screenwriter_blueprint",
+            "name": "Test Selected Blueprint",
+            "version": "6.1.0",
+            "tagline": "test",
+            "content": {
+                "pillars": {},
+                "quality_aspects": [],
+                "quality_rubric": {},
+                "prompt_block": "TEST SELECTED BLUEPRINT BLOCK",
+                "act_mandates": {"1": "m1", "2": "m2", "3": "m3", "4": "m4"},
+            },
+            "evaluation_srt_refs": [],
+            "readiness_status": "siap_pakai",
+            "is_active": True,
+        },
+    )
 
 
 def _lint_shot(**over):
@@ -207,14 +227,7 @@ def test_linter_wps_uses_dialogue_subwindow_duration():
 
 def test_screenwriter_fallback_action_is_not_dialogue():
     engine = PolyaScreenwriterEngine()
-    empty = {"prompt_block": "", "items": [], "shots": []}
-    with (
-        patch.object(engine, "_call_llm", new=AsyncMock(return_value=None)),
-        patch("backend.app.domain.screenwriter.ScreenwriterRAGClient.retrieve_scene_craft",
-              new=AsyncMock(return_value=empty)),
-        patch("backend.app.domain.screenwriter.DirectorRAGClient.retrieve",
-              new=AsyncMock(return_value=empty)),
-    ):
+    with patch.object(engine, "_call_llm", new=AsyncMock(return_value=None)):
         planned = asyncio.run(engine.plan_scene_shot_split(
             scene_number=7, slugline="INT. STUDIO - NIGHT",
             narrative_goal="Hero crosses the room and stops.",

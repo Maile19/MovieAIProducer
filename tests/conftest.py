@@ -87,6 +87,43 @@ def guard_test_db():
         with engine.connect() as seed_conn:
             seed_master_blueprint_presets_sync(seed_conn)
             seed_conn.commit()
+        # Dynamic source of truth: seed the selected test blueprint
+        # (static seeding removed; generation requires an active selection).
+        from backend.app.infrastructure.database.models.screenwriter_blueprint import (
+            ScreenwriterBlueprintModel,
+        )
+
+        _aspects = [
+            "cold_open_impact", "plant_and_payoff_integrity", "theme_duality_subtext",
+            "fair_play_twist", "micro_fluctuation", "climax_convergence",
+        ]
+        with Session(engine) as bp_session:
+            bp_session.add(
+                ScreenwriterBlueprintModel(
+                    id=uuid.uuid4(),
+                    slug="master_screenwriter_blueprint",
+                    name="Test Selected Blueprint V6.1",
+                    version="6.1.0",
+                    tagline="selected by user (test fixture)",
+                    description="Test selected blueprint fixture.",
+                    content={
+                        "pillars": {},
+                        "quality_aspects": _aspects,
+                        "quality_rubric": {a: f"rubric:{a}" for a in _aspects},
+                        "prompt_block": "TEST SELECTED BLUEPRINT BLOCK",
+                        "act_mandates": {str(i): f"mandate {i}" for i in range(1, 6)},
+                    },
+                    evaluation_srt_refs=[],
+                    readiness_status="sempurna",
+                    quality_evaluation={},
+                    is_active=True,
+                    is_system=False,
+                    sequence=1,
+                    created_at=datetime.now(timezone.utc),
+                    updated_at=datetime.now(timezone.utc),
+                )
+            )
+            bp_session.commit()
     except Exception as e:
         print(f"Warning: could not seed system preset in test db: {e}")
 

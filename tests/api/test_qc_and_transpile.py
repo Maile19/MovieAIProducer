@@ -2,7 +2,7 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from backend.app.domain.director_rag import DirectorRAGClient
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
+# ScreenwriterRAGClient deleted with the screenwriter RAG system.
 
 
 def test_real_qc_scene_audit_and_project_summary(client: TestClient, auth_headers: dict[str, str]):
@@ -202,10 +202,7 @@ def test_dual_rag_transpile_db_hydration_and_preview_dna(client: TestClient, aut
         "items": [{"title": "Harbor Stealth", "subtext_visual_cue": "Knuckles whitening around brass latch"}],
     }
 
-    with (
-        patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=mock_dir)) as m_dir,
-        patch.object(ScreenwriterRAGClient, "retrieve_scene_craft", new=AsyncMock(return_value=mock_sw)) as m_sw,
-    ):
+    with patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=mock_dir)) as m_dir:
         tr_resp = client.post(
             "/api/v1/transpile",
             json={
@@ -217,17 +214,16 @@ def test_dual_rag_transpile_db_hydration_and_preview_dna(client: TestClient, aut
             headers=auth_headers,
         )
         assert tr_resp.status_code == 200
-        assert m_dir.called and m_sw.called
+        assert m_dir.called
         tr_data = tr_resp.json()["data"]
         pos = tr_data["positive_prompt"]
         assert "Ren Sato" in pos
         assert "silver-rimmed glasses" in pos
         assert "Charcoal oilskin trench coat" in pos
-        assert "Lean silhouette tension before turn" in pos
         assert tr_data["metadata"]["audio_bridge"]["transition_type"] == "J_CUT"
         assert tr_data["metadata"]["audio_bridge"]["j_cut_offset_seconds"] == -1.4
         assert tr_data["metadata"]["continuity_sources"]["director_rag_hits"] == 1
-        assert tr_data["metadata"]["continuity_sources"]["screenwriter_rag_hits"] == 1
+        assert tr_data["metadata"]["continuity_sources"]["screenwriter_rag_hits"] == 0
         assert "google_flow" in tr_data["compiled_engines"]
         assert "kling" in tr_data["compiled_engines"]
         assert "seedance" in tr_data["compiled_engines"]

@@ -8,6 +8,7 @@ from backend.app.domain.director_rag import (
     normalize_style_code,
     resolve_style_filter,
 )
+from backend.app.domain.blueprint_presets import resolve_blueprint_contract
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine
 from backend.app.domain.transpiler import LivePromptTranspiler
 
@@ -110,9 +111,30 @@ async def test_director_rag_client_graceful_fallbacks():
 
 
 @pytest.mark.anyio
-async def test_screenwriter_rag_injection_and_polish_signature():
+async def test_screenwriter_prompts_exclude_rag_and_use_selected_blueprint():
     engine = PolyaScreenwriterEngine()
-    rag_payload = _mock_rag_payload()
+    # Director RAG must no longer be retrieved by screenwriter generation;
+    # the selected blueprint is the sole craft source.
+    contract = resolve_blueprint_contract(
+        total_scenes=50,
+        db_blueprint={
+            "id": "test-bp",
+            "slug": "master_screenwriter_blueprint",
+            "name": "Test Selected Blueprint",
+            "version": "6.1.0",
+            "tagline": "test",
+            "content": {
+                "pillars": {},
+                "quality_aspects": [],
+                "quality_rubric": {},
+                "prompt_block": "SELECTED BLUEPRINT MARKER",
+                "act_mandates": {"1": "m1", "2": "m2", "3": "m3", "4": "m4"},
+            },
+            "evaluation_srt_refs": [],
+            "readiness_status": "siap_pakai",
+            "is_active": True,
+        },
+    )
 
     treatment_llm_output = {
         "title": "Neon Shadow",
@@ -125,18 +147,16 @@ async def test_screenwriter_rag_injection_and_polish_signature():
         ],
     }
 
-    with (
-        patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=rag_payload)),
-        patch.object(engine, "_call_llm", new=AsyncMock(return_value=treatment_llm_output)) as mock_llm,
-    ):
+    with patch.object(engine, "_call_llm", new=AsyncMock(return_value=treatment_llm_output)) as mock_llm:
         await engine.generate_master_treatment(
             project_context={"title": "Neon Shadow", "genre_tone": "Cyberpunk", "synopsis": "Rain courier chase"},
             total_scenes=50,
+            blueprint_contract=contract,
         )
         sent_messages = mock_llm.call_args[0][0]
         user_prompt = sent_messages[1]["content"]
-        assert "Hold reverse angles across neon reflections before reveal" in user_prompt
-        assert "Measured 4.5s tracking tightening to 1.8s cuts" in user_prompt
+        assert "SELECTED BLUEPRINT MARKER" in user_prompt
+        assert "Hold reverse angles across neon reflections before reveal" not in user_prompt
 
     # Act scenes injection
     act_llm_output = {
@@ -152,10 +172,7 @@ async def test_screenwriter_rag_injection_and_polish_signature():
             for i in range(1, 13)
         ],
     }
-    with (
-        patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=rag_payload)),
-        patch.object(engine, "_call_llm", new=AsyncMock(return_value=act_llm_output)) as mock_act_llm,
-    ):
+    with patch.object(engine, "_call_llm", new=AsyncMock(return_value=act_llm_output)) as mock_act_llm:
         await engine.generate_act_scenes(
             act_number=1,
             total_scenes=50,
@@ -165,10 +182,12 @@ async def test_screenwriter_rag_injection_and_polish_signature():
                 "acts": [{"act_number": 1, "act_title": "Setup", "dramatic_goal": "Escape sector", "key_beat": "Drone ambush"}],
             },
             project_context={"genre_tone": "Cyberpunk"},
+            blueprint_contract=contract,
         )
         act_prompt = mock_act_llm.call_args[0][0][1]["content"]
-        assert "#Lens 05 -> #Lens 01" in act_prompt
-        assert "Rain ambience J-cut 1.2s prior to door breach" in act_prompt
+        assert "SELECTED BLUEPRINT MARKER" in act_prompt
+        assert "#Lens 05 -> #Lens 01" not in act_prompt
+        assert "Rain ambience J-cut 1.2s prior to door breach" not in act_prompt
 
     # polish_scene_director_cut calls _call_llm(messages, retry_on_parse_error=True)
     polish_llm_output = {
@@ -274,6 +293,26 @@ async def test_director_rag_sends_canonical_style_and_falls_back_when_style_empt
 async def test_screenwriter_and_transpiler_forward_style_code():
     engine = PolyaScreenwriterEngine()
     rag_payload = _mock_rag_payload()
+    contract = resolve_blueprint_contract(
+        total_scenes=40,
+        db_blueprint={
+            "id": "test-bp",
+            "slug": "master_screenwriter_blueprint",
+            "name": "Test Selected Blueprint",
+            "version": "6.1.0",
+            "tagline": "test",
+            "content": {
+                "pillars": {},
+                "quality_aspects": [],
+                "quality_rubric": {},
+                "prompt_block": "SELECTED BLUEPRINT MARKER",
+                "act_mandates": {"1": "m1", "2": "m2", "3": "m3", "4": "m4"},
+            },
+            "evaluation_srt_refs": [],
+            "readiness_status": "siap_pakai",
+            "is_active": True,
+        },
+    )
     with (
         patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=rag_payload)) as mock_retrieve,
         patch.object(engine, "_call_llm", new=AsyncMock(return_value={
@@ -287,8 +326,10 @@ async def test_screenwriter_and_transpiler_forward_style_code():
         await engine.generate_master_treatment(
             project_context={"title": "Mech Dawn", "genre_tone": "Action", "master_style_code": "#Style 01", "synopsis": "Desert mech clash"},
             total_scenes=40,
+            blueprint_contract=contract,
         )
-        assert mock_retrieve.call_args.kwargs.get("style_code") == "#Style 01"
+        # Screenwriter generation no longer retrieves Director RAG.
+        assert not mock_retrieve.called
 
     with patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value=rag_payload)) as mock_transpile_retrieve:
         await LivePromptTranspiler.transpile_with_rag(

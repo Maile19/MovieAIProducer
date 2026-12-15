@@ -238,14 +238,7 @@ async def test_transpiler_7layer_hydration_and_style_safety():
                 assert forbidden not in neg_low, f"{st}/{eng} leaked forbidden negative '{forbidden}'"
 
     # Verify transpile_with_rag includes flux and sd35 in compiled_engines
-    with (
-        patch("backend.app.domain.director_rag.DirectorRAGClient.retrieve", new_callable=AsyncMock, return_value={"director_context": "", "shots": [], "grammars": []}),
-        patch(
-            "backend.app.services.screenwriter_rag.ScreenwriterRAGClient.retrieve_scene_craft",
-            new_callable=AsyncMock,
-            return_value={"screenwriter_context": "", "crafts": []},
-        ),
-    ):
+    with patch("backend.app.domain.director_rag.DirectorRAGClient.retrieve", new_callable=AsyncMock, return_value={"director_context": "", "shots": [], "grammars": []}):
         rag_res = await LivePromptTranspiler.transpile_with_rag(
             provider_target="9router",
             style_code="#Style 13",
@@ -303,11 +296,6 @@ def test_previews_forward_sanitized_negative_prompt(client: TestClient, auth_hea
     with (
         patch("backend.app.api.v1.previews.get_image_provider", return_value=fake_provider),
         patch("backend.app.domain.director_rag.DirectorRAGClient.retrieve", new_callable=AsyncMock, return_value={"director_context": "", "shots": [], "grammars": []}),
-        patch(
-            "backend.app.services.screenwriter_rag.ScreenwriterRAGClient.retrieve_scene_craft",
-            new_callable=AsyncMock,
-            return_value={"screenwriter_context": "", "crafts": []},
-        ),
     ):
         prev_resp = client.post(
             f"/api/v1/shots/{shot_id}/generate-preview",

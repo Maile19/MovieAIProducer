@@ -231,7 +231,7 @@ def test_cold_open_treatment_and_act_scenes_generation(client: TestClient, auth_
         "title": "Bloop and Clack Comedy Episode 1",
         "logline": "Kids slapstick comedy.",
         "theme": "Fun and chaos",
-        "dramatic_premise": "Slapstick chaos ensues.",
+        "dramatic_premise": "Slapstick chaos ensues. Cold open plants a brass anchor motif; want vs need subtext theme; fair-play twist clue revelation; comic irony intimacy complication release; active choice sacrifice payoff echo converges.",
         "total_scenes": 50,
         "structure_type": "4_act",
         "acts": [
@@ -258,7 +258,7 @@ def test_cold_open_treatment_and_act_scenes_generation(client: TestClient, auth_
             {
                 "scene_number": i,
                 "slugline": f"INT. COMEDY LAB {i} - DAY",
-                "narrative_goal": f"Slapstick beat {i}",
+                "narrative_goal": f"Slapstick beat {i}: cold open plant anchor motif payoff echo, want need subtext theme, fair twist clue revelation, comic irony intimacy complication release, active choice sacrifice converges",
                 "primary_character": "Bloop",
                 "dialogue": "",
                 "duration_seconds": 10.0 if i <= 3 else 15.0,

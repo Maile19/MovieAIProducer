@@ -77,12 +77,8 @@ def test_rag_compiled_engines_still_no_timestamps_video_engines_have():
         "items": [],
         "style_family": "photorealistic",
     }
-    with (
-        patch("backend.app.domain.transpiler.DirectorRAGClient.retrieve",
-              new=AsyncMock(return_value=mock_dir)),
-        patch("backend.app.domain.transpiler.ScreenwriterRAGClient.retrieve_scene_craft",
-              new=AsyncMock(return_value=mock_sw)),
-    ):
+    with patch("backend.app.domain.transpiler.DirectorRAGClient.retrieve",
+              new=AsyncMock(return_value=mock_dir)):
         res = asyncio.run(
             LivePromptTranspiler.transpile_with_rag(
                 provider_target="veo",

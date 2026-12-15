@@ -4,10 +4,10 @@ Sumber falsafah: instruksi EKSEKUSI STEP 2 (Pembuka & Eskalasi Awal; Tema/Subtek
 Dualitas & Plant-and-Payoff; Struktur Berlapis/Fair Play Twist/Dialog Cepat;
 Comic Relief & Zona Fluktuasi Mikro; Klimaks Berkonvergensi & Resolusi Menggema).
 
-Modul ini adalah satu-satunya "otak" dramaturgi pasca-reset STEP 1. Tidak ada
-keyword heuristic, preset lama, atau default kaku di sini: seluruh aturan adalah
-directive teks + schema kualitas + generator retention blocks yang dibaca
-blueprint_presets.resolve_blueprint_contract() dan prompt engine screenwriter.
+Modul ini sekarang hanya berisi helper logika (digest opt-in, mekanik
+plant-and-payoff deterministik, token/dialogue helpers). Konten blueprint
+statis telah dihapus: source of truth adalah blueprint dinamis terpilih
+user di tabel screenwriter_blueprints (saat ini Screenwriter V.6.1).
 """
 
 from __future__ import annotations
@@ -17,106 +17,13 @@ import re
 from typing import Any, Literal
 
 MASTER_BLUEPRINT_ID = "master_screenwriter_blueprint"
-MASTER_BLUEPRINT_VERSION = "2.0.0"
-# Legacy alias retained ONLY for the production_presets table boundary
-# (its seeded row uses the hyphen slug). The canonical registry slug is
-# MASTER_BLUEPRINT_ID (underscore), matching normalize_slug() and all
-# live screenwriter_blueprints rows. Do not rename DB rows to this form.
-MASTER_BLUEPRINT_SLUG = "master-screenwriter-blueprint"
 CANONICAL_BLUEPRINT_SLUG = MASTER_BLUEPRINT_ID
-MASTER_BLUEPRINT_NAME = "Master Screenwriter Blueprint"
-MASTER_BLUEPRINT_TAGLINE = (
-    "Cold open berdaya tarik, plant-and-payoff, fair-play twist, "
-    "fluktuasi mikro anti-datar, klimaks berkonvergensi."
-)
 
-# --- Pilar 2.1: Pembuka & Eskalasi Awal -------------------------------------
-COLD_OPEN_SEPARATION_RULE = (
-    "Cold Open MUST open in-media-res at peak stakes with clear cause-effect and "
-    "plant a symbol/object/motif/initial conflict that WILL pay off emotionally and "
-    "thematically. Withhold climax resolution; linear progression resumes after the "
-    "cold-open range. When the premise demands epic scale (e.g. war between dragon "
-    "kingdoms and monsters), the cold open may stage that full-scale conflict."
-)
-COLD_OPEN_DIRECTIVES: tuple[str, ...] = (
-    "Scene 1: in-media-res shock hook at peak stakes (no ordinary-world throat clearing).",
-    "Plant ONE anchor in the cold open (symbol, object, motif, or initial conflict) and register its intended payoff.",
-    "Establish clear cause-effect: every cold-open beat must cause the next; no decorative montage.",
-    "Escalate across the cold-open range (hook -> threat/opponent -> peak preview), then cut to linear start.",
-    "Epic-scale premises may open on full-scale warfare/spectacle; intimate premises open on the sharpest intimate stakes.",
-)
-
-# --- Pilar 2.2: Tema, Subteks, Dualitas & Plant-and-Payoff -------------------
-THEME_DIRECTIVES: tuple[str, ...] = (
-    "Every external conflict must mirror an inner struggle: protagonist WANT vs NEED.",
-    "Dialogue carries subtext: say one thing, mean another; never state theme on the nose.",
-    "Duality: each major character embodies a tension (strength/flaw, public mask/private truth).",
-    "Every plant (object, line, motif, promise) MUST receive a payoff — emotional or thematic — never dangling.",
-    "Track plants/payoffs explicitly in treatment (plant_and_payoff_map) so STEP 3 can audit closure.",
-)
-
-# --- Pilar 2.3: Struktur Berlapis, Fair Play Twist & Dialog Cepat ------------
-STRUCTURE_DIRECTIVES: tuple[str, ...] = (
-    "Layered adaptive structure across scale and genre: acts escalate in stakes, intimacy, and irreversibility.",
-    "Fair-play twist: every revelation must be preceded by planted, re-readable clues; no deus ex machina.",
-    "Fast, sharp dialogue: short volleys, interruptions, overlapping beats; subtext over exposition.",
-    "Dialogue triggers cinematography: sharp exchanges imply blocking shifts, reframing, angle changes, and dynamic camera movement.",
-    "Each act ends on a value turn (+ to - or - to +) that raises the cost of the next act.",
-)
-
-# --- Pilar 2.4: Comic Relief & Zona Fluktuasi Mikro --------------------------
-MICRO_FLUCTUATION_DIRECTIVES: tuple[str, ...] = (
-    "Never let the middle sit flat: alternate micro-rhythm every 2-4 scenes among tension, organic comedy/irony, intimacy/emotion, and complication.",
-    "Comic relief must be organic (character-driven irony or situation), never a pasted gag track.",
-    "After every peak-tension beat, vary rhythm (release, intimacy, or complication) before the next escalation.",
-    "Retention blocks are sequenced directives, not timers: honor order and hook_type per block.",
-)
-
-# --- Pilar 2.5: Klimaks Berkonvergensi, Resolusi Menggema & Evaluasi 6 Aspek --
-CLIMAX_DIRECTIVES: tuple[str, ...] = (
-    "Climax converges ALL open threads: external conflict, inner want/need tension, planted anchors, and the central dramatic question.",
-    "Resolution is decided by the protagonist's ACTIVE choice — never accident or rescue by others.",
-    "When genre/premise fits, echo the cold open at peak scale (e.g. the epic war previewed in the opener is fought for real).",
-    "Close with emotional resolution plus philosophical echo: the final image reframes the opening image.",
-)
-
-QUALITY_ASPECTS: tuple[str, ...] = (
-    "cold_open_impact",        # 1 pembuka berdaya tarik & sebab-akibat jelas
-    "plant_and_payofftegrity", # placeholder — replaced below (kept for ordering safety)
-    "theme_duality_subtext",   # 3 tema/subteks/duality want-vs-need
-    "fair_play_twist",         # 4 twist adil dari petunjuk tertanam
-    "micro_fluctuation",       # 5 ritme mikro anti-datar + komedi organik
-    "climax_convergence",      # 6 klimaks berkonvergensi + resolusi menggema
-)
-# Fix typo above deterministically (single source of truth):
-QUALITY_ASPECTS = (
-    "cold_open_impact",
-    "plant_and_payoff_integrity",
-    "theme_duality_subtext",
-    "fair_play_twist",
-    "micro_fluctuation",
-    "climax_convergence",
-)
-
-PILLARS: dict[str, dict[str, Any]] = {
-    "cold_open_escalation": {
-        "directives": list(COLD_OPEN_DIRECTIVES),
-        "separation_rule": COLD_OPEN_SEPARATION_RULE,
-    },
-    "theme_subtext_duality_payoff": {"directives": list(THEME_DIRECTIVES)},
-    "layered_structure_fairplay_fastdialogue": {"directives": list(STRUCTURE_DIRECTIVES)},
-    "comic_relief_micro_fluctuation": {"directives": list(MICRO_FLUCTUATION_DIRECTIVES)},
-    "climax_convergence_echo_resolution": {"directives": list(CLIMAX_DIRECTIVES)},
-    "quality_evaluation_6_aspects": {"aspects": list(QUALITY_ASPECTS)},
-}
-
-MASTER_BLUEPRINT_PROMPT_BLOCK = """[MASTER SCREENWRITER BLUEPRINT — CORE DRAMATURGY (STEP 2)]
-1. COLD OPEN & EARLY ESCALATION: Open in-media-res at peak stakes with clear cause-effect. Plant one anchor (symbol/object/motif/initial conflict) destined to pay off. Escalate hook -> threat -> peak preview, then cut to linear start. Epic premises (e.g. war between dragon kingdoms and monsters) may open at full scale.
-2. THEME, SUBTEXT, DUALITY & PLANT-AND-PAYOFF: External conflict mirrors inner WANT vs NEED struggle. Dialogue says one thing, means another (subtext); never lecture the theme. Major characters embody duality. Every plant MUST pay off emotionally/thematically — register plants in treatment as plant_and_payoff_map entries {plant, payoff, payoff_scene}.
-3. LAYERED STRUCTURE, FAIR-PLAY TWIST & FAST DIALOGUE: Acts escalate stakes/intimacy/irreversibility; each act closes on a value turn. Twists are FAIR PLAY: clues planted earlier, re-readable in hindsight, zero deus ex machina. Dialogue is fast and sharp (short volleys, interruptions) and triggers blocking/framing/angle/dynamic camera movement.
-4. COMIC RELIEF & MICRO-FLUCTUATION ZONE (ANTI-FLAT): Vary micro-rhythm every 2-4 scenes among tension / organic comedy-irony / intimacy-emotion / complication. Comedy is character-driven, never pasted gags. Honor retention block order and hook types.
-5. CONVERGENT CLIMAX & ECHOING RESOLUTION: Climax converges every open thread (external conflict, want/need, planted anchors, central question) and is decided by the protagonist's ACTIVE choice. Echo the cold open at peak scale when genre/premise fits. End on emotional resolution + philosophical echo (final image reframes opening image).
-6. QUALITY (6 ASPECTS): cold_open_impact; plant_and_payoff_integrity; theme_duality_subtext; fair_play_twist; micro_fluctuation; climax_convergence."""
+# COLD_OPEN_SEPARATION_RULE removed: cold-open rules now come only from the
+# selected dynamic blueprint row.
+# Static blueprint content removed (2026-12-15): pillars, quality aspects,
+# rubric, and the prompt block now live only in the user-selected dynamic
+# blueprint row (screenwriter_blueprints).
 
 # Retention skeleton per act (order matters; scaled anchors computed at resolve-time).
 # hook_type values must stay within blueprint_presets.HookType literal.
@@ -132,24 +39,8 @@ _RETENTION_SKELETON: list[tuple[int, str, str, str]] = [
     (4, "Final suspense: active choice under maximum stakes (climax convergence)", "final_suspense", "climax_choice"),
 ]
 
-ActMandate = dict[int, str]  # act_number -> dramatic_mandate
-
-ACT_MANDATES: ActMandate = {
-    1: "Cold open at peak stakes plants the anchor; linear escalation forces the protagonist across the first irreversible threshold (want declared, need denied).",
-    2: "Trials escalate cost and intimacy; midpoint reversal exposes the want/need split; micro-fluctuation keeps rhythm alive (comedy-irony, intimacy, complication).",
-    3: "Descent: planted anchors tighten, the oath costs come due, and the fair-play twist machinery converges; all-is-lost crisis strips easy options.",
-    4: "Convergent climax: all threads collide and the protagonist's active choice resolves want vs need; cold-open anchor pays off; final image echoes the opener.",
-    5: "Convergent climax and echoing resolution (5-act scale): threads converge, active choice lands, philosophical echo closes the arc.",
-}
-
-QUALITY_RUBRIC: dict[str, str] = {
-    "cold_open_impact": "Opens in-media-res at peak stakes, clear cause-effect, anchor planted for payoff.",
-    "plant_and_payoff_integrity": "Every registered plant has a timed payoff (emotional/thematic); zero dangling plants.",
-    "theme_duality_subtext": "External conflict mirrors want-vs-need; layered subtext; character duality visible in behavior.",
-    "fair_play_twist": "Twist preceded by planted re-readable clues; no deus ex machina.",
-    "micro_fluctuation": "Micro-rhythm varies every 2-4 scenes; organic comic relief; middle never flat.",
-    "climax_convergence": "Climax converges all threads via protagonist's active choice; cold-open echo; philosophical resolution.",
-}
+# Static act mandates and quality rubric removed: both now come only from
+# the selected dynamic blueprint's content.
 
 ScaleMode = Literal["intimate", "standard", "epic"]
 
@@ -231,9 +122,10 @@ def build_retention_skeleton(
     return blocks
 
 
-# Two-tier token budgets for DB prompt_block injection (Phase 0 decision):
-# standard per-call paths use a compact digest; the verbatim block is only
-# returned when a caller explicitly requests the full text.
+# Digest budgets are opt-in only (full=False). Production prompt paths
+# inject the DB prompt_block verbatim by default so 100% of the active
+# blueprint's quality reaches the LLM; the compact digest remains
+# available for callers that explicitly request it.
 TREATMENT_DIGEST_MAX_CHARS = 2400
 ACT_DIGEST_MAX_CHARS = 1500
 DIRECTOR_DIGEST_MAX_CHARS = 700
@@ -262,16 +154,16 @@ def compact_blueprint_digest(
     """Deterministic compact digest of a DB ``prompt_block`` within budget.
 
     Keeps the header line plus, per section, its header and first sentence;
-    falls back to pillar first-directives when the block is absent/short and
-    to a plain truncation when the block has no section headers. A block
-    identical to the static ``MASTER_BLUEPRINT_PROMPT_BLOCK`` is returned
-    unchanged so legacy static-resolution prompts stay byte-identical.
+    falls back to pillar first-directives when the block is short and to a
+    plain truncation when the block has no section headers. An empty block
+    raises: there is no static blueprint fallback.
     """
     block = str(prompt_block or "").strip()
     if not block:
-        block = MASTER_BLUEPRINT_PROMPT_BLOCK
-    if block == MASTER_BLUEPRINT_PROMPT_BLOCK:
-        return block
+        raise ValueError(
+            "compact_blueprint_digest requires a selected-blueprint prompt_block; "
+            "static blueprint fallback has been removed."
+        )
     if len(block) <= max_chars:
         digest = block
     else:
@@ -324,15 +216,16 @@ def compact_blueprint_digest(
 def blueprint_prompt_block_from_manifest(
     manifest: dict[str, Any] | None,
     *,
-    full: bool = False,
+    full: bool = True,
     max_chars: int = ACT_DIGEST_MAX_CHARS,
 ) -> str:
     """Resolve prompt text from a DB blueprint manifest (SSOT), static fallback.
 
-    With ``full=True`` the verbatim DB block is returned (on-demand use only).
-    Otherwise a compact digest within ``max_chars`` is returned.
+    The verbatim DB block is returned by default so the full active
+    blueprint quality reaches the LLM prompt. Pass ``full=False`` only
+    when a caller explicitly wants the compact digest within ``max_chars``.
     """
-    if isinstance(manifest, dict):
+    if isinstance(manifest, dict) and manifest:
         block = manifest.get("prompt_block")
         if isinstance(block, str) and block.strip():
             if full:
@@ -343,22 +236,23 @@ def blueprint_prompt_block_from_manifest(
                 manifest.get("quality_aspects") if isinstance(manifest.get("quality_aspects"), list) else None,
                 max_chars=max_chars,
             )
-    return MASTER_BLUEPRINT_PROMPT_BLOCK
+        # A manifest was supplied (a blueprint is selected) but carries no
+        # prompt_block: fail closed instead of silently substituting the
+        # static blueprint, so output always comes from the selected
+        # blueprint alone. The static block is only the no-selection
+        # (manifest None/empty) domain default below.
+        raise ValueError(
+            "Selected screenwriter blueprint manifest has no prompt_block; "
+            "refusing static fallback."
+        )
+    raise ValueError(
+        "No selected screenwriter blueprint manifest supplied; "
+        "static blueprint fallback has been removed."
+    )
 
 
-def blueprint_manifest() -> dict[str, Any]:
-    """Machine-readable manifest for API/UI/tests (no legacy preset resurrection)."""
-    return {
-        "preset_id": MASTER_BLUEPRINT_ID,
-        "version": MASTER_BLUEPRINT_VERSION,
-        "slug": MASTER_BLUEPRINT_SLUG,
-        "name": MASTER_BLUEPRINT_NAME,
-        "tagline": MASTER_BLUEPRINT_TAGLINE,
-        "pillars": {k: {"directives": v.get("directives", []), **({"aspects": v["aspects"]} if "aspects" in v else {})} for k, v in PILLARS.items()},
-        "quality_aspects": list(QUALITY_ASPECTS),
-        "quality_rubric": dict(QUALITY_RUBRIC),
-        "prompt_block": MASTER_BLUEPRINT_PROMPT_BLOCK,
-    }
+# blueprint_manifest() removed: manifests are built only from the selected
+# dynamic blueprint row (see blueprint_presets._master_blueprint_raw).
 
 # ============================================================================
 # Act 2-4 QUALITY PATCH: deterministic mechanic extraction, plant-phrase

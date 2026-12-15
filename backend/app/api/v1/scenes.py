@@ -19,7 +19,11 @@ from backend.app.api.deps import get_current_user, get_session
 from backend.app.infrastructure.database.models.screenwriter_blueprint import (
     BLUEPRINT_READINESS_LABELS,
 )
-from backend.app.services.screenwriter_blueprint_service import get_active_db_blueprint
+from backend.app.services.screenwriter_blueprint_service import (
+    blueprint_to_db_payload,
+    get_active_blueprint_row,
+    get_active_db_blueprint,
+)
 from backend.app.services.scene_batch_orchestrator import stamp_shot_cast_bindings_async
 from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.blueprint_presets import (
@@ -723,21 +727,48 @@ async def _resolve_active_blueprint_contract(
     structure_type: str | None = None,
     session: AsyncSession | None = None,
     db_blueprint: dict[str, Any] | None = None,
-) -> BlueprintRuntimeContract | None:
-    """Resolve active BlueprintRuntimeContract when a Master Preset is selected or already persisted.
+) -> BlueprintRuntimeContract:
+    """Resolve the contract from the user-selected active blueprint only.
 
-    Dynamic registry: when a session is supplied and no explicit
-    ``db_blueprint`` payload is given, the single active
-    screenwriter_blueprints row is loaded and passed to the resolver. Any
-    failure (table missing, no active row, DB error) falls back to the
-    static master blueprint so generation never breaks.
+    Production generation has exactly one blueprint source: the single
+    active ``screenwriter_blueprints`` row selected by the user (currently
+    Screenwriter V.6.1). There is no static or legacy-preset fallback — a
+    missing, draft, or content-empty selection fails with HTTP 503 so
+    output can never silently come from any other blueprint.
     """
-    if db_blueprint is None and session is not None:
+    if db_blueprint is None:
+        if session is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Screenwriter blueprint resolution requires an active selected blueprint; static fallback is disabled.",
+            )
         try:
-            db_blueprint = await get_active_db_blueprint(session)
+            active_row = await get_active_blueprint_row(session)
         except Exception as exc:
-            logger.warning("blueprint_active_resolve_failed fallback=static error=%s", exc)
-            db_blueprint = None
+            logger.warning("blueprint_active_resolve_failed error=%s", exc)
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Active screenwriter blueprint could not be loaded from the database; static fallback is disabled.",
+            ) from exc
+        if active_row is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="No active screenwriter blueprint is selected. Activate the selected Master Screenwriter Blueprint before generation; static fallback is disabled.",
+            )
+        if str(active_row.readiness_status or "draft").lower() == "draft":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Active screenwriter blueprint '{active_row.name}' is still draft and cannot be used for generation.",
+            )
+        db_blueprint = blueprint_to_db_payload(active_row)
+    else:
+        _content = db_blueprint.get("content") if isinstance(db_blueprint, dict) else None
+        _block = _content.get("prompt_block") if isinstance(_content, dict) else None
+        if not (isinstance(_block, str) and _block.strip()):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Selected screenwriter blueprint has no prompt_block content; refusing to generate from any other blueprint source.",
+            )
     settings_dict = project.settings if isinstance(project.settings, dict) else {}
     saved_contract = settings_dict.get("blueprint_contract")
     eff_preset = preset_id or (saved_contract.get("preset_id") if isinstance(saved_contract, dict) else None)

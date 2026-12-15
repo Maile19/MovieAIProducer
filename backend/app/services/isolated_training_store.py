@@ -36,9 +36,7 @@ DEFAULT_DB_PATH = PROJECT_ROOT / "data" / "isolated_training.db"
 DATASETS_DIR = PROJECT_ROOT / "data" / "isolated_training_datasets"
 LEGACY_DIRECTOR_JOBS_DB = Path("/home/ubuntu/polia-director-trainer/data/jobs.db")
 DIRECTOR_KB_DB = Path("/home/ubuntu/polia-director-trainer/data/polia_kb.db")
-SCREENWRITER_KB_DB = Path(
-    "/home/ubuntu/polia-screenwriter-trainer/data/polia_screenwriter_kb.db"
-)
+# Screenwriter KB DB path removed with the screenwriter trainer.
 
 VALID_STATUSES = ("queued", "processing", "trained", "failed")
 INDEXABLE_STATUSES = ("queued", "failed")
@@ -52,13 +50,7 @@ _DIRECTOR_TERMS = (
     "kamera", "lensa", "pencahayaan", "warna", "shot", "transisi", "komposisi",
     "grading", "optical", "slow motion", "drone",
 )
-_SCREENWRITER_TERMS = (
-    "dialog", "dialogue", "hook", "cold open", "beat", "conflict", "tone",
-    "story", "narrative", "character", "voice", "subtext", "arc", "scene",
-    "act", "structure", "pacing", "emotion", "backstory", "stakes", "twist",
-    "monolog", "voiceover", "cliffhanger", "dialog", "karakter", "konflik",
-    "cerita", "adegan", "ritme", "narasi", "tone", "ending",
-)
+# _SCREENWRITER_TERMS removed with the screenwriter trainer track.
 
 _YT_ID_RE = re.compile(r"^[0-9A-Za-z_-]{11}$")
 DOCUMENT_EXTENSIONS = frozenset({".pdf", ".txt", ".md", ".docx"})
@@ -243,7 +235,7 @@ def split_text_chunks(
 
 def extract_track_text(text: str, track: str) -> str:
     """Extract sentences relevant to one agent track; keep full text if no signal."""
-    terms = _DIRECTOR_TERMS if track == "director" else _SCREENWRITER_TERMS
+    terms = _DIRECTOR_TERMS
     lowered = text.lower()
     selected = [
         sentence.strip()
@@ -266,8 +258,8 @@ def build_style_chunks(
     target_agents: Iterable[str],
     priority: int,
 ) -> list[dict[str, Any]]:
-    """Build dual-track chunk records with deterministic ids and strict namespace."""
-    agents = sorted(set(target_agents or ("screenwriter", "director"))) or ["screenwriter", "director"]
+    """Build director-track chunk records with deterministic ids and strict namespace."""
+    agents = sorted({str(a).strip().lower() for a in (target_agents or ("director",)) if str(a).strip().lower() == "director"}) or ["director"]
     source_id = f"{item_type}:{item_id}"
     chunks: list[dict[str, Any]] = []
     for track in agents:
@@ -368,7 +360,7 @@ class IsolatedTrainingStore:
     @staticmethod
     def _ensure_item_agent_columns(conn: sqlite3.Connection, table: str) -> None:
         existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
-        for column in ("director_job_id", "screenwriter_job_id", "director_status", "screenwriter_status"):
+        for column in ("director_job_id", "director_status"):
             if column not in existing:
                 conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} TEXT")
 
@@ -399,13 +391,11 @@ class IsolatedTrainingStore:
                     video_id TEXT,
                     title TEXT,
                     max_items INTEGER NOT NULL DEFAULT 10,
-                    target_agents TEXT NOT NULL DEFAULT 'screenwriter,director',
+                    target_agents TEXT NOT NULL DEFAULT 'director',
                     status TEXT NOT NULL DEFAULT 'queued',
                     error_message TEXT,
                     director_job_id TEXT,
-                    screenwriter_job_id TEXT,
                     director_status TEXT,
-                    screenwriter_status TEXT,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     trained_at REAL,
@@ -431,13 +421,11 @@ class IsolatedTrainingStore:
                     extension TEXT NOT NULL,
                     title TEXT NOT NULL,
                     extracted_text TEXT NOT NULL DEFAULT '',
-                    target_agents TEXT NOT NULL DEFAULT 'screenwriter,director',
+                    target_agents TEXT NOT NULL DEFAULT 'director',
                     status TEXT NOT NULL DEFAULT 'queued',
                     error_message TEXT,
                     director_job_id TEXT,
-                    screenwriter_job_id TEXT,
                     director_status TEXT,
-                    screenwriter_status TEXT,
                     chunk_count INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -458,14 +446,12 @@ class IsolatedTrainingStore:
                     style_key TEXT NOT NULL,
                     title TEXT NOT NULL,
                     content TEXT NOT NULL,
-                    target_agents TEXT NOT NULL DEFAULT 'screenwriter,director',
+                    target_agents TEXT NOT NULL DEFAULT 'director',
                     priority INTEGER NOT NULL DEFAULT 10,
                     status TEXT NOT NULL DEFAULT 'queued',
                     error_message TEXT,
                     director_job_id TEXT,
-                    screenwriter_job_id TEXT,
                     director_status TEXT,
-                    screenwriter_status TEXT,
                     chunk_count INTEGER NOT NULL DEFAULT 0,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
@@ -580,7 +566,7 @@ class IsolatedTrainingStore:
                         row["video_id"],
                         None,
                         1,
-                        "screenwriter,director",
+                        "director",
                         status,
                         row["error_message"],
                         row["job_id"],
@@ -634,37 +620,7 @@ class IsolatedTrainingStore:
             return counts
         return counts
 
-    @staticmethod
-    def _screenwriter_kb_counts() -> dict[str, int]:
-        counts: dict[str, int] = {}
-        if not SCREENWRITER_KB_DB.exists():
-            return counts
-        try:
-            conn = sqlite3.connect(
-                f"file:{SCREENWRITER_KB_DB}?mode=ro", uri=True, timeout=5.0
-            )
-            for table, col in (
-                ("craft_rules", "style_code"),
-                ("scene_beats", "style_code"),
-                ("dialogue_micro_patterns", "style_code"),
-                ("character_voice_arcs", "style_code"),
-                ("style_knowledge", "namespace"),
-            ):
-                try:
-                    rows = conn.execute(
-                        f"SELECT {col}, COUNT(*) AS cnt FROM {table} "
-                        f"WHERE {col} IS NOT NULL AND {col} != '' GROUP BY {col}"
-                    ).fetchall()
-                except Exception:
-                    continue
-                for style_code, cnt in rows:
-                    key = normalize_style_key(style_code)
-                    if key:
-                        counts[key] = counts.get(key, 0) + int(cnt)
-            conn.close()
-        except Exception:
-            return counts
-        return counts
+    # _screenwriter_kb_counts removed with the screenwriter trainer.
 
     # ------------------------------------------------------------------
     # Queue operations
@@ -723,7 +679,6 @@ class IsolatedTrainingStore:
     def list_styles(self) -> list[dict[str, Any]]:
         local = self._local_counts()
         director_kb = self._director_kb_counts()
-        screenwriter_kb = self._screenwriter_kb_counts()
         usage_map = self._usage_map()
 
         result: list[dict[str, Any]] = []
@@ -741,7 +696,7 @@ class IsolatedTrainingStore:
                 + int(counts.get("trained_file_count", 0))
                 + int(counts.get("trained_notes_count", 0))
             )
-            kb_count = int(director_kb.get(key, 0)) + int(screenwriter_kb.get(key, 0))
+            kb_count = int(director_kb.get(key, 0))
 
             if processing > 0:
                 training_status = "training"
@@ -850,12 +805,12 @@ class IsolatedTrainingStore:
         agents = sorted(
             {
                 str(agent).strip().lower()
-                for agent in (target_agents or ("screenwriter", "director"))
-                if str(agent).strip().lower() in ("screenwriter", "director")
+                for agent in (target_agents or ("director",))
+                if str(agent).strip().lower() == "director"
             }
         )
         if not agents:
-            agents = ["screenwriter", "director"]
+            agents = ["director"]
 
         if kind == "video":
             candidates = [normalize_youtube_url(url)]
@@ -986,9 +941,7 @@ class IsolatedTrainingStore:
             "status",
             "error_message",
             "director_job_id",
-            "screenwriter_job_id",
             "director_status",
-            "screenwriter_status",
             "trained_at",
             "title",
         }
@@ -1013,11 +966,11 @@ class IsolatedTrainingStore:
         agents = sorted(
             {
                 str(agent).strip().lower()
-                for agent in (target_agents or ("screenwriter", "director"))
-                if str(agent).strip().lower() in ("screenwriter", "director")
+                for agent in (target_agents or ("director",))
+                if str(agent).strip().lower() == "director"
             }
         )
-        return ",".join(agents or ("screenwriter", "director"))
+        return ",".join(agents or ("director",))
 
     @staticmethod
     def _table_for_item(item_type: str) -> str | None:
@@ -1308,8 +1261,8 @@ class IsolatedTrainingStore:
         if table is None:
             return
         allowed = {
-            "status", "error_message", "director_job_id", "screenwriter_job_id",
-            "director_status", "screenwriter_status", "trained_at", "title",
+            "status", "error_message", "director_job_id",
+            "director_status", "trained_at", "title",
             "chunk_count", "extracted_text", "stored_path", "media_type",
             "duration_sec", "frame_count", "analysis_json",
         }

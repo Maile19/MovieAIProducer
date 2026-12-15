@@ -460,7 +460,27 @@ def test_split_dialogue_never_exceeds_any_shot_cap():
 
 
 def test_director_linter_flags_per_shot_wps_overflow():
-    contract = resolve_blueprint_contract(preset_id=None, total_scenes=20)
+    contract = resolve_blueprint_contract(
+        preset_id=None,
+        total_scenes=20,
+        db_blueprint={
+            "id": "test-bp",
+            "slug": "master_screenwriter_blueprint",
+            "name": "Test Selected Blueprint",
+            "version": "6.1.0",
+            "tagline": "test",
+            "content": {
+                "pillars": {},
+                "quality_aspects": [],
+                "quality_rubric": {},
+                "prompt_block": "TEST SELECTED BLUEPRINT BLOCK",
+                "act_mandates": {"1": "m1", "2": "m2", "3": "m3", "4": "m4"},
+            },
+            "evaluation_srt_refs": [],
+            "readiness_status": "siap_pakai",
+            "is_active": True,
+        },
+    )
     scenes = [{
         "scene_number": 17,
         "duration_target": 10.0,

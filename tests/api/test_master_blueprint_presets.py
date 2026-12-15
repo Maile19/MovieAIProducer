@@ -22,7 +22,6 @@ from backend.app.domain.director_blueprint import (
 from backend.app.domain.director_rag import DirectorRAGClient
 from backend.app.domain.qc import QCEvaluationEngine
 from backend.app.main import app
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
 
 
 def _create_project(client: TestClient, auth_headers: dict[str, str], style_code: str = "#Style 01") -> str:
@@ -41,23 +40,54 @@ def _create_project(client: TestClient, auth_headers: dict[str, str], style_code
 
 
 
+def _db_blueprint(*, prompt_block: str = "TEST SELECTED BLUEPRINT BLOCK", version: str = "6.1.0"):
+    """Minimal selected-blueprint payload (dynamic source of truth for tests)."""
+    aspects = [
+        "cold_open_impact", "plant_and_payoff_integrity", "theme_duality_subtext",
+        "fair_play_twist", "micro_fluctuation", "climax_convergence",
+    ]
+    return {
+        "id": "test-selected-blueprint-id",
+        "slug": "master_screenwriter_blueprint",
+        "name": "Test Selected Blueprint V6.1",
+        "version": version,
+        "tagline": "selected by user",
+        "content": {
+            "pillars": {
+                "cold_open_escalation": {"directives": ["open at peak stakes"]},
+                "theme_subtext_duality_payoff": {"directives": ["want vs need"]},
+                "layered_structure_fairplay_fastdialogue": {"directives": ["fair play"]},
+                "comic_relief_micro_fluctuation": {"directives": ["micro rhythm"]},
+                "climax_convergence_echo_resolution": {"directives": ["converge"]},
+                "quality_evaluation_6_aspects": {"aspects": aspects},
+            },
+            "quality_aspects": aspects,
+            "quality_rubric": {a: f"rubric:{a}" for a in aspects},
+            "prompt_block": prompt_block,
+            "act_mandates": {str(i): f"mandate {i}" for i in range(1, 6)},
+        },
+        "evaluation_srt_refs": [],
+        "readiness_status": "siap_pakai",
+        "is_active": True,
+    }
+
+
 def test_list_presets_endpoint_and_contract_structure(client: TestClient, auth_headers: dict[str, str]):
-    """STEP 2: GET /blueprint/presets returns the single Master Screenwriter Blueprint."""
+    """GET /blueprint/presets returns no static presets; contracts come from the selected dynamic blueprint."""
     project_id = _create_project(client, auth_headers, "#Style 02")
     res = client.get(f"/api/v1/projects/{project_id}/blueprint/presets", headers=auth_headers)
     assert res.status_code == 200, res.text
     payload = res.json()["data"]
     presets = payload["presets"]
-    assert len(presets) == 1
-    assert presets[0]["preset_id"] == "master_screenwriter_blueprint"
+    assert presets == []
     assert payload["project_style_code"] == "#Style 02"
-    c = presets[0]["contract"]
+    c = resolve_blueprint_contract(total_scenes=50, db_blueprint=_db_blueprint()).model_dump(mode="json")
     acts = c["screenwriter_config"]["freytag_act_distribution"]
     assert 3 <= len(acts) <= 5
     assert sum(a["scene_count"] for a in acts) == 50
     # STEP 2 blueprint fields present in serialized contract
     assert c["screenwriter_config"]["blueprint_id"] == "master_screenwriter_blueprint"
-    assert c["screenwriter_config"]["blueprint_version"] == "2.0.0"
+    assert c["screenwriter_config"]["blueprint_version"] == "6.1.0"
     assert c["screenwriter_config"]["quality_aspects"] == [
         "cold_open_impact", "plant_and_payoff_integrity", "theme_duality_subtext",
         "fair_play_twist", "micro_fluctuation", "climax_convergence",
@@ -79,14 +109,13 @@ def test_resolve_contract_scaling_cold_open_180s_and_5act_sequencer():
     """STEP 2: master contract scales 50/100 contiguously; legacy ids map to master; overrides honored."""
     from backend.app.domain.blueprint_presets import RetentionBlock
 
-    all_presets = list_master_blueprint_presets()
-    assert [x["preset_id"] for x in all_presets] == ["master_screenwriter_blueprint"]
+    assert list_master_blueprint_presets() == []
     for pid in ("master_screenwriter_blueprint", "mythic_freytag_saga", None):
         for total in (50, 100):
-            contract = resolve_blueprint_contract(preset_id=pid, total_scenes=total)
+            contract = resolve_blueprint_contract(preset_id=pid, total_scenes=total, db_blueprint=_db_blueprint())
             acts = contract.screenwriter_config.freytag_act_distribution
             assert contract.preset_id == "master_screenwriter_blueprint"
-            assert contract.preset_version == "2.0.0"
+            assert contract.preset_version == "6.1.0"
             assert sum(a.scene_count for a in acts) == total
             assert acts[0].start_scene == 1
             assert acts[-1].end_scene == total
@@ -106,7 +135,7 @@ def test_resolve_contract_scaling_cold_open_180s_and_5act_sequencer():
         reordered_retention_block_ids=["blk-b", "blk-a"],
         custom_motif_prop="Cracked Brass Compass",
     )
-    overridden = resolve_blueprint_contract(preset_id="mythic_freytag_saga", total_scenes=50, user_overrides=overrides)
+    overridden = resolve_blueprint_contract(preset_id="mythic_freytag_saga", total_scenes=50, user_overrides=overrides, db_blueprint=_db_blueprint())
     assert overridden.screenwriter_config.cold_open.mode == "extended_spectacle_180s"
     assert overridden.screenwriter_config.cold_open.scene_range == (1, 11)
     assert [b.block_id for b in overridden.retention_blocks] == ["blk-b", "blk-a"]
@@ -124,23 +153,24 @@ def test_master_blueprint_scale_modes_and_quality_gate():
     assert "EPIC SCALE" in scale_directive("epic")
     assert "INTIMATE SCALE" in scale_directive("intimate")
 
+    contract = resolve_blueprint_contract(total_scenes=50, db_blueprint=_db_blueprint())
     rich = {"acts": [{"dramatic_goal": "Cold open plant anchor motif; want vs need subtext theme", "key_beat": "fair play twist clue; comic irony release; intimacy complication; payoff echo; active choice sacrifice converges"}]}
-    q = evaluate_master_blueprint_quality(rich)
+    q = evaluate_master_blueprint_quality(rich, contract)
     assert q["score"] == 100
     assert all(v == "pass" for v in q["aspects"].values())
-    poor = evaluate_master_blueprint_quality({"acts": [{"dramatic_goal": "People walk around town", "key_beat": "Nothing much happens"}]})
+    poor = evaluate_master_blueprint_quality({"acts": [{"dramatic_goal": "People walk around town", "key_beat": "Nothing much happens"}]}, contract)
     assert poor["score"] < 100
     assert poor["warnings"]
 
 
 def test_master_blueprint_prompt_and_shot_split_dynamic_default():
-    """STEP 2: system prompt carries master block; shot-split default camera is dynamic tracking."""
+    """System prompt carries no static blueprint; shot-split default camera is dynamic tracking."""
     import asyncio
     from backend.app.domain.screenwriter import POLYA_SCREENWRITER_SYSTEM_PROMPT, PolyaScreenwriterEngine
 
-    assert "MASTER SCREENWRITER BLUEPRINT" in POLYA_SCREENWRITER_SYSTEM_PROMPT
-    assert "FAIR PLAY" in POLYA_SCREENWRITER_SYSTEM_PROMPT
-    assert "MICRO-FLUCTUATION" in POLYA_SCREENWRITER_SYSTEM_PROMPT
+    # Static blueprint removed from the system prompt: identity only.
+    assert "MASTER SCREENWRITER BLUEPRINT" not in POLYA_SCREENWRITER_SYSTEM_PROMPT
+    assert "CORE DRAMATURGY (STEP 2)" not in POLYA_SCREENWRITER_SYSTEM_PROMPT
 
     async def _run():
         eng = PolyaScreenwriterEngine()
@@ -162,35 +192,26 @@ def test_master_blueprint_prompt_and_shot_split_dynamic_default():
 
 
 
-def test_rag_timeouts_8s_and_explicit_degraded_telemetry():
-    """Verify 8.0s RAG timeouts and explicit degraded-mode telemetry when offline."""
+def test_director_rag_timeout_and_explicit_degraded_telemetry():
+    """Verify director RAG timeout and explicit degraded-mode telemetry when offline (screenwriter RAG removed)."""
     import asyncio
 
     settings = get_settings()
     assert settings.polia_rag_timeout_sec >= 8.0
-    assert settings.screenwriter_rag_timeout >= 8.0
 
-    # Point clients at an unused port to verify explicit non-silent failure telemetry
     bad_dir_client = DirectorRAGClient(enabled=True, base_url="http://127.0.0.1:59991", timeout_sec=1.0)
-    bad_sw_client = ScreenwriterRAGClient(enabled=True, base_url="http://127.0.0.1:59992", timeout_sec=1.0)
-
     dir_res = asyncio.run(bad_dir_client.retrieve(scene_beat="Hero enters cavernous reactor", style_code="#Style 02"))
-    sw_res = asyncio.run(bad_sw_client.retrieve_structure_rules(structure_type="5_act", style_code="#Style 02"))
 
     assert dir_res["telemetry"]["service"] == "director_8765"
     assert dir_res["telemetry"]["status"] != "ok"
     assert dir_res["telemetry"]["error"] is not None
-
-    assert sw_res["telemetry"]["service"] == "screenwriter_8766"
-    assert sw_res["telemetry"]["status"] != "ok"
-    assert sw_res["telemetry"]["error"] is not None
 
 
 def test_director_bounded_retry_repair_and_non_verbal_enforcement():
     """Director Engine retries up to max_retries=2 and repairs bad matrix codes / durations."""
     import asyncio
 
-    contract = resolve_blueprint_contract(preset_id=None, total_scenes=50)
+    contract = resolve_blueprint_contract(preset_id=None, total_scenes=50, db_blueprint=_db_blueprint())
     # STEP 1 neutral: dialogue allowed, no non-verbal lock, no forbidden cams
     assert contract.screenwriter_config.dialogue_calibration.spoken_dialogue_allowed is True
     assert contract.director_matrix_defaults.forbidden_cams == []
@@ -267,7 +288,7 @@ def test_shot_granular_reference_hooks_persist_to_shots_api(
     client: TestClient, auth_headers: dict[str, str]
 ):
     """Refinement #5: custom_reference_hooks bind scene_preview_bg + shot_backgrounds into SQLite & /shots."""
-    contract = resolve_blueprint_contract(preset_id="kinetic_retention_propulsion", total_scenes=50)
+    contract = resolve_blueprint_contract(preset_id="kinetic_retention_propulsion", total_scenes=50, db_blueprint=_db_blueprint())
     act1_bounds = contract.screenwriter_config.freytag_act_distribution[0]
     start_s, end_s = act1_bounds.start_scene, act1_bounds.end_scene
 

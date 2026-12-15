@@ -5,17 +5,11 @@ from unittest.mock import AsyncMock, patch
 from fastapi.testclient import TestClient
 
 from backend.app.domain.director_rag import DirectorRAGClient
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
+# ScreenwriterRAGClient deleted with the screenwriter RAG system.
 
 
 def _mock_rag():
-    return (
-        patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value={"shots": []})),
-        patch.object(
-            ScreenwriterRAGClient, "retrieve_scene_craft",
-            new=AsyncMock(return_value={"writing_directives": {}, "items": [], "style_family": "photorealistic"}),
-        ),
-    )
+    return patch.object(DirectorRAGClient, "retrieve", new=AsyncMock(return_value={"shots": []}))
 
 
 def _project_scene(client, auth_headers, title, duration=10.0):
@@ -35,8 +29,8 @@ def _project_scene(client, auth_headers, title, duration=10.0):
 
 def test_transpile_explicit_malformed_segments_rejected_422(client: TestClient, auth_headers):
     project_id, scene_id = _project_scene(client, auth_headers, "Phase4 Reject Film")
-    p_dir, p_sw = _mock_rag()
-    with p_dir, p_sw:
+    p_dir = _mock_rag()
+    with p_dir:
         resp = client.post(
             "/api/v1/transpile",
             json={
@@ -62,8 +56,8 @@ def test_transpile_cumulative_duration_follows_shot_sum_not_scene_target(
             json={"shot_number": number, "duration_seconds": 3.0, "prompt_override": f"beat {number}"},
             headers=auth_headers,
         )
-    p_dir, p_sw = _mock_rag()
-    with p_dir, p_sw:
+    p_dir = _mock_rag()
+    with p_dir:
         resp = client.post(
             "/api/v1/transpile",
             json={

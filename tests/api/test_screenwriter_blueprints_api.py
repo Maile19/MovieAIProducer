@@ -2,8 +2,8 @@
 
 Covers CRUD, exactly-one-active activation, readiness updates
 (siap_pakai -> sempurna), .srt reference validation, and runtime resolver
-integration (active DB blueprint is honored; missing DB falls back to the
-static master blueprint).
+integration (active DB blueprint is honored; a missing or draft selection
+refuses generation instead of falling back to the static master blueprint).
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ import uuid
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from backend.app.api.v1.scenes import _resolve_active_blueprint_contract
@@ -190,7 +191,7 @@ async def test_runtime_resolver_uses_active_db_blueprint(bp_session):
 
 
 @pytest.mark.asyncio
-async def test_runtime_resolver_falls_back_to_static_without_active_row(bp_session):
+async def test_runtime_resolver_refuses_static_fallback_without_active_row(bp_session):
     project = ProjectModel(
         id=uuid.uuid4(),
         title="Fallback Project",
@@ -199,13 +200,42 @@ async def test_runtime_resolver_falls_back_to_static_without_active_row(bp_sessi
         created_at=datetime.now(timezone.utc),
         updated_at=datetime.now(timezone.utc),
     )
-    contract = await _resolve_active_blueprint_contract(
-        project, total_scenes=50, session=bp_session
+    with pytest.raises(HTTPException) as excinfo:
+        await _resolve_active_blueprint_contract(
+            project, total_scenes=50, session=bp_session
+        )
+    assert excinfo.value.status_code == 503
+    assert "static fallback is disabled" in excinfo.value.detail
+
+
+@pytest.mark.asyncio
+async def test_runtime_resolver_refuses_draft_active_blueprint(bp_session):
+    row = await create_blueprint(
+        bp_session,
+        name="Draft Active Blueprint",
+        slug=_unique_slug("draft_bp"),
+        version="9.9.9",
+        content={"prompt_block": "DRAFT PROMPT"},
+        readiness_status="draft",
     )
-    assert contract is not None
-    assert contract.blueprint_db_id is None
-    assert contract.blueprint_slug is None
-    assert "MASTER SCREENWRITER BLUEPRINT" in contract.blueprint_manifest["prompt_block"]
+    await bp_session.commit()
+    row.is_active = True
+    await bp_session.commit()
+
+    project = ProjectModel(
+        id=uuid.uuid4(),
+        title="Draft Project",
+        slug=_unique_slug("draft_project"),
+        settings={},
+        created_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(timezone.utc),
+    )
+    with pytest.raises(HTTPException) as excinfo:
+        await _resolve_active_blueprint_contract(
+            project, total_scenes=50, session=bp_session
+        )
+    assert excinfo.value.status_code == 503
+    assert "draft" in excinfo.value.detail
 
 
 # ---------------------------------------------------------------------------

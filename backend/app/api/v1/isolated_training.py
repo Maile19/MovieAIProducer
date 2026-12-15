@@ -1,10 +1,10 @@
 """Universal Visual Style & Genre Isolated Training API.
 
 Every ``style_key`` is a strict namespace shared by the FastAPI layer, the
-SQLite dataset store, the on-disk dataset folders, and both Polya AI RAG
-bridges (Director :8765 / Screenwriter :8766). Video URLs are trained by the
-existing dual-agent trainers; uploaded files and manual notes are chunked,
-tagged per agent track, and indexed into the same namespace.
+SQLite dataset store, the on-disk dataset folders, and the Polya AI Director
+RAG bridge (:8765). Video URLs are trained by the director trainer; uploaded
+files and manual notes are chunked and indexed into the same namespace.
+(The screenwriter trainer bridge was removed on 2026-12-15.)
 """
 
 from __future__ import annotations
@@ -51,15 +51,15 @@ router = APIRouter(prefix="/isolated-training", tags=["Isolated Training"])
 
 settings = get_settings()
 DIRECTOR_URL = (settings.polia_rag_url or "http://127.0.0.1:8765").rstrip("/")
-SCREENWRITER_URL = (settings.screenwriter_rag_url or "http://127.0.0.1:8766").rstrip("/")
+# Screenwriter trainer URL removed: isolated training is director-only now.
 
 
 class AddURLRequest(BaseModel):
     url: str = Field(..., description="YouTube video, Shorts, playlist, or channel URL")
     max_items: int = Field(default=10, ge=1, le=50)
     target_agents: list[str] = Field(
-        default_factory=lambda: ["screenwriter", "director"],
-        description="Agents to train in this namespace",
+        default_factory=lambda: ["director"],
+        description="Agents to train in this namespace (director only)",
     )
 
 
@@ -67,7 +67,7 @@ class AddNoteRequest(BaseModel):
     title: str = Field(default="", max_length=200)
     content: str = Field(..., min_length=1)
     target_agents: list[str] = Field(
-        default_factory=lambda: ["screenwriter", "director"],
+        default_factory=lambda: ["director"],
     )
 
 
@@ -101,7 +101,7 @@ class TrainRequest(BaseModel):
         default=None,
         description=(
             "Optional override of the per-item target agent selection "
-            "('screenwriter', 'director', or both). Omit to honour each item's own selection."
+            "('director' only; screenwriter trainer removed). Omit to honour each item's own selection."
         ),
     )
 
@@ -125,14 +125,15 @@ def _headers() -> dict[str, str]:
 
 
 def _agents(values: Iterable[str] | None) -> list[str]:
+    # Director-only: the screenwriter trainer was removed (2026-12-15).
     cleaned = sorted(
         {
             str(agent).strip().lower()
-            for agent in (values or ("screenwriter", "director"))
-            if str(agent).strip().lower() in ("screenwriter", "director")
+            for agent in (values or ("director",))
+            if str(agent).strip().lower() == "director"
         }
     )
-    return cleaned or ["screenwriter", "director"]
+    return cleaned or ["director"]
 
 
 def _parse_agent_form(raw: str | None) -> list[str]:
@@ -144,12 +145,11 @@ def _parse_agent_form(raw: str | None) -> list[str]:
 def _clear_bridge_source(
     target: dict[str, Any], item_type: str, item_id: int
 ) -> list[str]:
-    """Delete previously indexed chunks for one source from both RAG bridges."""
+    """Delete previously indexed chunks for one source from the director bridge."""
     errors: list[str] = []
     source_id = f"{item_type}:{item_id}"
     bridges = (
         (target["director_namespace"], DIRECTOR_URL, "/api/v1/director/knowledge/", True),
-        (target["screenwriter_namespace"], SCREENWRITER_URL, "/knowledge/", False),
     )
     for namespace, bridge_url, path, use_token in bridges:
         try:
@@ -195,7 +195,6 @@ async def get_isolated_training_datasets(style_key: str):
         "code": target["code"],
         "name": target["name"],
         "director_namespace": target["director_namespace"],
-        "screenwriter_namespace": target["screenwriter_namespace"],
         "count": len(items),
         "items": items,
         "urls": [item for item in items if item["item_type"] == "url"],
@@ -291,13 +290,13 @@ async def add_isolated_training_file(
     response: Response,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    target_agents: str = Form(default="screenwriter,director"),
+    target_agents: str = Form(default="director"),
 ):
     """Upload a reference document (.pdf/.txt/.md/.docx) or a training clip (.mp4).
 
     ``.mp4`` is accepted by every isolated-training card (all 23), where
     it is staged, analysed by the Muse multimodal pipeline, and converted into a
-    dual-track dataset entry (Screenwriter + Director) before any training runs.
+    director-track dataset entry before any training runs.
     """
     target = _require_target(style_key)
     filename = file.filename or "reference.txt"
@@ -522,7 +521,7 @@ async def train_isolated_style(
     req: TrainRequest,
     background_tasks: BackgroundTasks,
 ):
-    """Trigger dual-agent asynchronous training for every dataset item in a style."""
+    """Trigger director-only asynchronous training for every dataset item in a style."""
     target = _require_target(style_key)
     key = target["style_key"]
     store = _store()
@@ -548,7 +547,7 @@ async def train_isolated_style(
 
     refs = [[item["item_type"], int(item["id"])] for item in items]
     agent_override = _agents(req.target_agents) if req.target_agents else None
-    background_tasks.add_task(_run_dual_agent_training, key, refs, agent_override)
+    background_tasks.add_task(_run_director_training, key, refs, agent_override)
     return {
         "status": "STARTED",
         "style_key": key,
@@ -561,7 +560,7 @@ async def train_isolated_style(
             if item["item_type"] == "file" and item.get("media_type") == "video/mp4"
         ),
         "notes_count": sum(1 for item in items if item["item_type"] == "note"),
-        "agents": agent_override or ["screenwriter", "director"],
+        "agents": agent_override or ["director"],
     }
 
 
@@ -571,7 +570,7 @@ def _index_text_item(
     item: dict[str, Any],
     agents_override: list[str] | None = None,
 ) -> None:
-    """Chunk a file/note into both agent tracks and index into strict namespaces."""
+    """Chunk a file/note into the director track and index into the strict namespace."""
     item_type = str(item["item_type"])
     item_id = int(item["id"])
     text = str(item.get("content") or item.get("extracted_text") or "")
@@ -606,12 +605,9 @@ def _index_text_item(
     store.replace_chunks(target["style_key"], item_type, item_id, chunks)
     errors: list[str] = []
     statuses: dict[str, str] = {}
-    for agent in agents:
-        bridge = SCREENWRITER_URL if agent == "screenwriter" else DIRECTOR_URL
-        endpoint = (
-            "/knowledge/ingest" if agent == "screenwriter"
-            else "/api/v1/director/knowledge/ingest"
-        )
+    for agent in agents:  # director only (screenwriter trainer removed)
+        bridge = DIRECTOR_URL
+        endpoint = "/api/v1/director/knowledge/ingest"
         track_chunks = [chunk for chunk in chunks if chunk["track"] == agent]
         ok = False
         try:
@@ -619,11 +615,10 @@ def _index_text_item(
                 resp = client.post(
                     f"{bridge}{endpoint}",
                     json={
-                        "namespace": target["screenwriter_namespace"] if agent == "screenwriter"
-                        else target["director_namespace"],
+                        "namespace": target["director_namespace"],
                         "chunks": track_chunks,
                     },
-                    headers={} if agent == "screenwriter" else _headers(),
+                    headers=_headers(),
                 )
             if resp.status_code in (200, 201):
                 ok = True
@@ -672,31 +667,6 @@ def _enqueue_director(row: dict[str, Any], target: dict[str, Any]) -> tuple[bool
         return False, None, f"Director HTTP {resp.status_code}: {resp.text[:200]}"
     except Exception as exc:
         return False, None, f"Director bridge error: {exc}"
-
-
-def _ingest_screenwriter(row: dict[str, Any], target: dict[str, Any]) -> tuple[bool, str | None, str | None]:
-    payload = {
-        "url": row["normalized_url"],
-        "style_code": target["screenwriter_namespace"],
-        "style_family": target["style_family"],
-        "title": row.get("title") or target["name"],
-    }
-    try:
-        with httpx.Client(timeout=180.0) as client:
-            resp = client.post(
-                f"{SCREENWRITER_URL}/ingest/youtube",
-                json=payload,
-            )
-        if resp.status_code not in (200, 201):
-            return False, None, f"Screenwriter HTTP {resp.status_code}: {resp.text[:200]}"
-        data = resp.json()
-        job_id = str(data.get("job_id") or data.get("source_key") or "")
-        state = str(data.get("status") or "").lower()
-        if state in ("completed", "ok", "success", "skipped"):
-            return True, job_id, None
-        return False, job_id, str(data.get("error_message") or data.get("detail") or "Screenwriter ingest failed")
-    except Exception as exc:
-        return False, None, f"Screenwriter bridge error: {exc}"
 
 
 def _ensure_video_analysis(
@@ -751,7 +721,7 @@ def _ensure_video_analysis(
     return store.get_item(target["style_key"], "file", item_id)
 
 
-def _run_dual_agent_training(
+def _run_director_training(
     style_key: str, item_refs: list[list[Any]], agent_override: list[str] | None = None
 ) -> None:
     target = get_isolated_training_target(style_key)
@@ -783,8 +753,6 @@ def _run_dual_agent_training(
         errors: list[str] = []
         director_failed = False
         director_pending = False
-        screenwriter_done = "screenwriter" not in agents
-        screenwriter_failed = False
 
         if "director" in agents:
             ok, job_id, err = _enqueue_director(row, target)
@@ -801,21 +769,7 @@ def _run_dual_agent_training(
                 director_failed = True
                 errors.append(err or "Director enqueue failed")
 
-        if "screenwriter" in agents:
-            ok, job_id, err = _ingest_screenwriter(row, target)
-            store.update_item(
-                "url",
-                item_id,
-                screenwriter_job_id=job_id,
-                screenwriter_status="completed" if ok else "failed",
-                error_message=err,
-            )
-            screenwriter_done = ok
-            if not ok:
-                screenwriter_failed = True
-                errors.append(err or "Screenwriter ingest failed")
-
-        if director_failed or screenwriter_failed:
+        if director_failed:
             store.update_item(
                 "url",
                 item_id,
@@ -823,7 +777,7 @@ def _run_dual_agent_training(
                 error_message="; ".join(errors) or "Training failed",
             )
             summary["url"]["failed"] += 1
-        elif director_pending or not screenwriter_done:
+        elif director_pending:
             store.update_item(
                 "url",
                 item_id,
@@ -911,15 +865,7 @@ def _refresh_processing_rows(store: IsolatedTrainingStore, style_key: str, max_r
         except Exception:
             continue
 
-        agents = _agents(row.get("target_agents"))
-        screenwriter_done = (
-            "screenwriter" not in agents
-            or str(row.get("screenwriter_status") or "").lower()
-            in ("completed", "ok", "success", "skipped")
-        )
-        screenwriter_failed = str(row.get("screenwriter_status") or "").lower() in ("failed", "error")
-
-        if director_status == "FAILED" or screenwriter_failed:
+        if director_status == "FAILED":
             store.update_item(
                 "url",
                 row["id"],
@@ -927,7 +873,7 @@ def _refresh_processing_rows(store: IsolatedTrainingStore, style_key: str, max_r
                 status="failed",
                 error_message=job.get("error_message") or row.get("error_message") or "Training failed",
             )
-        elif director_status == "COMPLETED" and screenwriter_done:
+        elif director_status == "COMPLETED":
             store.update_item(
                 "url",
                 row["id"],

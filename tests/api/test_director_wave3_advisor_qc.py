@@ -125,7 +125,7 @@ def _insert_character_with_states(
     return str(char_id)
 
 
-def test_director_advisor_returns_valid_matrix_codes_with_bible_and_rag_cues(
+def test_director_advisor_returns_valid_matrix_codes_with_bible_no_rag_cues(
     client: TestClient, auth_headers: dict[str, str]
 ):
     project_id = _create_project(client, auth_headers, "#Style 02")
@@ -220,7 +220,7 @@ def test_director_advisor_returns_valid_matrix_codes_with_bible_and_rag_cues(
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
     assert data["source"] == "llm_rag"
-    assert data["director_rag_hits"] == 2
+    assert data["director_rag_hits"] == 0  # Director RAG removed from screenwriter advisor.
     assert data["shot_id"] == shot_id
     assert data["bible_anchors"]["matched_character"] == "Elena"
     assert data["bible_anchors"]["active_state_code"] == "#State 02"

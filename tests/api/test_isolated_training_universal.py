@@ -28,7 +28,7 @@ from backend.app.services.isolated_training_store import (
     build_style_chunks,
     extract_text_from_bytes,
 )
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
+# ScreenwriterRAGClient deleted with the screenwriter RAG system.
 
 
 def test_catalog_contains_all_18_styles_and_special_genres():
@@ -57,7 +57,7 @@ def test_catalog_contains_all_18_styles_and_special_genres():
     assert not is_special_genre_key("cold_open")
 
 
-def test_extract_text_and_dual_track_chunks():
+def test_extract_text_and_director_track_chunks():
     text = extract_text_from_bytes("notes.txt", b"Camera lens lighting.\nDialogue hook conflict.")
     chunks = build_style_chunks(
         style_key="style_07",
@@ -69,7 +69,7 @@ def test_extract_text_and_dual_track_chunks():
         target_agents=["screenwriter", "director"],
         priority=10,
     )
-    assert {chunk["track"] for chunk in chunks} == {"screenwriter", "director"}
+    assert {chunk["track"] for chunk in chunks} == {"director"}
     assert all(chunk["namespace"] == "#Style 07" for chunk in chunks)
     assert all(chunk["priority"] == 10 for chunk in chunks)
 
@@ -223,7 +223,6 @@ def test_techniques_isolation_and_catalog_separation(tmp_path: Path, monkeypatch
 
 def test_kb_counts_prefer_special_or_technique_genre_and_style_knowledge(tmp_path: Path, monkeypatch):
     dir_db = tmp_path / "dir.db"
-    sw_db = tmp_path / "sw.db"
 
     dcon = sqlite3.connect(dir_db)
     dcon.execute("CREATE TABLE sequence_grammars (genre TEXT, style_code TEXT)")
@@ -235,25 +234,14 @@ def test_kb_counts_prefer_special_or_technique_genre_and_style_knowledge(tmp_pat
     dcon.commit()
     dcon.close()
 
-    scon = sqlite3.connect(sw_db)
-    scon.execute("CREATE TABLE craft_rules (style_code TEXT)")
-    scon.execute("CREATE TABLE scene_beats (style_code TEXT)")
-    scon.execute("CREATE TABLE dialogue_micro_patterns (style_code TEXT)")
-    scon.execute("CREATE TABLE character_voice_arcs (style_code TEXT)")
-    scon.execute("CREATE TABLE style_knowledge (namespace TEXT)")
-    scon.execute("INSERT INTO style_knowledge VALUES ('cold_open')")
-    scon.commit()
-    scon.close()
-
     monkeypatch.setattr(store_mod, "DIRECTOR_KB_DB", dir_db)
-    monkeypatch.setattr(store_mod, "SCREENWRITER_KB_DB", sw_db)
 
     store = IsolatedTrainingStore(db_path=tmp_path / "iso.db")
     styles = {entry["style_key"]: entry for entry in store.list_styles()}
     assert styles["roblox_movie"]["kb_count"] == 1
     assert styles["style_18"]["kb_count"] == 1
     assert styles["continuous_flow"]["kb_count"] == 2
-    assert styles["cold_open"]["kb_count"] == 1
+    assert styles["cold_open"]["kb_count"] == 0  # screenwriter KB removed; director KB has no cold_open rows
     assert styles["roblox_movie"]["trained_count"] == 0
 
 
@@ -331,7 +319,6 @@ def test_stackable_technique_rag_injection(monkeypatch):
             return FakeResp(404, {})
 
     monkeypatch.setattr("backend.app.domain.director_rag.httpx.AsyncClient", FakeAsyncClient)
-    monkeypatch.setattr("backend.app.services.screenwriter_rag.httpx.AsyncClient", FakeAsyncClient)
 
     async def _run():
         dir_client = DirectorRAGClient(enabled=True, base_url="http://mock-dir:8765", token="t")
@@ -349,16 +336,6 @@ def test_stackable_technique_rag_injection(monkeypatch):
         cues, _ = DirectorRAGClient.format_transpile_cues(dir_res)
         assert "Directive for continuous_flow" in cues
 
-        sw_client = ScreenwriterRAGClient(enabled=True, base_url="http://mock-sw:8766")
-        sw_res = await sw_client.retrieve_treatment_beats(
-            style_code="#Style 07",
-            premise="Hero enters hotel lobby",
-            technique_slugs=effective_project_rag_techniques(proj),
-        )
-        assert "Primary treatment beats" in sw_res["prompt_block"]
-        assert "Writer rule for continuous_flow" in sw_res["prompt_block"]
-        assert "Writer rule for cold_open" in sw_res["prompt_block"]
-        assert sw_res["telemetry"]["applied_techniques"] == ["continuous_flow", "cold_open"]
-        assert sw_res["telemetry"]["technique_hits"] == 2
+        # Screenwriter RAG block removed (service deleted).
 
     asyncio.run(_run())

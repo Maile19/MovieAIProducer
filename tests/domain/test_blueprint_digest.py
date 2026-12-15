@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from backend.app.domain.master_screenwriter_blueprint import (
-    MASTER_BLUEPRINT_PROMPT_BLOCK,
     blueprint_prompt_block_from_manifest,
     compact_blueprint_digest,
 )
@@ -37,9 +38,9 @@ def test_craft_block_uses_db_prompt_block_over_static():
     assert "Theme statement: Theme X" in block
 
 
-def test_craft_block_static_identical_when_no_db_block():
-    block = build_blueprint_craft_block(_contract(None))
-    assert block.startswith(MASTER_BLUEPRINT_PROMPT_BLOCK)
+def test_craft_block_refuses_without_selected_blueprint():
+    with pytest.raises(ValueError, match="No selected screenwriter blueprint"):
+        build_blueprint_craft_block(_contract(None))
 
 
 def test_craft_block_full_returns_verbatim_db_block():
@@ -61,9 +62,11 @@ def test_digest_caps_long_block_within_budget():
     assert "Section 1" in digest
 
 
-def test_manifest_helper_fallback_static():
-    assert blueprint_prompt_block_from_manifest(None) == MASTER_BLUEPRINT_PROMPT_BLOCK
-    assert blueprint_prompt_block_from_manifest({}) == MASTER_BLUEPRINT_PROMPT_BLOCK
+def test_manifest_helper_refuses_without_selection():
+    with pytest.raises(ValueError, match="No selected screenwriter blueprint"):
+        blueprint_prompt_block_from_manifest(None)
+    with pytest.raises(ValueError, match="No selected screenwriter blueprint"):
+        blueprint_prompt_block_from_manifest({})
 
 
 def test_pacing_metrics_respect_blueprint_wps():
@@ -109,6 +112,35 @@ def test_audio_prosody_clamped_to_blueprint_envelope():
     assert slow["speaking_rate_wps"] >= 2.6
     default = _derive_prosody("clipped urgent voice", "tense", "HARD_CUT")
     assert default["speaking_rate_wps"] == 3.0
+
+
+def test_manifest_helper_default_returns_verbatim_long_block():
+    long_block = "HDR UNIQUE\n" + "".join(
+        f"{i}. Section {i} heading\nBody sentence {i} explains the rule in detail.\n"
+        for i in range(1, 60)
+    )
+    assert blueprint_prompt_block_from_manifest({"prompt_block": long_block}) == long_block
+
+
+def test_craft_block_default_returns_verbatim_long_block():
+    long_block = "HDR UNIQUE\n" + "".join(
+        f"{i}. Section {i} heading\nBody sentence {i} explains the rule in detail.\n"
+        for i in range(1, 60)
+    )
+    block = build_blueprint_craft_block(_contract({"prompt_block": long_block}))
+    assert long_block.strip() in block
+
+
+def test_manifest_helper_refuses_selected_manifest_without_block():
+    with pytest.raises(ValueError, match="refusing static fallback"):
+        blueprint_prompt_block_from_manifest({"pillars": {"a": {"directives": ["x"]}}})
+    with pytest.raises(ValueError, match="refusing static fallback"):
+        blueprint_prompt_block_from_manifest({"prompt_block": "   "})
+
+
+def test_craft_block_refuses_selected_manifest_without_block():
+    with pytest.raises(ValueError, match="refusing static fallback"):
+        build_blueprint_craft_block(_contract({"quality_aspects": ["x"]}))
 
 
 def test_quality_evaluator_prefers_manifest_aspects_and_rubric():

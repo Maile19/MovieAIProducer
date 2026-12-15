@@ -25,7 +25,27 @@ def _valid_ranges(segs, duration):
 
 
 def _contract():
-    return resolve_blueprint_contract(preset_id="mythic_freytag_saga", total_scenes=50)
+    return resolve_blueprint_contract(
+        preset_id="mythic_freytag_saga",
+        total_scenes=50,
+        db_blueprint={
+            "id": "test-bp",
+            "slug": "master_screenwriter_blueprint",
+            "name": "Test Selected Blueprint",
+            "version": "6.1.0",
+            "tagline": "test",
+            "content": {
+                "pillars": {},
+                "quality_aspects": [],
+                "quality_rubric": {},
+                "prompt_block": "TEST SELECTED BLUEPRINT BLOCK",
+                "act_mandates": {"1": "m1", "2": "m2", "3": "m3", "4": "m4"},
+            },
+            "evaluation_srt_refs": [],
+            "readiness_status": "siap_pakai",
+            "is_active": True,
+        },
+    )
 
 
 def _lint_shot(**over):
@@ -283,18 +303,7 @@ def test_director_malformed_segments_repaired_to_fallback():
 
 def _run_split(llm_result, coverage="classic_coverage", target=10.0):
     engine = PolyaScreenwriterEngine()
-    empty = {"prompt_block": "", "items": [], "shots": []}
-    with (
-        patch.object(engine, "_call_llm", new=AsyncMock(return_value=llm_result)),
-        patch(
-            "backend.app.domain.screenwriter.ScreenwriterRAGClient.retrieve_scene_craft",
-            new=AsyncMock(return_value=empty),
-        ),
-        patch(
-            "backend.app.domain.screenwriter.DirectorRAGClient.retrieve",
-            new=AsyncMock(return_value=empty),
-        ),
-    ):
+    with patch.object(engine, "_call_llm", new=AsyncMock(return_value=llm_result)):
         return asyncio.run(
             engine.plan_scene_shot_split(
                 scene_number=7,

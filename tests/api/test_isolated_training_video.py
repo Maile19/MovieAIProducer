@@ -206,7 +206,7 @@ def test_mp4_upload_becomes_trainable_dataset_and_clip_is_cleaned(media_env):
     assert item["duration_sec"] == 3.0
     assert item["frame_count"] == 1
     assert VIDEO_ANALYSIS_MARKDOWN.splitlines()[0] in item["extracted_text"]
-    assert item["target_agents"] == ["director", "screenwriter"]
+    assert item["target_agents"] == ["director"]
 
     # Temporary clip removed once ingestion succeeded.
     assert item["stored_path"] == ""
@@ -282,7 +282,7 @@ def test_muse_failure_is_loud_and_cleans_clip(media_env, monkeypatch):
     assert media_env.store.chunks_by_namespace("cold_open", "director") == []
 
 
-def test_training_feeds_selected_agent_track_only(media_env):
+def test_training_feeds_director_track_only(media_env):
     clip = _make_clip(Path(media_env.clip_dir.parent) / "train.mp4", seconds=3)
     upload = media_env.client.post(
         "/isolated-training/cold_open/files",
@@ -297,22 +297,22 @@ def test_training_feeds_selected_agent_track_only(media_env):
         json={"item_ids": [f"file:{item_id}"], "target_agents": ["screenwriter"]},
     )
     assert train.status_code == 202
-    assert train.json()["agents"] == ["screenwriter"]
+    # Screenwriter agent removed: selection filters to director only.
+    assert train.json()["agents"] == ["director"]
     assert train.json()["video_count"] == 1
 
     trained = media_env.store.get_item("cold_open", "file", item_id)
     assert trained["status"] == "trained"
-    assert trained["screenwriter_status"] == "completed"
-    assert trained["director_status"] in (None, "")
+    assert trained["director_status"] == "completed"
     assert trained["chunk_count"] > 0
 
     screenwriter_chunks = media_env.store.chunks_by_namespace("cold_open", "screenwriter")
     director_chunks = media_env.store.chunks_by_namespace("cold_open", "director")
-    assert screenwriter_chunks
-    assert all(chunk["namespace"] == "cold_open" for chunk in screenwriter_chunks)
-    assert director_chunks == []
+    assert director_chunks
+    assert all(chunk["namespace"] == "cold_open" for chunk in director_chunks)
+    assert screenwriter_chunks == []
 
     ingested = [call for call in _FakeBridgeClient.calls if "ingest" in call[0]]
     assert len(ingested) == 1
     tracks = {chunk["track"] for chunk in ingested[0][1]["chunks"]}
-    assert tracks == {"screenwriter"}
+    assert tracks == {"director"}

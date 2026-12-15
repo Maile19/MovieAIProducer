@@ -98,7 +98,7 @@ class ScreenwriterBlueprintModel(Base):
     )
     # Editable blueprint text payload (JSON):
     # {
-    #   "prompt_block": str,                 # MASTER_BLUEPRINT_PROMPT_BLOCK equivalent
+    #   "prompt_block": str,                 # selected blueprint prompt block (dynamic SSOT)
     #   "pillars": {pillar_key: {"directives": [str, ...], "separation_rule"?: str, "aspects"?: [str]}},
     #   "quality_aspects": [str, ...],       # 6-aspect evaluation keys
     #   "quality_rubric": {aspect: str},     # rubric text per aspect

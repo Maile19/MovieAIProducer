@@ -24,16 +24,13 @@ from pydantic import BaseModel, Field, field_validator
 
 from backend.app.core.config import get_settings
 from backend.app.domain.catalog import LIGHTING_MATRIX, STYLE_CATALOG, validate_matrix_code
-from backend.app.domain.director_rag import DirectorRAGClient
 from backend.app.domain.time_segments import TimeSegment, normalize_time_segments
 from backend.app.domain.isolated_training_catalog import (
     effective_project_rag_style,
     effective_project_rag_techniques,
     normalize_cinematic_techniques,
 )
-from backend.app.services.screenwriter_rag import ScreenwriterRAGClient
 from backend.app.domain.master_screenwriter_blueprint import (  # STEP 2 core dramaturgy
-    MASTER_BLUEPRINT_PROMPT_BLOCK,
     build_scene_metadata,
     clean_narrative_goal,
     default_scale_mode,
@@ -534,13 +531,13 @@ def _apply_deterministic_anti_repetition(
 
 
 def evaluate_master_blueprint_quality(treatment: dict[str, Any] | None, contract: Any = None) -> dict[str, Any]:
-    """STEP 2 pillar 6: deterministic 6-aspect quality gate over a treatment payload.
+    """Deterministic quality gate over a treatment/act payload vs the selected blueprint.
 
-    Additive only — never mutates the treatment. Returns per-aspect verdicts,
-    an overall score (0-100), and advisory warnings. Consumers (scenes/QC) may
-    surface warnings without breaking existing response fields.
+    Returns per-aspect verdicts, an overall score (0-100), and rubric warnings.
+    Generation paths enforce BLUEPRINT_QC_MIN_SCORE via _blueprint_qc_gate
+    (one feedback regenerate, then block). Never mutates the payload.
     """
-    from backend.app.domain.master_screenwriter_blueprint import QUALITY_ASPECTS, QUALITY_RUBRIC
+    # Aspects/rubric come only from the selected blueprint manifest (no static defaults).
 
     t = treatment or {}
     acts = [a for a in (t.get("acts") or []) if isinstance(a, dict)]
@@ -576,21 +573,70 @@ def evaluate_master_blueprint_quality(treatment: dict[str, Any] | None, contract
     # SSOT: prefer the contract's DB manifest aspects/rubric when present.
     manifest = getattr(contract, "blueprint_manifest", None) if contract is not None else None
     manifest = manifest if isinstance(manifest, dict) else {}
-    aspect_names = [str(a) for a in (manifest.get("quality_aspects") or []) if str(a).strip()] or list(QUALITY_ASPECTS)
-    rubric = manifest.get("quality_rubric") if isinstance(manifest.get("quality_rubric"), dict) and manifest.get("quality_rubric") else QUALITY_RUBRIC
+    aspect_names = [str(a) for a in (manifest.get("quality_aspects") or []) if str(a).strip()]
+    rubric = manifest.get("quality_rubric") if isinstance(manifest.get("quality_rubric"), dict) else {}
     scored_aspects = {name: aspects.get(name, "warn") for name in aspect_names}
     warnings = [f"{name}: {rubric.get(name, '')}" for name in aspect_names if scored_aspects.get(name) != "pass"]
     score = int(round(100 * sum(1 for v in scored_aspects.values() if v == "pass") / max(1, len(scored_aspects))))
     return {"aspects": scored_aspects, "score": score, "warnings": warnings, "rubric": dict(rubric)}
 
 
-def build_blueprint_craft_block(contract: Any, genre_tone: str = "", premise: str = "", *, full: bool = False) -> str:
+BLUEPRINT_QC_MIN_SCORE = 70
+
+
+def _blueprint_qc_gate(evaluation: dict[str, Any] | None) -> list[str]:
+    """Failing aspect names when below the QC threshold; [] = pass or no aspects defined."""
+    if not evaluation:
+        return []
+    aspects = evaluation.get("aspects") or {}
+    if not aspects:
+        return []
+    if int(evaluation.get("score") or 0) >= BLUEPRINT_QC_MIN_SCORE:
+        return []
+    return [name for name, verdict in aspects.items() if verdict != "pass"]
+
+
+def _blueprint_qc_feedback(evaluation: dict[str, Any] | None) -> str:
+    """Prompt feedback block listing failing aspects with their rubric guidance."""
+    failing = _blueprint_qc_gate(evaluation)
+    if not failing:
+        return ""
+    rubric = (evaluation or {}).get("rubric") or {}
+    lines = [
+        f"BLUEPRINT QC FAILED (score {(evaluation or {}).get('score')}/100, minimum {BLUEPRINT_QC_MIN_SCORE}). "
+        "Your previous output failed these blueprint aspects — fix every one below while keeping the JSON schema identical:"
+    ]
+    for name in failing:
+        guide = str(rubric.get(name) or "").strip()
+        lines.append(f"- {name}: {guide}" if guide else f"- {name}")
+    return "\n".join(lines)
+
+
+def _act_qc_payload(scenes: list[dict[str, Any]], treatment: dict[str, Any] | None) -> dict[str, Any]:
+    """Build a scorer payload from generated scenes (act-level collective text)."""
+    t = treatment or {}
+    goal_text = " ".join(
+        " ".join(str(s.get(k) or "") for k in ("slugline", "narrative_goal", "dialogue"))
+        for s in scenes
+        if isinstance(s, dict)
+    )
+    payload: dict[str, Any] = {
+        "acts": [{"dramatic_goal": goal_text, "key_beat": goal_text}],
+        "plant_and_payoff_map": list(t.get("plant_and_payoff_map") or []),
+    }
+    for key in ("want_vs_need", "fair_play_twist_plan", "micro_fluctuation_plan", "theme", "logline", "dramatic_premise"):
+        payload[key] = str(t.get(key) or "")
+    return payload
+
+
+def build_blueprint_craft_block(contract: Any, genre_tone: str = "", premise: str = "", *, full: bool = True) -> str:
     """STEP 2 shared craft block injected into treatment + act prompts.
 
     SSOT: when the contract carries a DB blueprint manifest, its
-    ``prompt_block`` drives this block (compact digest by default, verbatim
-    with ``full=True``). The static ``MASTER_BLUEPRINT_PROMPT_BLOCK`` is
-    only the fallback when no DB manifest/block is present.
+    ``prompt_block`` drives this block verbatim by default so the full
+    active blueprint quality reaches the LLM (compact digest only with
+    ``full=False``). A missing selected-blueprint block raises instead of
+    falling back to any static source.
     """
     from backend.app.domain.master_screenwriter_blueprint import (
         TREATMENT_DIGEST_MAX_CHARS,
@@ -975,7 +1021,16 @@ CONTINUITY & ANTI-LOOPING (STRICT):
 1. PERSISTENT STATE TRACKING: Track object states (e.g., 'titan_core_stone'). If 'shattered' or 'destroyed', all references to breaking/activating it are forbidden.
 2. FINAL SCENE LOCK: Once resolution line triggered (e.g., 'The road is open. Let us walk.'), generation terminates immediately; siege/combat callbacks forbidden.
 3. SLIDING WINDOW DEDUPLICATION: Reject all duplicate or near-duplicate lines (semantic similarity > 0.75)."""
-POLYA_SCREENWRITER_SYSTEM_PROMPT = POLYA_SCREENWRITER_SYSTEM_PROMPT + "\n\n" + MASTER_BLUEPRINT_PROMPT_BLOCK
+# Static blueprint block removed: the system prompt carries identity only.
+# Blueprint quality comes solely from the user-selected dynamic blueprint,
+# injected verbatim into user prompts by the generation paths below.
+
+# Focused system prompt for blueprint-driven generation (treatment/variants/
+# act scenes): no competing identity directives, blueprint block is the
+# sole dramaturgy source in the user message.
+SCREENWRITER_BLUEPRINT_SYSTEM_PROMPT = """You are Polya AI — master screenwriter generating story structure and scenes.
+Follow the [MASTER BLUEPRINT (ACTIVE DB)] block in the user prompt in full; it is the sole dramaturgy source for this generation.
+Output STRICT valid JSON conforming exactly to the requested schema. No commentary, markdown prose, or preamble outside the JSON."""
 
 
 
@@ -1031,13 +1086,14 @@ class PolyaScreenwriterEngine:
             "model": self.model,
             "messages": messages,
             "response_format": {"type": "json_object"},
-            "temperature": 0.75,
+            "temperature": 0.3,
+            "max_tokens": 32768,
             "stream": False,
         }
 
         raw_content = ""
         attempts = 2
-        request_timeout = min(float(self.timeout), 90.0)
+        request_timeout = float(self.timeout)
         last_exc: Exception | None = None
         for attempt in range(1, attempts + 1):
             try:
@@ -1134,15 +1190,8 @@ class PolyaScreenwriterEngine:
         context: ProjectNarrativeContext,
         roles: list[str] | str | None = None,
     ) -> str:
-        """Fetch Voice DNA & 5-State Arc guidance from Screenwriter RAG (graceful empty fallback)."""
-        rag_res = await ScreenwriterRAGClient.retrieve_character_voice(
-            style_code=context.master_style_code,
-            genre_tone=context.genre_tone,
-            roles=roles,
-            top_k=3,
-        )
-        block = str(rag_res.get("prompt_block") or "").strip()
-        return f"\n{block}\n" if block else ""
+        """Screenwriter RAG removed: voice guidance comes only from the selected blueprint and project context."""
+        return ""
 
     async def generate_cast_ensemble(
         self,
@@ -1426,21 +1475,7 @@ OUTPUT SCHEMA (Return strictly this JSON object):
         item = dict(current_item or {})
         item_name = str(item.get("name") or "").strip()
 
-        rag_result = await DirectorRAGClient.retrieve(
-            scene_beat=(
-                f"{context.title} {resolved_type} variation for {resolved_code}"
-                f"{f' ({item_name})' if item_name else ''}: {additional_notes or context.genre_tone}"
-            ),
-            style_code=context.master_style_code,
-            engine="9router",
-            top_k=3,
-        )
-        rag_blocks = [
-            str(rag_result.get("director_context") or "").strip()[:700],
-            DirectorRAGClient.format_treatment_grammar(rag_result),
-            DirectorRAGClient.format_act_context(rag_result),
-        ]
-        rag_block = "\n".join(b for b in rag_blocks if b).strip()
+        rag_block = ""  # Director RAG removed from screenwriter prompts.
 
         fallback = self._procedural_world_prop_variations(
             context=context,
@@ -1949,13 +1984,7 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         family_label = family_meta.get("name", style_family)
         writing_directive = STYLE_FAMILY_WRITING_DIRECTIVES.get(style_family, "")
 
-        rag_res = await ScreenwriterRAGClient.retrieve_character_voice(
-            style_code=style_code,
-            genre_tone=genre_tone,
-            roles=[str(draft.get("role") or "PROTAGONIST")],
-            top_k=2,
-        )
-        sw_voice_block = str(rag_res.get("prompt_block") or "").strip()
+        sw_voice_block = ""  # Screenwriter RAG removed.
 
         system_prompt = (
             "You are Polya AI — Hollywood Master Screenwriter, Character Architect, and Biometric Concept Designer.\n"
@@ -2041,13 +2070,7 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         style_family = get_style_family(style_code)
         writing_directive = STYLE_FAMILY_WRITING_DIRECTIVES.get(style_family, "")
 
-        rag_res = await ScreenwriterRAGClient.retrieve_character_voice(
-            style_code=style_code,
-            genre_tone=genre_tone,
-            roles=[str(char_role)],
-            top_k=2,
-        )
-        sw_voice_block = str(rag_res.get("prompt_block") or "").strip()
+        sw_voice_block = ""  # Screenwriter RAG removed.
 
         t_field = (target_field or "all").lower().strip()
         curr_vals = current_values or {}
@@ -2178,15 +2201,9 @@ OUTPUT SCHEMA (STRICT valid JSON only):
             for l in LIGHTING_MATRIX
         )
 
-        # Retrieve Visual Grammar & Lighting Spec
-        rag_result = await DirectorRAGClient.retrieve(
-            scene_beat=f"{context.title} world-building: {context.synopsis[:100]}",
-            style_code=context.master_style_code,
-            engine="9router",
-            top_k=3
-        )
-        visual_grammar = DirectorRAGClient.format_treatment_grammar(rag_result)
-        lighting_spec = DirectorRAGClient.format_act_context(rag_result)
+        # Director RAG removed from screenwriter prompts.
+        visual_grammar = ""
+        lighting_spec = ""
 
         user_prompt = f"""PROJECT PRODUCTION BIBLE & NARRATIVE CONTEXT:
 - Film Title: {context.title}
@@ -2468,15 +2485,9 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             )
         props_str = "\n".join(prop_lines) if prop_lines else (f"- Hero Props Summary: {context.props_summary}" if context.props_summary else "No registered hero props yet.")
 
-        # Retrieve Visual Grammar & Lighting Spec
-        rag_result = await DirectorRAGClient.retrieve(
-            scene_beat=f"{context.title} continuity: {context.synopsis[:100]}",
-            style_code=context.master_style_code,
-            engine="9router",
-            top_k=3
-        )
-        visual_grammar = DirectorRAGClient.format_treatment_grammar(rag_result)
-        lighting_spec = DirectorRAGClient.format_act_context(rag_result)
+        # Director RAG removed from screenwriter prompts.
+        visual_grammar = ""
+        lighting_spec = ""
 
         user_prompt = f"""PROJECT PRODUCTION BIBLE & NARRATIVE CONTEXT:
 - Film Title: {context.title}
@@ -2806,7 +2817,12 @@ Act I dramatic goal MUST explicitly mandate:
                 f"Creator Retention Sequencer (honor exact order):\n{blocks_txt}\n"
             )
 
-        blueprint_craft_block = build_blueprint_craft_block(contract, genre, film_premise) if contract is not None else MASTER_BLUEPRINT_PROMPT_BLOCK + "\nConflict scale directive: " + scale_directive(default_scale_mode(genre, film_premise))
+        if contract is None:
+            raise RuntimeError(
+                "generate_master_treatment requires a contract resolved from the "
+                "selected blueprint; static blueprint fallback has been removed."
+            )
+        blueprint_craft_block = build_blueprint_craft_block(contract, genre, film_premise)
 
         acts_json_example = ",\n".join(
             f"""    {{
@@ -2838,69 +2854,9 @@ Scene Boundaries ({num_acts} Acts):
 {cold_open_inst}{preset_contract_block}
 {blueprint_craft_block}"""
 
-        technique_slugs = _resolve_technique_slugs(project_context, kwargs.get("cinematic_techniques"))
-        sw_struct_res, sw_rag_res, sw_voice_res, rag_result = await asyncio.gather(
-            ScreenwriterRAGClient.retrieve_structure_rules(
-                style_code=style_code,
-                structure_type=structure_type,
-                total_scenes=total_scenes,
-                query=f"{film_title} {genre} {film_premise[:220]}".strip(),
-                top_k=4,
-                technique_slugs=technique_slugs,
-            ),
-            ScreenwriterRAGClient.retrieve_treatment_beats(
-                style_code=style_code,
-                structure_type=structure_type,
-                genre_tone=genre,
-                premise=film_premise,
-                top_k=4,
-                technique_slugs=technique_slugs,
-            ),
-            ScreenwriterRAGClient.retrieve_character_voice(
-                style_code=style_code,
-                genre_tone=genre,
-                roles=[str(c.get("role") or "PROTAGONIST") for c in (characters or [])[:4]] or None,
-                top_k=2,
-            ),
-            DirectorRAGClient.retrieve(
-                scene_beat=film_premise,
-                genre=genre,
-                style_code=style_code,
-                top_k=3,
-                technique_slugs=technique_slugs,
-            ),
-        )
-        rag_telemetry = [
-            t
-            for t in (
-                sw_struct_res.get("telemetry"),
-                sw_rag_res.get("telemetry"),
-                sw_voice_res.get("telemetry"),
-                rag_result.get("telemetry"),
-            )
-            if isinstance(t, dict)
-        ]
-
-        sw_family = sw_rag_res.get("style_family") or get_style_family(style_code or "")
-        sw_directives = sw_rag_res.get("writing_directives") or {}
-        sw_struct_block = str(sw_struct_res.get("prompt_block") or "").strip()
-        sw_prompt_block = str(sw_rag_res.get("prompt_block") or "").strip()
-        sw_voice_block = str(sw_voice_res.get("prompt_block") or "").strip()
-        if sw_struct_block or sw_prompt_block or sw_directives or sw_voice_block:
-            dir_summary = sw_directives.get("pacing_rules") or STYLE_FAMILY_WRITING_DIRECTIVES.get(sw_family, "")
-            prompt += f"\n[SCREENWRITER CRAFT & DRAMATURGY] (style_family={sw_family})\n"
-            if dir_summary:
-                prompt += f"Style Pacing Directives: {dir_summary}\n"
-            if sw_struct_block:
-                prompt += f"{sw_struct_block}\n"
-            if sw_prompt_block:
-                prompt += f"{sw_prompt_block}\n"
-            if sw_voice_block:
-                prompt += f"{sw_voice_block}\n"
-
-        rag_block = DirectorRAGClient.format_treatment_grammar(rag_result)
-        if rag_block:
-            prompt += f"\n[DIRECTOR VISUAL GRAMMAR]\n{rag_block}\n"
+        # Screenwriter/Director RAG removed: the treatment prompt uses only
+        # the selected blueprint craft block + project context above.
+        rag_telemetry: list[dict[str, Any]] = []
 
         prompt += f"""
 Return a strictly valid JSON object matching this schema:
@@ -2923,41 +2879,63 @@ Return a strictly valid JSON object matching this schema:
   "want_vs_need": "Protagonist WANT vs NEED tension driving the arc"
 }}"""
 
-        messages = [
-            {"role": "system", "content": POLYA_SCREENWRITER_SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
-        ]
+        qc_evaluation: dict[str, Any] = {}
+        parsed: dict[str, Any] = {}
+        for attempt in range(2):
+            attempt_prompt = prompt
+            if _blueprint_qc_gate(qc_evaluation):
+                attempt_prompt = prompt + "\n\n" + _blueprint_qc_feedback(qc_evaluation)
+            messages = [
+                {"role": "system", "content": SCREENWRITER_BLUEPRINT_SYSTEM_PROMPT},
+                {"role": "user", "content": attempt_prompt},
+            ]
+            try:
+                parsed = await self._call_llm(messages, retry_on_parse_error=True)
+            except Exception as exc:
+                logger.error("Polya AI Master Treatment LLM execution error: %s", exc)
+                raise RuntimeError(
+                    f"Polya AI Screenwriter: Master Story Treatment generation failed due to LLM error: {exc}. "
+                    f"Strict LLM Mode prevented mock data fallback."
+                ) from exc
 
-        try:
-            parsed = await self._call_llm(messages, retry_on_parse_error=True)
-        except Exception as exc:
-            logger.error("Polya AI Master Treatment LLM execution error: %s", exc)
-            raise RuntimeError(
-                f"Polya AI Screenwriter: Master Story Treatment generation failed due to LLM error: {exc}. "
-                f"Strict LLM Mode prevented mock data fallback."
-            ) from exc
+            if not parsed or not isinstance(parsed, dict) or "acts" not in parsed:
+                raise RuntimeError(
+                    "Polya AI Screenwriter: LLM returned invalid or malformed treatment JSON. "
+                    "Strict LLM Mode prevented mock data fallback. Please retry."
+                )
 
-        if not parsed or not isinstance(parsed, dict) or "acts" not in parsed:
-            raise RuntimeError(
-                "Polya AI Screenwriter: LLM returned invalid or malformed treatment JSON. "
-                "Strict LLM Mode prevented mock data fallback. Please retry."
+            parsed_acts = parsed.get("acts", [])
+            if len(parsed_acts) != num_acts:
+                raise RuntimeError(
+                    f"Polya AI Screenwriter: LLM returned {len(parsed_acts)} acts but {num_acts} acts were required for {struct_label}. "
+                    f"Strict LLM Mode prevented mock data fallback. Please retry."
+                )
+
+            # Normalize act boundaries to exact contract bounds
+            for idx, act_item in enumerate(parsed_acts):
+                if isinstance(act_item, dict) and idx < len(bounds):
+                    act_item["act_number"] = idx + 1
+                    act_item["start_scene"] = bounds[idx][0]
+                    act_item["end_scene"] = bounds[idx][1]
+
+            qc_evaluation = evaluate_master_blueprint_quality(parsed, contract)
+            failing = _blueprint_qc_gate(qc_evaluation)
+            if not failing:
+                break
+            if attempt == 1:
+                raise RuntimeError(
+                    f"Polya AI Screenwriter: Master Story Treatment failed the blueprint quality gate "
+                    f"(score {qc_evaluation.get('score')}/100, minimum {BLUEPRINT_QC_MIN_SCORE}); "
+                    f"failing aspects: {', '.join(failing)}. "
+                    f"Strict LLM Mode blocked non-compliant output. Please retry."
+                )
+            logger.warning(
+                "blueprint_qc_retry treatment score=%s failing=%s",
+                qc_evaluation.get("score"),
+                ",".join(failing),
             )
 
-        parsed_acts = parsed.get("acts", [])
-        if len(parsed_acts) != num_acts:
-            raise RuntimeError(
-                f"Polya AI Screenwriter: LLM returned {len(parsed_acts)} acts but {num_acts} acts were required for {struct_label}. "
-                f"Strict LLM Mode prevented mock data fallback. Please retry."
-            )
-
-        # Normalize act boundaries to exact contract bounds
-        for idx, act_item in enumerate(parsed_acts):
-            if isinstance(act_item, dict) and idx < len(bounds):
-                act_item["act_number"] = idx + 1
-                act_item["start_scene"] = bounds[idx][0]
-                act_item["end_scene"] = bounds[idx][1]
-
-        parsed["blueprint_quality"] = evaluate_master_blueprint_quality(parsed, contract)
+        parsed["blueprint_quality"] = qc_evaluation
         parsed["plant_and_payoff_map"] = parsed.get("plant_and_payoff_map") or (list(contract.screenwriter_config.plant_and_payoff_map) if contract is not None else [])
         parsed["fair_play_twist_plan"] = parsed.get("fair_play_twist_plan") or (contract.screenwriter_config.fair_play_twist_plan if contract is not None else "")
         parsed["micro_fluctuation_plan"] = parsed.get("micro_fluctuation_plan") or (contract.screenwriter_config.micro_fluctuation_plan if contract is not None else "")
@@ -2999,6 +2977,7 @@ Return a strictly valid JSON object matching this schema:
         project_title: str | None = None,
         structure_type: str = "4_act",
         blueprint_contract: Any = None,
+        _qc_feedback: str = "",
     ) -> list[dict[str, Any]]:
         """Phase A Multi-Option Pitch Engine (Strict LLM Mode): generate 3 distinct narrative spines."""
         from backend.app.domain.blueprint_presets import BlueprintRuntimeContract
@@ -3061,29 +3040,9 @@ Return a strictly valid JSON object matching this schema:
             total_acts=num_acts,
         )
 
-        technique_slugs = _resolve_technique_slugs(project_context)
-        sw_rag_res, dir_rag_res = await asyncio.gather(
-            ScreenwriterRAGClient.retrieve_treatment_beats(
-                style_code=style_code,
-                structure_type=structure_type,
-                genre_tone=genre,
-                premise=film_premise,
-                top_k=3,
-                technique_slugs=technique_slugs,
-            ),
-            DirectorRAGClient.retrieve(
-                scene_beat=film_premise,
-                genre=genre,
-                style_code=style_code,
-                top_k=2,
-                technique_slugs=technique_slugs,
-            ),
-        )
-        sw_family = sw_rag_res.get("style_family") or get_style_family(style_code or "")
-        sw_directives = sw_rag_res.get("writing_directives") or {}
-        sw_block = str(sw_rag_res.get("prompt_block") or "").strip()
-        dir_block = DirectorRAGClient.format_treatment_grammar(dir_rag_res)
-        pacing_summary = sw_directives.get("pacing_rules") or STYLE_FAMILY_WRITING_DIRECTIVES.get(sw_family, "")
+        # Screenwriter/Director RAG removed: variants use only the selected blueprint.
+        sw_family = get_style_family(style_code or "")
+        pacing_summary = STYLE_FAMILY_WRITING_DIRECTIVES.get(sw_family, "")
 
         cold_open_enabled = (
             bool(contract.screenwriter_config.cold_open.enabled)
@@ -3120,22 +3079,23 @@ Return a strictly valid JSON object matching this schema:
         )
         if contract is not None:
             from backend.app.domain.master_screenwriter_blueprint import (
-                MASTER_BLUEPRINT_PROMPT_BLOCK as _STATIC_BLOCK,
                 blueprint_prompt_block_from_manifest as _bp_from_manifest,
             )
             _v_manifest = getattr(contract, "blueprint_manifest", None)
             _v_manifest = _v_manifest if isinstance(_v_manifest, dict) else {}
             _v_block = str(_v_manifest.get("prompt_block") or "").strip()
-            if _v_block and _v_block != _STATIC_BLOCK.strip():
+            if _v_manifest and not _v_block:
+                raise RuntimeError(
+                    "Selected screenwriter blueprint has no prompt_block; "
+                    "refusing to generate treatment variants without the selected blueprint."
+                )
+            if _v_block:
                 prompt += (
                     "\n[MASTER BLUEPRINT (ACTIVE DB)]\n"
-                    + _bp_from_manifest(_v_manifest, max_chars=2400)
+                    + _bp_from_manifest(_v_manifest, full=True)
                     + "\n"
                 )
-        if sw_block:
-            prompt += f"\n[SCREENWRITER CRAFT & DRAMATURGY]\n{sw_block}\n"
-        if dir_block:
-            prompt += f"\n[DIRECTOR VISUAL GRAMMAR]\n{dir_block}\n"
+        # (RAG blocks removed: selected blueprint is the sole craft source.)
 
         prompt += (
             "\nThe 3 variants MUST represent contrasting dramatic trajectories:\n"
@@ -3165,8 +3125,8 @@ Return a strictly valid JSON object matching this schema:
         )
 
         messages = [
-            {"role": "system", "content": POLYA_SCREENWRITER_SYSTEM_PROMPT},
-            {"role": "user", "content": prompt},
+            {"role": "system", "content": SCREENWRITER_BLUEPRINT_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt + ("\n\n" + _qc_feedback if _qc_feedback else "")},
         ]
         try:
             parsed = await self._call_llm(messages, retry_on_parse_error=True)
@@ -3228,15 +3188,37 @@ Return a strictly valid JSON object matching this schema:
                 "micro_fluctuation_plan": str(raw_v.get("micro_fluctuation_plan") or ""),
                 "want_vs_need": str(raw_v.get("want_vs_need") or ""),
                 "used_fallback": False,
-                "rag_telemetry": [
-                    t
-                    for t in (sw_rag_res.get("telemetry"), dir_rag_res.get("telemetry"))
-                    if isinstance(t, dict)
-                ],
+                "rag_telemetry": [],
             })
             normalized_variants[-1]["blueprint_quality"] = evaluate_master_blueprint_quality(normalized_variants[-1], contract)
         if len(normalized_variants) < 3:
             raise RuntimeError("Polya AI Screenwriter: Could not assemble 3 valid Master Treatment variants.")
+        _best_qc = max(
+            (v.get("blueprint_quality") or {} for v in normalized_variants),
+            key=lambda e: int(e.get("score") or 0),
+            default={},
+        )
+        _failing = _blueprint_qc_gate(_best_qc)
+        if _failing:
+            if not _qc_feedback:
+                return await self.generate_treatment_variants(
+                    project_context=project_context,
+                    title=title,
+                    total_scenes=total_scenes,
+                    premise=premise,
+                    characters=characters,
+                    cold_open_30s=cold_open_30s,
+                    project_title=project_title,
+                    structure_type=structure_type,
+                    blueprint_contract=blueprint_contract,
+                    _qc_feedback=_blueprint_qc_feedback(_best_qc),
+                )
+            raise RuntimeError(
+                f"Polya AI Screenwriter: Treatment variants failed the blueprint quality gate "
+                f"(best score {_best_qc.get('score')}/100, minimum {BLUEPRINT_QC_MIN_SCORE}); "
+                f"failing aspects: {', '.join(_failing)}. "
+                f"Strict LLM Mode blocked non-compliant output. Please retry."
+            )
         return normalized_variants
 
     # ==========================================================================
@@ -3258,9 +3240,10 @@ Return a strictly valid JSON object matching this schema:
         blueprint_contract: Any = None,
         prior_scene_mechanics: dict[int, list[str]] | None = None,
         prior_scene_locations: dict[int, str] | None = None,
+        _qc_feedback: str = "",
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Phase B: Generate scenes for a single Act strictly via LLM with full 8766+8765 RAG & context chaining."""
+        """Phase B: Generate scenes for a single Act strictly via LLM with selected-blueprint injection, context chaining, and QC gate."""
         from backend.app.domain.blueprint_presets import BlueprintRuntimeContract
 
         if treatment is None:
@@ -3347,7 +3330,7 @@ Return a strictly valid JSON object matching this schema:
         )
 
         # Intra-act chunking: 18 scenes per chunk to prevent token limits and timeouts
-        CHUNK_SIZE = 18
+        CHUNK_SIZE = 6
         chunks: list[tuple[int, int]] = []
         curr = start_scene
         while curr <= end_scene:
@@ -3407,58 +3390,15 @@ Return a strictly valid JSON object matching this schema:
         rag_scene_beat = f"{act_title}: {act_goal} {key_beat}".strip() or f"Act {act_number}"
 
         technique_slugs = _resolve_technique_slugs(project_context, kwargs.get("cinematic_techniques"))
-        # Engage ALL 5 Port 8766 capabilities + Port 8765 Director grammar in parallel
-        sw_struct_res, sw_act_res, sw_dlg_res, sw_voice_res, rag_act_res = await asyncio.gather(
-            ScreenwriterRAGClient.retrieve_structure_rules(
-                style_code=rag_style_code,
-                structure_type=st_type,
-                total_scenes=total_scenes,
-                query=rag_scene_beat,
-                top_k=3,
-                technique_slugs=technique_slugs,
-            ),
-            ScreenwriterRAGClient.retrieve_scene_craft(
-                style_code=rag_style_code,
-                act_number=act_number,
-                narrative_goal=rag_scene_beat,
-                duration_tier=duration_tier,
-                top_k=4,
-                technique_slugs=technique_slugs,
-            ),
-            ScreenwriterRAGClient.retrieve_dialogue_cut(
-                style_code=rag_style_code,
-                max_words=max_words if max_words > 0 else 14,
-                dialogue_text=rag_scene_beat,
-                top_k=3,
-                technique_slugs=technique_slugs,
-            ),
-            ScreenwriterRAGClient.retrieve_character_voice(
-                style_code=rag_style_code,
-                genre_tone=rag_genre,
-                roles=[str(c.get("role") or "PROTAGONIST") for c in (characters or [])[:4]] or None,
-                top_k=2,
-            ),
-            DirectorRAGClient.retrieve(
-                scene_beat=rag_scene_beat,
-                genre=rag_genre,
-                style_code=rag_style_code,
-                top_k=4,
-                technique_slugs=technique_slugs,
-            ),
-        )
-        rag_telemetry = [
-            t
-            for t in (
-                sw_struct_res.get("telemetry"),
-                sw_act_res.get("telemetry"),
-                sw_dlg_res.get("telemetry"),
-                sw_voice_res.get("telemetry"),
-                rag_act_res.get("telemetry"),
-            )
-            if isinstance(t, dict)
-        ]
-
-        rag_act_block = DirectorRAGClient.format_act_context(rag_act_res)
+        # Screenwriter/Director RAG removed: act prompts use only the
+        # user-selected blueprint (verbatim) + contract/context blocks.
+        sw_struct_res: dict[str, Any] = {}
+        sw_act_res: dict[str, Any] = {}
+        sw_dlg_res: dict[str, Any] = {}
+        sw_voice_res: dict[str, Any] = {}
+        rag_act_res: dict[str, Any] = {}
+        rag_telemetry: list[dict[str, Any]] = []
+        rag_act_block = ""
         sw_directives = sw_act_res.get("writing_directives") or {}
         sw_writing_summary = (
             " | ".join(
@@ -3483,21 +3423,22 @@ Return a strictly valid JSON object matching this schema:
         act_retention_lines = ""
         transition_contract_block = ""
         dialogue_contract_block = ""
-        blueprint_digest_block = ""
+        blueprint_block = ""
         if contract is not None:
             from backend.app.domain.master_screenwriter_blueprint import (
-                ACT_DIGEST_MAX_CHARS,
                 blueprint_prompt_block_from_manifest,
             )
             _manifest = getattr(contract, "blueprint_manifest", None)
             _manifest = _manifest if isinstance(_manifest, dict) else {}
-            from backend.app.domain.master_screenwriter_blueprint import MASTER_BLUEPRINT_PROMPT_BLOCK
             _db_block = str(_manifest.get("prompt_block") or "").strip()
-            if _db_block and _db_block != MASTER_BLUEPRINT_PROMPT_BLOCK.strip():
-                _digest = blueprint_prompt_block_from_manifest(
-                    _manifest, max_chars=ACT_DIGEST_MAX_CHARS,
+            if _manifest and not _db_block:
+                raise RuntimeError(
+                    "Selected screenwriter blueprint has no prompt_block; "
+                    "refusing to generate acts without the selected blueprint."
                 )
-                blueprint_digest_block = f"\n[MASTER BLUEPRINT (ACTIVE DB)]\n{_digest}\n"
+            if _db_block:
+                _full_block = blueprint_prompt_block_from_manifest(_manifest, full=True)
+                blueprint_block = f"\n[MASTER BLUEPRINT (ACTIVE DB)]\n{_full_block}\n"
             act_blocks = [
                 b for b in contract.retention_blocks
                 if b.enabled and (b.act_number == act_number or (start_scene <= b.scene_anchor <= end_scene))
@@ -3613,6 +3554,7 @@ Scenes 1 through 3 MUST serve as a high-velocity 30-second Cold Open hook montag
                     )
                 handover_str = "\n".join(handover_lines)
 
+            _qc_block = f"\n{_qc_feedback}\n" if _qc_feedback else ""
             prompt = f"""You are Polya AI — Master Hollywood Screenwriter.
 Write scenes for {act_title} (Act {act_number} of {num_acts}) in an ongoing cinematic feature film.
 
@@ -3631,16 +3573,13 @@ Target Scene Duration: {scene_duration} seconds per scene ({duration_tier}).
 
 Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence and active #State wear/wardrobe):
 {cast_str}
-{cold_open_instruction}{blueprint_digest_block}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
+{cold_open_instruction}{blueprint_block}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
 PERSISTENT CONTEXT FROM PREVIOUS ACTS:
 {context_str}
 
 {handover_str}
 """
-            if sw_combined_blocks:
-                prompt += f"\n[SCREENWRITER CRAFT & SCENE EXEMPLARS (PORT 8766)]\n{sw_combined_blocks}\n"
-            if rag_act_block:
-                prompt += f"\n[DIRECTOR VISUAL GRAMMAR (PORT 8765)]\n{rag_act_block}\n"
+            # (RAG blocks removed: selected blueprint is the sole craft source.)
 
             dialogue_rule_line = (
                 "- NON-VERBAL MODE: Emit ZERO spoken words. Provide vivid [SFX: ...] or [VOCALIZATION: ...] physical/audio cues only."
@@ -3664,12 +3603,8 @@ For each scene provide:
 - transition_intent (brief editorial transition cue: J_CUT / L_CUT / MATCH_CUT / HARD_CUT + audio/visual bridge)
 - visual_motif_cue (recurring prop/sensory motif anchor if applicable)
 
-DRAMATIC CRAFT & DIALOGUE CALIBRATION (Master Screenwriter Blueprint STEP 2):
-- Scene Value Shift: Every scene MUST turn an observable dramatic value (+ to - or - to +) through behavior and conflict, NOT passive summary.
-- Fair-play & payoffs: plant clues/motifs that pay off later; twists must be re-readable, never deus ex machina.
-- Micro-rhythm: vary tension / organic comedy-irony / intimacy / complication across consecutive scenes (never flat repetition); comedy is character-driven.
-- Fast subtext dialogue: sharp volleys and loaded subtext; dialogue triggers blocking/framing/angle/dynamic camera movement.
-- Anti-Exposition Rule: Show inner tension via physical action and loaded subtext; never have characters announce plot backstory or feelings on the nose.
+BLUEPRINT FIDELITY: Follow the [MASTER BLUEPRINT (ACTIVE DB)] block above in full — it is the sole dramaturgy source for this generation.
+{_qc_block}
 - Scene target duration: {scene_duration}s.
 {dialogue_rule_line}
 
@@ -3693,7 +3628,7 @@ Return valid JSON in this exact structure:
 }}"""
 
             messages = [
-                {"role": "system", "content": POLYA_SCREENWRITER_SYSTEM_PROMPT},
+                {"role": "system", "content": SCREENWRITER_BLUEPRINT_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ]
 
@@ -3774,6 +3709,35 @@ Return valid JSON in this exact structure:
                 f"advancing the core dramatic stakes through Scene {end_scene}."
             )
 
+        qc_evaluation = evaluate_master_blueprint_quality(
+            _act_qc_payload(all_generated_scenes, treatment), contract
+        )
+        failing = _blueprint_qc_gate(qc_evaluation)
+        if failing:
+            if not _qc_feedback:
+                return await self.generate_act_scenes(
+                    act_number=act_number,
+                    total_scenes=total_scenes,
+                    treatment=treatment,
+                    project_context=project_context,
+                    previous_act_summaries=previous_act_summaries,
+                    characters=characters,
+                    duration_mode=duration_mode,
+                    cold_open_30s=cold_open_30s,
+                    premise=premise,
+                    structure_type=structure_type,
+                    blueprint_contract=blueprint_contract,
+                    prior_scene_mechanics=prior_scene_mechanics,
+                    prior_scene_locations=prior_scene_locations,
+                    _qc_feedback=_blueprint_qc_feedback(qc_evaluation),
+                )
+            raise RuntimeError(
+                f"Polya AI Screenwriter: Act {act_number} scenes failed the blueprint quality gate "
+                f"(score {qc_evaluation.get('score')}/100, minimum {BLUEPRINT_QC_MIN_SCORE}); "
+                f"failing aspects: {', '.join(failing)}. "
+                f"Strict LLM Mode blocked non-compliant scenes. Please retry this act."
+            )
+
         return {
             "act_number": act_number,
             "start_scene": start_scene,
@@ -3783,6 +3747,7 @@ Return valid JSON in this exact structure:
             "used_fallback": False,
             "scenes": all_generated_scenes,
             "rag_telemetry": rag_telemetry,
+            "blueprint_quality": qc_evaluation,
         }
 
     async def run_full_production(
@@ -3995,14 +3960,7 @@ Return valid JSON in this exact structure:
         safe_max_seconds = det["max_seconds"]
         max_allowed_words = det["max_allowed_words"]
 
-        sw_dlg_res = await ScreenwriterRAGClient.retrieve_dialogue_cut(
-            style_code=style_code,
-            max_words=max_allowed_words,
-            dialogue_text=f"{context or ''} {dialogue_text}".strip(),
-            top_k=2,
-        )
-        sw_dlg_block = str(sw_dlg_res.get("prompt_block") or "").strip()
-        resolved_family = sw_dlg_res.get("style_family") or get_style_family(style_code or "")
+        resolved_family = get_style_family(style_code or "")  # Screenwriter RAG removed.
         style_directive = STYLE_FAMILY_WRITING_DIRECTIVES.get(resolved_family, "")
         speaker_continuity = self._format_speaker_continuity_line(
             character_name=character_name,
@@ -4023,8 +3981,7 @@ Return valid JSON in this exact structure:
         )
         if speaker_continuity:
             prompt += f"\n[SPEAKER VOICE DNA & ACTIVE STATE]\n{speaker_continuity}\n"
-        if sw_dlg_block:
-            prompt += f"\n[SCREENWRITER CRAFT & SUBTEXT CUTS]\n{sw_dlg_block}\n"
+        # (Screenwriter RAG block removed.)
         prompt += (
             "\nReturn ONLY a JSON object matching this exact schema (each alternative MUST be strictly <= max_allowed_words words):\n"
             "{\n"
@@ -4228,35 +4185,11 @@ Return valid JSON in this exact structure:
         speaking_character: str | None = None,
         cinematic_techniques: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Polya AI Director Polish: Dual RAG (8766 + 8765) generating 3 selectable creative takes + backward-compatible suggestions."""
-        technique_slugs = _resolve_technique_slugs(project_context, cinematic_techniques)
-        sw_scene_res, sw_dlg_res, dir_res = await asyncio.gather(
-            ScreenwriterRAGClient.retrieve_scene_craft(
-                style_code=style_code,
-                act_number=act_number,
-                narrative_goal=narrative_goal,
-                duration_tier="10s_max28",
-                top_k=2,
-                technique_slugs=technique_slugs,
-            ),
-            ScreenwriterRAGClient.retrieve_dialogue_cut(
-                style_code=style_code,
-                max_words=28,
-                dialogue_text=dialogue or narrative_goal,
-                top_k=2,
-                technique_slugs=technique_slugs,
-            ),
-            DirectorRAGClient.retrieve(
-                scene_beat=f"{slugline}: {narrative_goal}",
-                style_code=style_code,
-                top_k=2,
-                technique_slugs=technique_slugs,
-            ),
-        )
-        sw_scene_block = str(sw_scene_res.get("prompt_block") or "").strip()
-        sw_dlg_block = str(sw_dlg_res.get("prompt_block") or "").strip()
-        dir_block = DirectorRAGClient.format_act_context(dir_res)
-        style_family = sw_scene_res.get("style_family") or get_style_family(style_code)
+        """Polya AI Director Polish: 3 selectable creative takes + backward-compatible suggestions. RAG removed: context comes from the project/blueprint only."""
+        sw_scene_block = ""
+        sw_dlg_block = ""
+        dir_block = ""
+        style_family = get_style_family(style_code)
         style_directive = STYLE_FAMILY_WRITING_DIRECTIVES.get(style_family, "")
 
         continuity_sections: list[str] = []
@@ -4690,31 +4623,11 @@ Return valid JSON in this exact structure:
                     "detail": "Dialogue present with transition_type='NONE'; recommend J_CUT or L_CUT audio bridge.",
                 })
 
-        # Query Polia AI Director RAG (8765) with graceful fallback
-        technique_slugs = _resolve_technique_slugs(context)
-        if include_rag:
-            try:
-                rag_result = await DirectorRAGClient.retrieve(
-                    scene_beat=f"{slugline}: {narrative_goal} {intent_notes or ''}".strip(),
-                    style_code=style_code,
-                    engine="veo",
-                    top_k=3,
-                    technique_slugs=technique_slugs,
-                )
-            except Exception as exc:
-                logger.info("director_advisor_rag_fallback: %s", exc)
-                rag_result = {"director_context": "", "shots": [], "grammars": []}
-        else:
-            rag_result = {"director_context": "", "shots": [], "grammars": []}
-        rag_hits = len(rag_result.get("shots") or []) + len(rag_result.get("grammars") or [])
-        rag_block = "\n".join(
-            b
-            for b in (
-                DirectorRAGClient.format_act_context(rag_result),
-                DirectorRAGClient.format_treatment_grammar(rag_result),
-            )
-            if b
-        ).strip()
+        # Director RAG removed from screenwriter prompts: the advisor uses
+        # only project context and deterministic heuristics below.
+        rag_result: dict[str, Any] = {"director_context": "", "shots": [], "grammars": []}
+        rag_hits = 0
+        rag_block = ""
 
         # Style-family heuristic baselines (3 distinct axes)
         env_light = None

@@ -390,7 +390,7 @@ def test_staged_llm_writer_phase_a_and_phase_b(client: TestClient, auth_headers:
                 "title": "Chronicles of Arya",
                 "logline": "A rogue operative seeks to liberate an imprisoned synthetic mind.",
                 "theme": "Liberation",
-                "dramatic_premise": "Arya defies the syndicate.",
+                "dramatic_premise": "Arya defies the syndicate. Cold open plants a brass anchor motif; want vs need subtext theme; fair-play twist clue revelation; comic irony intimacy complication release; active choice sacrifice payoff echo converges.",
                 "total_scenes": total,
                 "acts": [
                     {"act_number": 1, "act_title": "Setup", "start_scene": 1, "end_scene": b1, "dramatic_goal": "Setup", "key_beat": "Beat 1"},
@@ -416,7 +416,7 @@ def test_staged_llm_writer_phase_a_and_phase_b(client: TestClient, auth_headers:
                 {
                     "scene_number": i,
                     "slugline": f"EXT. SECTOR {i} - NIGHT",
-                    "narrative_goal": f"Arya advances beat {i}",
+                    "narrative_goal": f"Arya advances beat {i}; cold open plant anchor motif payoff echo, want need subtext theme, fair twist clue revelation, comic irony intimacy complication release, active choice sacrifice converges",
                     "primary_character": "Arya",
                     "dialogue": f"Dialogue line for scene {i}.",
                     "duration_seconds": 15.0,
@@ -664,7 +664,7 @@ def test_wave1_act5_filter_unified_pacing_zero_slapstick_and_voice_continuity(cl
                 "title": "Crimson Rain Protocol",
                 "logline": "A courier races the tide.",
                 "theme": "Duty",
-                "dramatic_premise": "One last delivery.",
+                "dramatic_premise": "One last delivery. Cold open plants a brass anchor motif; want vs need subtext theme; fair-play twist clue revelation; comic irony intimacy complication release; active choice sacrifice payoff echo converges.",
                 "acts": [
                     {"act_number": 1, "act_title": "Act I", "start_scene": 1, "end_scene": 5, "dramatic_goal": "Setup", "key_beat": "Storm"},
                     {"act_number": 2, "act_title": "Act II", "start_scene": 6, "end_scene": 10, "dramatic_goal": "Trials", "key_beat": "Flood"},
@@ -678,7 +678,7 @@ def test_wave1_act5_filter_unified_pacing_zero_slapstick_and_voice_continuity(cl
                 {
                     "scene_number": i,
                     "slugline": f"EXT. SECTOR {i} - NIGHT",
-                    "narrative_goal": f"Ren evades patrol {i}",
+                    "narrative_goal": f"Ren evades patrol {i}; cold open plant anchor motif payoff echo, want need subtext theme, fair twist clue revelation, comic irony intimacy complication release, active choice sacrifice converges",
                     "speaking_character": "Ren Sato",
                     "dialogue": "" if i <= 4 else f"Hold position {i}.",
                 }
