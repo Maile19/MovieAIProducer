@@ -65,7 +65,7 @@ def build_evidence_packet(
     scenes: list[dict[str, Any]] | None,
     *,
     beats: list[SceneBeat] | None = None,
-    max_chars: int = 26000,
+    max_chars: int = 36000,
 ) -> str:
     """Deterministic evidence packet: plans first, then every scene goal,
     with dialogue sampled systematically when the film is long."""
@@ -97,12 +97,13 @@ def build_evidence_packet(
                 f"[{beat.emotional_state_before} -> {beat.emotional_state_after}; decision: {beat.decision_or_reversal}]"
             )
     lines.append(f"Generated scenes: {len(scene_list)}")
-    # Dialogue sampling: all scenes when short, a systematic spread when long.
+    # Dialogue sampling: full dialogue for feature-scale films (<=60 scenes)
+    # so voice/subtext can actually be judged; systematic spread beyond that.
     dialogue_numbers: set[int]
-    if len(scene_list) <= 40:
+    if len(scene_list) <= 60:
         dialogue_numbers = {int(s.get('scene_number') or 0) for s in scene_list}
     else:
-        stride = max(1, len(scene_list) // 40)
+        stride = max(1, len(scene_list) // 60)
         dialogue_numbers = {int(s.get('scene_number') or 0) for s in scene_list[::stride]}
         dialogue_numbers.add(int(scene_list[-1].get('scene_number') or 0))
     for sc in scene_list:
@@ -112,7 +113,7 @@ def build_evidence_packet(
             f"{sc.get('speaking_character') or ''}: {sc.get('narrative_goal') or ''}"
         )
         if number in dialogue_numbers and str(sc.get("dialogue") or "").strip():
-            line += f" | DIALOGUE: {str(sc.get('dialogue'))[:220]}"
+            line += f" | DIALOGUE: {str(sc.get('dialogue'))[:420]}"
         lines.append(line)
     text = "\n".join(lines)
     if len(text) > max_chars:
