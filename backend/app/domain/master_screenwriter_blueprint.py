@@ -185,12 +185,38 @@ def scale_directive(scale: ScaleMode) -> str:
     return "STANDARD SCALE: escalate from personal stakes toward public consequence as acts progress."
 
 
-def build_retention_skeleton(total_scenes: int) -> list[dict[str, Any]]:
-    """Scaled retention blocks for the Master Blueprint (anchors spread across acts)."""
+def build_retention_skeleton(
+    total_scenes: int,
+    act_bounds: list[tuple[int, int]] | None = None,
+) -> list[dict[str, Any]]:
+    """Scaled retention blocks for the Master Blueprint.
+
+    With ``act_bounds`` (contract act windows), anchors are placed inside
+    their own act window (evenly spaced within the act) and blocks whose act
+    exceeds the contract act count are dropped. Without bounds, the legacy
+    fractile-over-total anchoring is preserved byte-identical.
+    """
     safe_total = max(4, min(500, int(total_scenes or 50)))
     blocks: list[dict[str, Any]] = []
+    _window_pos: dict[int, int] = {}
+    _window_counts: dict[int, int] = {}
+    if act_bounds:
+        for _act_no, *_rest in _RETENTION_SKELETON:
+            if _act_no <= len(act_bounds):
+                _window_counts[_act_no] = _window_counts.get(_act_no, 0) + 1
     for idx, (act_no, mechanic, hook_type, suffix) in enumerate(_RETENTION_SKELETON):
-        anchor = max(1, min(safe_total, int(round((idx + 1) / (len(_RETENTION_SKELETON) + 1) * safe_total)) or 1))
+        if act_bounds:
+            if act_no > len(act_bounds):
+                continue
+            _w_start, _w_end = act_bounds[act_no - 1]
+            _span = max(1, _w_end - _w_start + 1)
+            _k = _window_counts.get(act_no, 1)
+            _j = _window_pos.get(act_no, 0)
+            _window_pos[act_no] = _j + 1
+            anchor = _w_start + ((_j + 1) * _span) // (_k + 1)
+            anchor = max(_w_start, min(_w_end, anchor))
+        else:
+            anchor = max(1, min(safe_total, int(round((idx + 1) / (len(_RETENTION_SKELETON) + 1) * safe_total)) or 1))
         blocks.append({
             "block_id": f"msb-{suffix}",
             "order_index": idx,

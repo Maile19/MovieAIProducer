@@ -3278,7 +3278,7 @@ Return a strictly valid JSON object matching this schema:
             bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
             num_acts = len(bounds)
             if not (1 <= act_number <= num_acts):
-                raise ValueError(f"Invalid act number {act_number} for blueprint contract.")
+                raise ValueError(f"Invalid act number {act_number} for blueprint contract (acts 1..{num_acts}).")
             act_dist = contract.screenwriter_config.freytag_act_distribution[act_number - 1]
             start_scene, end_scene = act_dist.start_scene, act_dist.end_scene
             # Phase B follows the approved Phase A treatment ranges when the
@@ -3791,11 +3791,14 @@ Return valid JSON in this exact structure:
         project_context: ProjectNarrativeContext,
         **kwargs: Any,
     ) -> list[dict[str, Any]]:
-        """Orchestrate Act 1-5 generation with explicit loop guard."""
+        """Orchestrate act-by-act generation for the treatment's act count."""
         results = []
         world_state = {"titan_core_stone": "intact"}
+        _contract = kwargs.get("blueprint_contract")
+        _dist = getattr(getattr(_contract, "screenwriter_config", None), "freytag_act_distribution", None)
+        _num_acts = len(_dist) if _dist else len(treatment.get("acts") or []) or 4
 
-        for current_act in range(1, 6):
+        for current_act in range(1, _num_acts + 1):
             # Pass current_act to the generation logic
             logger.info("Generating Act %d...", current_act)
 

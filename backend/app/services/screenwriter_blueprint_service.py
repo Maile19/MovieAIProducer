@@ -228,6 +228,8 @@ def _validate_contract_raw(contract_raw: Any) -> dict[str, Any]:
                 raise ValueError(f"content.contract_raw.act_specs[{idx}].duration must be positive")
             if not isinstance(mandate, str):
                 raise ValueError(f"content.contract_raw.act_specs[{idx}].mandate must be a string")
+        if seen != set(range(1, len(act_specs) + 1)):
+            raise ValueError("content.contract_raw.act_specs act_number values must be sequential 1..N")
     for scalar_key in ("emotional_arc_thesis", "tagline", "name", "target_archetype", "avoid_when"):
         scalar = contract_raw.get(scalar_key)
         if scalar is not None and not isinstance(scalar, str):

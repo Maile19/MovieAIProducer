@@ -445,7 +445,13 @@ def _master_blueprint_raw(
                 "Register plants in plant_and_payoff_map; twists must be fair play.",
             ],
         },
-        "retention_blocks": build_retention_skeleton(total_scenes),
+        "retention_blocks": build_retention_skeleton(
+            total_scenes,
+            act_bounds=compute_scaled_act_bounds(
+                max(4, min(500, int(total_scenes or 50))),
+                [float(s[2]) for s in default_act_specs],
+            ),
+        ),
         "transition_rules": {
             "primary_transition": "J_CUT",
             "secondary_transition": "L_CUT",
@@ -552,7 +558,7 @@ def resolve_blueprint_contract(
     if overrides.retention_blocks:
         retention_list = [RetentionBlock(**(b.model_dump() if isinstance(b, RetentionBlock) else b)) for b in overrides.retention_blocks]
     else:
-        retention_list = [RetentionBlock(**b) for b in build_retention_skeleton(safe_total)]
+        retention_list = [RetentionBlock(**b) for b in build_retention_skeleton(safe_total, act_bounds=bounds)]
     if retention_list and overrides.reordered_retention_block_ids:
         by_id = {blk.block_id: blk for blk in retention_list}
         ordered: list[RetentionBlock] = []
@@ -589,8 +595,9 @@ def resolve_blueprint_contract(
     director_cfg = DirectorMatrixDefaults(**dir_dict)
     qc_cfg = QCThresholdsConfig(**raw["qc_thresholds"])
     manifest_qa = raw.get("blueprint_manifest", {}).get("quality_aspects") or []
+    _num_acts = len(act_items)
     sw_cfg = ScreenwriterConfig(
-        structure_type="4_act",
+        structure_type=f"{_num_acts}_act" if _num_acts in (3, 4, 5) else "4_act",
         total_scenes=safe_total,
         freytag_act_distribution=act_items,
         cold_open=cold_open_cfg,
@@ -603,7 +610,7 @@ def resolve_blueprint_contract(
         theme_statement="External conflict mirrors want vs need; subtext carries the theme, never exposition.",
         want_vs_need="Protagonist WANT (stated goal) vs NEED (unacknowledged truth) — resolved by active choice at climax.",
         plant_and_payoff_map=[],
-        fair_play_twist_plan="Plan at least one fair-play twist: plant re-readable clues in Acts 1-2, converge in Act 3, pay off by protagonist choice in Act 4.",
+        fair_play_twist_plan=f"Plan at least one fair-play twist: plant re-readable clues in Acts 1-{max(1, _num_acts - 2)}, converge in Act {max(1, _num_acts - 1)}, pay off by protagonist choice in Act {_num_acts}.",
         micro_fluctuation_plan="Vary micro-rhythm every 2-4 scenes (tension / organic comedy-irony / intimacy / complication); honor retention block order.",
         quality_aspects=list(manifest_qa) if manifest_qa else list(QUALITY_ASPECTS),
     )

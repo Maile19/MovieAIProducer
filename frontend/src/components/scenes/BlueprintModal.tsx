@@ -121,7 +121,7 @@ interface StageProgress {
 }
 
 const SCENE_OPTIONS = [
-  { count: 50, label: "50 Scenes", tier: "Flagship 5-Act", minutes: "~10 min" },
+  { count: 50, label: "50 Scenes", tier: "Flagship", minutes: "~10 min" },
   { count: 100, label: "100 Scenes", tier: "Featurette / Pilot", minutes: "~21 min" },
   { count: 200, label: "200 Scenes", tier: "Mid-Length Feature", minutes: "~42 min" },
   { count: 300, label: "300 Scenes", tier: "Standard Feature", minutes: "~63 min" },
@@ -341,11 +341,12 @@ export default function BlueprintModal({
     setColdOpenStart(Number(range[0] || 1));
     setColdOpenEnd(Number(range[1] || (nextColdMode === "extended_spectacle_180s" ? 12 : 3)));
 
+    const _maxAct = contract.screenwriter_config?.freytag_act_distribution?.length || 4;
     const rawBlocks: RetentionBlockItem[] = Array.isArray(contract.retention_blocks)
       ? contract.retention_blocks.map((b: any, i: number) => ({
           block_id: String(b.block_id || `blk_${i + 1}`),
           order_index: typeof b.order_index === "number" ? b.order_index : i,
-          act_number: Number(b.act_number || 1),
+          act_number: Math.min(Math.max(1, Number(b.act_number || 1)), _maxAct),
           scene_anchor: Number(b.scene_anchor || 1),
           scene_span: Array.isArray(b.scene_span) ? [b.scene_span[0], b.scene_span[1]] : null,
           mechanic: String(b.mechanic || ""),
@@ -555,14 +556,29 @@ export default function BlueprintModal({
     };
   };
 
-  // Compute Freytag 5-Act breakdown preview
+  // Data-driven act count: the active contract distribution is the single
+  // source of truth for preview, payloads, labels, and the live-run loop.
+  const activeDist =
+    activePreset?.contract?.screenwriter_config?.freytag_act_distribution || [];
+  const totalActs = activeDist.length || 4;
+  const contractStructureType = activePreset?.contract?.screenwriter_config?.structure_type;
+  const structureType: StructureType =
+    contractStructureType === "3_act" ||
+    contractStructureType === "4_act" ||
+    contractStructureType === "5_act" ||
+    contractStructureType === "youtube_viral"
+      ? contractStructureType
+      : totalActs === 3
+      ? "3_act"
+      : totalActs === 5
+      ? "5_act"
+      : "4_act";
+
+  // Compute Freytag breakdown preview straight from the contract distribution
   const freytagPreview = useMemo(() => {
-    const dist =
-      activePreset?.contract?.screenwriter_config?.freytag_act_distribution || [];
-    const ratios =
-      dist.length === 5
-        ? dist.map((a: any) => Number(a.ratio || 0.2))
-        : [0.14, 0.28, 0.2, 0.26, 0.12];
+    const dist = activeDist;
+    if (!dist.length) return [];
+    const ratios = dist.map((a: any) => Number(a.ratio || 1 / dist.length));
     const windows = computeActWindows(selectedScenes, ratios);
     return windows.map((w, idx) => {
       const meta = dist[idx] || {};
@@ -574,7 +590,7 @@ export default function BlueprintModal({
         mandate: meta.dramatic_mandate || "",
       };
     });
-  }, [activePreset, selectedScenes]);
+  }, [activeDist, selectedScenes]);
 
   const currentDurOpt =
     DURATION_OPTIONS.find((d) => d.id === selectedMode) || DURATION_OPTIONS[0];
@@ -607,7 +623,7 @@ export default function BlueprintModal({
         duration_mode: selectedMode,
         premise: premise.trim() || undefined,
         clear_existing: clearExisting,
-        structure_type: "5_act",
+        structure_type: structureType,
         enable_cold_open: coldOpenEnabled,
         preset_id: selectedPresetId,
         user_overrides: buildUserOverridesPayload(),
@@ -633,7 +649,7 @@ export default function BlueprintModal({
       prev
         ? {
             ...prev,
-            phase: `Dual-Agent Act ${actNum}/5: Polya Screenwriter × Director Matrix & Linter...`,
+            phase: `Dual-Agent Act ${actNum}/${totalActs}: Polya Screenwriter × Director Matrix & Linter...`,
             actStatuses: { ...prev.actStatuses, [actNum]: "writing" },
           }
         : prev
@@ -644,7 +660,7 @@ export default function BlueprintModal({
       total_scenes: selectedScenes,
       duration_mode: selectedMode,
       auto_split_shots: autoSplitShots,
-      structure_type: "5_act",
+      structure_type: structureType,
       enable_cold_open: coldOpenEnabled,
       preset_id: selectedPresetId,
       user_overrides: buildUserOverridesPayload(),
@@ -708,22 +724,18 @@ export default function BlueprintModal({
     e.preventDefault();
     if (isGenerating) return;
 
-    const totalActs = 5;
     setWizardStep(3);
     setIsGenerating(true);
     setRagTelemetry([]);
 
-    const initialStatuses: Record<number, "pending" | "writing" | "saved" | "error"> = {
-      1: "pending",
-      2: "pending",
-      3: "pending",
-      4: "pending",
-      5: "pending",
-    };
+    const initialStatuses: Record<number, "pending" | "writing" | "saved" | "error"> =
+      Object.fromEntries(
+        Array.from({ length: totalActs }, (_, i) => [i + 1, "pending"])
+      );
 
     setStageProgress({
       phase:
-        "Phase A: Locking Master Blueprint Contract & Synthesizing 5-Act Freytag Treatment (Port 8766)...",
+        `Phase A: Locking Master Blueprint Contract & Synthesizing ${totalActs}-Act Freytag Treatment (Port 8766)...`,
       treatmentGenerated: false,
       totalActs,
       actStatuses: initialStatuses,
@@ -743,7 +755,7 @@ export default function BlueprintModal({
         duration_mode: selectedMode,
         premise: premise.trim() || undefined,
         clear_existing: clearExisting,
-        structure_type: "5_act",
+        structure_type: structureType,
         enable_cold_open: coldOpenEnabled,
         selected_treatment: chosenVariant,
         preset_id: selectedPresetId,
@@ -771,7 +783,14 @@ export default function BlueprintModal({
           : prev
       );
 
-      for (let actNum = 1; actNum <= totalActs; actNum++) {
+      // Re-derive act count from the just-locked treatment contract/acts —
+      // the plan of record — before driving the per-act loop.
+      const resolvedTotalActs =
+        treatRes?.blueprint_contract?.screenwriter_config?.freytag_act_distribution?.length ||
+        (Array.isArray(treatment.acts) && treatment.acts.length) ||
+        totalActs;
+
+      for (let actNum = 1; actNum <= resolvedTotalActs; actNum++) {
         try {
           await executeSingleAct(actNum);
         } catch (actErr: any) {
@@ -794,7 +813,7 @@ export default function BlueprintModal({
         prev
           ? {
               ...prev,
-              phase: `Complete: All 5 Acts (${selectedScenes} Scenes) verified & saved to SQLite.`,
+              phase: `Complete: All ${resolvedTotalActs} Acts (${selectedScenes} Scenes) verified & saved to SQLite.`,
             }
           : prev
       );
@@ -853,7 +872,7 @@ export default function BlueprintModal({
                 </span>
               </div>
               <p className="text-xs text-obsidian-muted">
-                Select Master Blueprint Preset, calibrate 5-Act Freytag overrides &amp; shot reference hooks, then monitor live Dual-Agent execution.
+                Select Master Blueprint Preset, calibrate {totalActs}-Act Freytag overrides &amp; shot reference hooks, then monitor live Dual-Agent execution.
               </p>
             </div>
           </div>
@@ -1014,7 +1033,7 @@ export default function BlueprintModal({
                 )}
               </div>
 
-              {/* Active Preset Psychological Contract, Freytag 5-Act Bar, 7-Layer Matrix & QC */}
+              {/* Active Preset Psychological Contract, Freytag Bar (data-driven act count), 7-Layer Matrix & QC */}
               {activePreset && (
                 <div className="p-4 rounded-xl bg-elevated/60 border border-border space-y-4">
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
@@ -1036,20 +1055,20 @@ export default function BlueprintModal({
                     </div>
                   </div>
 
-                  {/* 5-Act Freytag Pyramid Live Scale Allocation */}
+                  {/* Freytag Pyramid Live Scale Allocation (data-driven act count) */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <span className="text-[11px] font-bold text-obsidian-primary flex items-center gap-1.5">
                         <Layers className="w-3.5 h-3.5 text-amber-400" />
                         <span>
-                          5-Act Freytag&apos;s Pyramid Allocation ({selectedScenes} Scenes)
+                          {totalActs}-Act Freytag&apos;s Pyramid Allocation ({selectedScenes} Scenes)
                         </span>
                       </span>
                       <span className="text-[10px] text-obsidian-muted">
                         Scaled proportionally with zero gaps
                       </span>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-5 gap-2">
+                    <div className={`grid grid-cols-1 gap-2 ${totalActs === 3 ? "sm:grid-cols-3" : totalActs === 5 ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
                       {freytagPreview.map((act) => (
                         <div
                           key={act.actNumber}
@@ -1159,7 +1178,7 @@ export default function BlueprintModal({
 
               <div className="flex items-center justify-between pt-2 border-t border-border">
                 <span className="text-[11px] text-obsidian-muted">
-                  Next: Configure Scene Count, Cold Open mode, Full 5-Act Retention Sequencer &amp; Reference Hooks.
+                  Next: Configure Scene Count, Cold Open mode, Full {totalActs}-Act Retention Sequencer &amp; Reference Hooks.
                 </span>
                 <button
                   type="button"
@@ -1563,15 +1582,15 @@ export default function BlueprintModal({
                 </div>
               </div>
 
-              {/* Refinement #2: Full 5-Act Creator Retention Sequencer */}
+              {/* Refinement #2: Creator Retention Sequencer (data-driven act count) */}
               <div className="p-4 rounded-xl bg-canvas border border-border space-y-3">
                 <div className="flex items-center justify-between">
                   <div>
                     <div className="text-xs font-bold text-obsidian-primary">
-                      Modular Retention Sequencer (Full 5-Act Reorder &amp; Anchor Control)
+                      Modular Retention Sequencer (Full {totalActs}-Act Reorder &amp; Anchor Control)
                     </div>
                     <div className="text-[10px] text-obsidian-muted">
-                      Reorder, toggle, or re-anchor retention blocks across Acts I–V before Screenwriter synthesis.
+                      Reorder, toggle, or re-anchor retention blocks across all {totalActs} acts before Screenwriter synthesis.
                     </div>
                   </div>
                   <span className="text-[10px] px-2 py-0.5 rounded bg-elevated border border-border text-obsidian-secondary">
@@ -1801,7 +1820,7 @@ export default function BlueprintModal({
                 <div className="grid grid-cols-3 gap-2 text-center">
                   <div className="p-2 rounded-lg bg-panel border border-border">
                     <div className="text-sm font-bold text-amber-400">{selectedScenes}</div>
-                    <div className="text-[10px] text-obsidian-muted">5-Act Scenes</div>
+                    <div className="text-[10px] text-obsidian-muted">{totalActs}-Act Scenes</div>
                   </div>
                   <div className="p-2 rounded-lg bg-panel border border-border">
                     <div className="text-sm font-bold text-indigo-300">
@@ -1879,7 +1898,7 @@ export default function BlueprintModal({
                 {stageProgress.logline && (
                   <div className="p-3 rounded-lg bg-panel border border-border text-xs space-y-1">
                     <div className="text-[10px] font-bold uppercase text-amber-400">
-                      Locked 5-Act Treatment
+                      Locked {totalActs}-Act Treatment
                     </div>
                     <p className="text-obsidian-primary font-medium">
                       {stageProgress.logline}
@@ -1893,7 +1912,7 @@ export default function BlueprintModal({
                 )}
 
                 <div className="space-y-2">
-                  {[1, 2, 3, 4, 5].map((actNum) => {
+                  {Array.from({ length: stageProgress.totalActs }, (_, i) => i + 1).map((actNum) => {
                     const status = stageProgress.actStatuses[actNum] || "pending";
                     const details = stageProgress.actDetails[actNum];
                     const usedFallback = stageProgress.actFallbacks[actNum];

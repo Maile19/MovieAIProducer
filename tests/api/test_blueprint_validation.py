@@ -90,6 +90,21 @@ def test_create_non_srt_ref_rejected_422(client, auth_headers):
     assert resp.status_code == 422, resp.text
 
 
+def test_generate_act_outside_contract_range_returns_422(client, auth_headers):
+    proj = client.post(
+        "/api/v1/projects", json={"title": "Act Range Film"}, headers=auth_headers
+    )
+    assert proj.status_code == 201, proj.text
+    project_id = proj.json()["data"]["id"]
+    resp = client.post(
+        f"/api/v1/projects/{project_id}/blueprint/generate-act",
+        json={"act_number": 5, "total_scenes": 50},
+        headers=auth_headers,
+    )
+    assert resp.status_code == 422, resp.text
+    assert "1..4" in resp.text
+
+
 def test_draft_cannot_be_activated(client, auth_headers):
     created = client.post(
         "/api/v1/screenwriter-blueprints",

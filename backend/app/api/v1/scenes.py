@@ -1134,6 +1134,21 @@ async def generate_blueprint_act(
         if contract is not None
         else (payload.structure_type or (treatment or {}).get("structure_type", "4_act"))
     )
+    # Data-driven act-range validation (422, not 502): the contract's act
+    # distribution is the single source of truth for how many acts exist.
+    _num_acts = (
+        len(contract.screenwriter_config.freytag_act_distribution)
+        if contract is not None
+        else len(get_act_bounds(payload.total_scenes, structure_type))
+    )
+    if not (1 <= payload.act_number <= _num_acts):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"Invalid act_number {payload.act_number}: active blueprint contract "
+                f"defines acts 1..{_num_acts} ({structure_type})."
+            ),
+        )
     cold_open_cfg = (
         contract.screenwriter_config.cold_open.model_dump(mode="json")
         if contract is not None
@@ -1231,6 +1246,19 @@ async def generate_blueprint_act(
             prior_scene_mechanics=_prior_mech,
             prior_scene_locations=_prior_loc,
         )
+    except ValueError as exc:
+        if "Invalid act number" in str(exc):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=(
+                    f"Invalid act_number {payload.act_number}: active blueprint contract "
+                    f"defines acts 1..{_num_acts} ({structure_type})."
+                ),
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Polya AI Act {payload.act_number} generation failed: {exc}",
+        ) from exc
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
@@ -1527,6 +1555,13 @@ async def batch_write_blueprint(
     )
     treatment_resp = await generate_blueprint_treatment(project_id, treatment_req, current_user, session)
     treatment_data = treatment_resp["data"]
+
+    # The treatment (driven by the active contract) is the plan of record:
+    # derive the act count from its acts, not from the payload structure.
+    _treatment_num_acts = len(treatment_data.get("acts") or []) if isinstance(treatment_data, dict) else 0
+    if _treatment_num_acts:
+        num_acts = _treatment_num_acts
+        structure_type = treatment_data.get("structure_type") or structure_type
 
     results = []
     for act in range(1, num_acts + 1):
