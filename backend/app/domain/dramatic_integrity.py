@@ -56,7 +56,13 @@ def detect_repetitions(scenes: list[dict[str, Any]]) -> dict[str, Any]:
     for sc in ordered:
         number = int(sc.get("scene_number") or 0)
         goal = str(sc.get("narrative_goal") or "")
-        dialogue = _norm_dialogue(str(sc.get("dialogue") or ""))
+        _lines = sc.get("dialogue_lines") or []
+        _line_text = " ".join(
+            str(x.get("line") or x.get("dialogue") or "")
+            for x in _lines
+            if isinstance(x, dict)
+        ).strip()
+        dialogue = _norm_dialogue(str(sc.get("dialogue") or "") or _line_text)
         words = _words(goal)
         if len(words) >= 6:
             openings.setdefault(" ".join(words[:6]), []).append(number)

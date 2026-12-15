@@ -60,6 +60,33 @@ from backend.app.infrastructure.database.models.story import (
 router = APIRouter(tags=["Scenes & Storyboard"])
 
 
+def _distribute_dialogue_lines(shots: list[dict[str, Any]], lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Distribute multi-line dialogue across a scene's shots in order.
+
+    Multi-speaker scenes keep "Speaker: line" prefixes so evaluation and
+    exports preserve attribution; single-speaker scenes keep raw lines
+    (backward compatible with the historical single-line schema).
+    """
+    usable = [
+        item for item in (lines or [])
+        if isinstance(item, dict) and str(item.get("line") or "").strip()
+    ]
+    if not shots or not usable:
+        return shots
+    multi_speaker = len({str(i.get("speaker") or "").strip() for i in usable if str(i.get("speaker") or "").strip()}) > 1
+
+    def _fmt(item: dict[str, Any]) -> str:
+        speaker = str(item.get("speaker") or "").strip()
+        text = str(item.get("line") or "").strip()
+        return f"{speaker}: {text}" if multi_speaker and speaker else text
+
+    per_shot = -(-len(usable) // len(shots))  # ceil
+    for idx, shot in enumerate(shots):
+        chunk = usable[idx * per_shot:(idx + 1) * per_shot] or [usable[-1]]
+        shot["dialogue"] = " / ".join(_fmt(c) for c in chunk)
+    return shots
+
+
 VALID_SCENE_STATUSES = {
     "PLANNED",
     "GENERATING",
@@ -1395,6 +1422,14 @@ async def generate_blueprint_act(
     shots_by_scene_num: dict[int, list[dict[str, Any]]] = director_plan["shots_by_scene"]
     dir_rag_telemetry = list(director_plan.get("rag_telemetry") or [])
     combined_rag_telemetry = treatment_rag_telemetry + sw_rag_telemetry + dir_rag_telemetry
+
+    # Multi-line dialogue: distribute attributed exchanges across shots.
+    for _prep in prepared_scenes:
+        _lines = _prep.get("dialogue_lines") or []
+        if len(_lines) > 1:
+            _distribute_dialogue_lines(
+                shots_by_scene_num.get(int(_prep["scene_number"]), []), _lines
+            )
 
     # Clear existing scenes for this specific act in this project
     await session.execute(

@@ -725,6 +725,7 @@ def build_scene_metadata(
     payoff_targets: list[dict[str, Any]] | None = None,
     micro_beat: str = "",
     speaking_character: str = "",
+    dialogue_lines: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build structured scene_metadata dict stored on SceneModel.scene_metadata."""
     labels = list(retention_mechanisms or []) or extract_mechanic_labels(narrative_goal or "")
@@ -741,5 +742,12 @@ def build_scene_metadata(
     speaker = str(speaking_character or "").strip()
     if speaker:
         metadata["speaking_character"] = speaker
+    lines = [
+        {"speaker": str(d.get("speaker") or "").strip(), "line": str(d.get("line") or "").strip()}
+        for d in (dialogue_lines or [])
+        if isinstance(d, dict) and str(d.get("line") or "").strip()
+    ]
+    if lines:
+        metadata["dialogue_lines"] = lines
     return metadata
 

@@ -560,19 +560,52 @@ def _parse_chunk_scenes(
                     if _payoff_action
                     else []
                 )
+                _dialogue_text = str(sc.get("dialogue", "")).strip()
                 _speaker = str(sc.get("speaking_character", "")).strip() or fallback_character
+                # Multi-line dialogue schema: attributed exchanges per scene.
+                # Single-line payloads synthesize a one-element list so every
+                # downstream consumer sees the same shape (backward compatible).
+                _dialogue_lines: list[dict[str, Any]] = []
+                _raw_lines = sc.get("dialogue_lines")
+                if isinstance(_raw_lines, list):
+                    for _item in _raw_lines:
+                        if isinstance(_item, dict):
+                            _spk = str(
+                                _item.get("speaker")
+                                or _item.get("speaking_character")
+                                or ""
+                            ).strip()
+                            _txt = str(
+                                _item.get("line") or _item.get("dialogue") or _item.get("text") or ""
+                            ).strip()
+                        elif isinstance(_item, str):
+                            _spk, _txt = "", _item.strip()
+                        else:
+                            continue
+                        if _txt:
+                            _dialogue_lines.append({"speaker": _spk or _speaker, "line": _txt[:400]})
+                _dialogue_lines = _dialogue_lines[:6]
+                if not _dialogue_lines and _dialogue_text:
+                    _dialogue_lines = [{"speaker": _speaker, "line": _dialogue_text[:400]}]
+                if _dialogue_lines:
+                    if not _dialogue_text:
+                        _dialogue_text = _dialogue_lines[0]["line"]
+                    if not str(sc.get("speaking_character", "")).strip():
+                        _speaker = _dialogue_lines[0]["speaker"] or _speaker
                 _meta = build_scene_metadata(
                     narrative_goal=_raw_goal,
                     retention_mechanisms=_retention,
                     plant_phrases=[str(x) for x in (sc.get("plant_phrases") or [])],
                     payoff_targets=_payoff_targets,
                     speaking_character=_speaker,
+                    dialogue_lines=_dialogue_lines,
                 )
                 scenes_dict[s_num] = {
                     "scene_number": s_num,
                     "slugline": str(sc.get("slugline", "")).strip() or f"SCENE {s_num:03d} - INT. LOCATION - NIGHT",
                     "narrative_goal": _clean_goal or f"Act {act_number} dramatic beat.",
-                    "dialogue": str(sc.get("dialogue", "")).strip(),
+                    "dialogue": _dialogue_text,
+                    "dialogue_lines": _dialogue_lines,
                     "speaking_character": _speaker,
                     "transition_intent": str(sc.get("transition_intent", "")).strip(),
                     "visual_motif_cue": str(sc.get("visual_motif_cue", "")).strip(),
@@ -4097,6 +4130,7 @@ For each scene provide:
 - payoff_action (when this scene is in the payoff window: the literal action executing the payoff with the SAME canonical plant phrase + payoff verb from the ledger, e.g. "shatters the fractured obsidian seal bearing the crown insignia to free the dragon"; symbolic echoes do NOT count; otherwise "")
 - speaking_character (name of character speaking from active cast, or 'None' for non-verbal/SFX)
 - dialogue (pacing-calibrated spoken line reflecting speaker's Voice DNA, or [SFX: ...] atmospheric cue)
+- dialogue_lines (REQUIRED when two or more characters speak in the scene: list of {{"speaker": name, "line": spoken line}} exchanges in speaking order, 2-5 lines, alternating/reacting speakers, each line within the word cap and in that speaker's Voice DNA with subtext. A confrontation, negotiation, or revelation scene MUST NOT be a single-speaker monologue — the other party answers. speaking_character/dialogue remain the first line for compatibility.)
 - transition_intent (brief editorial transition cue: J_CUT / L_CUT / MATCH_CUT / HARD_CUT + audio/visual bridge)
 - visual_motif_cue (recurring prop/sensory motif anchor if applicable)
 
@@ -4117,7 +4151,8 @@ Return valid JSON in this exact structure:
       "plant_phrases": ["literal plant object phrase"],
       "payoff_action": "",
       "speaking_character": "{char_names[0]}",
-      "dialogue": "{'[SFX: Physical pantomime foley]' if not spoken_allowed else f'Calibrated spoken dialogue line under {max_words} words'}",
+      "dialogue": "{'[SFX: Physical pantomime foley]' if not spoken_allowed else f'First exchange line under {max_words} words'}",
+      "dialogue_lines": [{{"speaker": "{char_names[0]}", "line": "opening line with subtext"}}, {{"speaker": "{char_names[1] if len(char_names) > 1 else 'Second Character'}", "line": "reacting line that changes power or knowledge"}}],
       "transition_intent": "J_CUT -1.2s ambient pre-lap",
       "visual_motif_cue": "Recurring prop/motif cue"
     }}

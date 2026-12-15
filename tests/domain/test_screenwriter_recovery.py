@@ -342,6 +342,61 @@ def test_evidence_packet_contains_full_beats_dialogue_and_payoff_state():
     assert "Beat decisions carried forward" in packet
 
 
+def test_multiline_dialogue_parser_and_compat_synthesis():
+    from backend.app.domain.screenwriter import _parse_chunk_scenes
+
+    raw = [
+        {
+            "scene_number": 1,
+            "slugline": "INT. RIG - NIGHT",
+            "narrative_goal": "Marcus confronts Vespera over the sealed hatch",
+            "speaking_character": "Marcus Cole",
+            "dialogue": "Open the hatch, Vespera.",
+            "dialogue_lines": [
+                {"speaker": "Marcus Cole", "line": "Open the hatch, Vespera."},
+                {"speaker": "Vespera Vane", "line": "Procedure says we wait for dawn."},
+                {"speaker": "Marcus Cole", "line": "Dawn will find us sealed in."},
+            ],
+        },
+        {
+            "scene_number": 2,
+            "slugline": "INT. RIG - NIGHT",
+            "narrative_goal": "Marcus broadcasts alone after the argument",
+            "speaking_character": "Marcus Cole",
+            "dialogue": "Control, do you copy?",
+        },
+    ]
+    scenes = _parse_chunk_scenes(raw, chunk_start=1, chunk_end=2, act_number=1, fallback_character="Marcus Cole")
+    first = scenes[1]
+    assert first["speaking_character"] == "Marcus Cole"
+    assert first["dialogue"] == "Open the hatch, Vespera."
+    assert [line["speaker"] for line in first["dialogue_lines"]] == ["Marcus Cole", "Vespera Vane", "Marcus Cole"]
+    assert first["scene_metadata"]["dialogue_lines"][1]["speaker"] == "Vespera Vane"
+    # Backward compatibility: single-line payload synthesizes one-element list.
+    second = scenes[2]
+    assert second["dialogue_lines"] == [{"speaker": "Marcus Cole", "line": "Control, do you copy?"}]
+    assert second["dialogue"] == "Control, do you copy?"
+
+
+def test_distribute_dialogue_lines_across_shots():
+    from backend.app.api.v1.scenes import _distribute_dialogue_lines
+
+    lines = [
+        {"speaker": "Ana", "line": "We cannot launch tonight."},
+        {"speaker": "Bruno", "line": "Then we swim, commander."},
+        {"speaker": "Ana", "line": "Swimming is not launching."},
+    ]
+    shots = [{"shot_number": 1}, {"shot_number": 2}]
+    _distribute_dialogue_lines(shots, lines)
+    assert shots[0]["dialogue"].startswith("Ana: We cannot launch tonight.")
+    assert "Bruno: Then we swim, commander." in shots[0]["dialogue"]
+    assert shots[1]["dialogue"] == "Ana: Swimming is not launching."
+    # Single-speaker scenes keep raw text (no prefix churn).
+    solo = [{"shot_number": 1}]
+    _distribute_dialogue_lines(solo, [{"speaker": "Ana", "line": "Alone again."}])
+    assert solo[0]["dialogue"] == "Alone again."
+
+
 def test_effective_api_key_prefers_dedicated_llm_key():
     # Regression (2026-12-16): a stale OPENAI_API_KEY shadowed the valid
     # dedicated LLM_API_KEY and every 9Router call failed HTTP 401.
