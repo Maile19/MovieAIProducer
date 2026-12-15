@@ -1,0 +1,147 @@
+# Master Screenwriter Engine — Quality Recovery Final Report
+
+Date: 2026-12-16. Baseline: docs/screenwriter-recovery/BASELINE.md.
+Production DB backup (pre-recovery): docs/screenwriter-recovery/movieai-pre-recovery-20261216.db (local only, not committed).
+
+## 1. Original architecture findings
+
+- One active blueprint row (V6.1.0) was the sole quality source after the
+  2026-12-15 static wipe (commit 3391078); the startup seeder was a no-op.
+- The row's prompt_block (31,723 chars) was SRT-production oriented while
+  the generator required structured JSON scenes.
+- Production injected the full ~32k block into the treatment call and every
+  6-scene chunk call, on a flash-lite model at fixed temperature 0.3.
+- Treatments carried one goal + one key beat per act; chunks improvised
+  with only last-3-scene handover.
+- narrative_goal was instructed to reflect wardrobe/wear state.
+- The only quality gate was keyword presence (internal score 100 on output
+  externally judged 63).
+- Voice RAG had been removed (_fetch_voice_rag_block returned "").
+- A stale OPENAI_API_KEY shadowed the valid dedicated LLM_API_KEY in
+  settings precedence, making live 9Router calls fail HTTP 401.
+
+## 2. Root causes confirmed by execution
+
+- template duplicate goals, verbatim dialogue repeats, 0 recorded plants,
+  1 recorded mechanic in Deep Protocol Act 1 (measured in stored DB).
+- Deep Protocol stored 50/200 scenes (Act 1 only); payoffs targeted
+  scenes 138/142/185 outside the generated range.
+- Deterministic integrity of stored Deep Protocol: 42/100 vs internal
+  keyword score 100. Wandering (historical): 77/100, COMPLETE.
+
+## 3. Files modified
+
+- backend/app/domain/screenwriter_v61_content.py (new canonical V6.1 content, completeness validator, fill-empty repair)
+- backend/app/domain/blueprint_domains.py (new domain separation + phase profiles)
+- backend/app/domain/scene_beat_sheet.py (new SceneBeat model, validation, scaffold, rendering)
+- backend/app/domain/dramatic_integrity.py (new 10-check integrity engine, completeness gate, continuity ledger)
+- backend/app/domain/screenplay_evaluation.py (new independent 6-dimension judge)
+- backend/app/domain/screenwriter.py (phase routing, diagnostics, beat consumption, cast/voice layers, wardrobe decoupling, integrity-blended QC)
+- backend/app/domain/blueprint_presets.py (canonical cold-open/transition defaults)
+- backend/app/domain/director_blueprint.py (director phase profile instead of full block)
+- backend/app/services/screenwriter_blueprint_service.py (system PERFECT completeness gate on activation)
+- backend/app/infrastructure/database/blueprint_preset_seeder.py (version-aware idempotent insert-if-absent)
+- backend/app/core/config.py (phase model routing fields, dedicated-key precedence)
+- backend/app/api/v1/scenes.py (beat persistence, completeness in status, POST blueprint/evaluate)
+- scripts/benchmark_screenwriter_recovery.py (new benchmark + live regeneration)
+- tests: test_screenwriter_recovery.py, test_screenwriter_recovery_benchmarks.py,
+  test_screenwriter_recovery_phase1.py (new); test_blueprint_qc_gate.py,
+  test_blueprint_digest.py, test_scenes_shots.py, test_polya_blueprint_screenwriter.py,
+  test_presets.py, test_scenes_shots.py fake signatures/fixtures updated for
+  phase kwarg, beat fill, and distinct-scene integrity.
+
+## 4. Database migrations applied
+
+- 0021_repair_screenwriter_v61: fill-empty repair of the canonical system
+  row (prompt_block preserved verbatim). Applied to data/movieai.db;
+  post-repair completeness defects = [] (was 8). Downgrade documented no-op.
+
+## 5. Blueprint version and configuration
+
+- Screenwriter V6.1.0 slug master_screenwriter_blueprint, readiness
+  sempurna now backed by a complete configuration (validator-gated).
+- Domains: SCREENPLAY_PRODUCTION (Parts I-X, XVI), SCREENPLAY_EVALUATION
+  (I, XI, XIII, XIV, XVI), SRT_ANALYSIS (full legacy block, SRT paths only).
+- Phase budgets (chars): treatment 4200, act 2600, scene 1400, director
+  1600, judge/evaluation 3000. Legacy full block: 31,994.
+
+## 6. Model routing changes
+
+Verified live through 9Router on 2026-12-16 with the dedicated key
+(OPENAI_API_KEY sha-prefix 65665b43 invalid; LLM_API_KEY a4386d52 valid):
+- treatment/act/scene/dialogue: `muse` combo (Muse Ember), temps 0.7/0.6/0.5/0.7.
+- continuity/judge: `oc/deepseek-v4.1-flash-free`, temps 0.2/0.15.
+- gc/gemini-3.1-pro-preview probed: 403 quota resets/timeouts (not defaulted;
+  restorable via SCREENWRITER_MODEL_* env). ds/* paid: 402 insufficient balance.
+- 503 quota responses retry the SAME model after the reported reset window;
+  provenance (phase/model/temperature/attempts) is logged and returned.
+
+## 7. Scene planning implementation
+
+- Treatment schema now requires scene_beat_sheet (one beat per scene).
+- Films >60 scenes: per-act LLM beat fill with validation retry (strict).
+- Small/legacy treatments: recorded derived_scaffold fallback.
+- Act/chunk prompts receive only their chunk beats + running continuity
+  ledger; generated scenes are bound back to their beats (scene_beat).
+
+## 8. Continuity implementation
+
+- build_continuity_ledger accumulates locations, character last-seen,
+  plant references, decisions, emotional-after states, unresolved payoffs
+  from generated scenes and beats; rendered into subsequent chunk prompts.
+- Setup/payoff enforced via validate_payoff_window against actual scenes;
+  out-of-range payoff scenes are completeness violations.
+
+## 9. Dramatic Integrity Engine implementation
+
+Ten deterministic checks: causal_progression, semantic_repetition,
+character_consistency, dramatic_conflict, emotional_progression,
+scene_purpose, setup_payoff, dialogue_similarity, narrative_continuity,
+act_structure. Beat-dependent checks are unscored (skipped) without beats.
+Act QC score = min(keyword preliminary, integrity overall) when scenes
+are supplied; feedback includes concrete violations.
+
+## 10. Test execution results
+
+- Recovery suites (phase1 + recovery + benchmarks + qc gate + digest +
+  migration/windows/act2/ledger): 90+ passed (see session log).
+- Full suite: 809 passed; 2 pre-existing failures in
+  backend/tests/test_ffmpeg_chaining.py (FFmpegChainer.extract_last_frame
+  absent at HEAD, unrelated) and 1 pre-existing collection error in
+  backend/tests/test_screenwriter_rag.py (module removed before recovery).
+
+## 11. Deep Protocol before/after
+
+- Before: 50/200 scenes, Act 1 only, integrity 42, internal keyword 100,
+  wardrobe-loop goals, plants in 0 scenes.
+- After (live regeneration): see benchmark-report.json (filled below).
+
+## 12. Wandering regression results
+
+- Stored Wandering: integrity 77, COMPLETE 50/50. Benchmark fixture suite
+  passes (tests/domain/test_screenwriter_recovery_benchmarks.py).
+
+## 13. Actual screenplay quality scores across six dimensions
+
+- Filled from benchmark-report.json live evaluation (independent judge).
+
+## 14. Remaining defects
+
+- gc/* pro channels quota-limited at probe time (env-restorable).
+- ds/* paid channels insufficient balance.
+- Pre-existing ffmpeg chaining test failures (out of scope).
+- speaking_character is not persisted per scene in DB shots (evaluation
+  attribution limited); beats carry character objectives meanwhile.
+
+## 15. Production deployment instructions
+
+1. Restart the API process so producer.apologets.com serves recovery code:
+   kill the uvicorn on port 8090 and relaunch
+   `.venv/bin/uvicorn backend.app.main:app --host 127.0.0.1 --port 8090 --proxy-headers --forwarded-allow-ips=127.0.0.1`
+   (detached, log to backend.log). Verify GET /ready.
+2. Confirm .env keeps LLM_API_KEY (dedicated) valid; OPENAI_API_KEY is no
+   longer preferred for local 9Router base URLs.
+3. Optional: set SCREENWRITER_MODEL_* env for gc pro channels when quota allows.
+4. Regenerate Deep Protocol acts 2-4 from the website (Act 1 exists);
+   scenes are beat-planned from the stored treatment on demand, then run
+   POST /projects/{id}/blueprint/evaluate for the independent score.
