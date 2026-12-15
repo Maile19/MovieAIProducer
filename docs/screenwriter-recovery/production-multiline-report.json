@@ -1,0 +1,34 @@
+{
+  "project_id": "cc1a1a69-7c41-49f0-af6b-84cec7b0a2c1",
+  "duration_mode": "dynamic",
+  "dialogue_schema": "multi-line",
+  "elapsed_seconds": 852.2,
+  "evaluation_status": "evaluated",
+  "dimensions": {
+    "story_structure": 51,
+    "character_psychology": 48,
+    "dramatic_conflict": 50,
+    "dialogue_quality": 36,
+    "cinematic_storytelling": 40,
+    "originality_emotional_impact": 41
+  },
+  "weighted_score_uncapped": 45,
+  "effective_score": 45,
+  "completeness": {
+    "complete": true,
+    "status": "COMPLETE",
+    "required_scenes": 50,
+    "present_scenes": 50,
+    "missing_acts": [],
+    "missing_scenes": [],
+    "missing_scenes_count": 0,
+    "numbering_gaps": [],
+    "payoff_violations": [],
+    "missing_beats": [],
+    "final_act_present": true,
+    "score_cap": 100
+  },
+  "integrity_overall": 95,
+  "integrity_critical": [],
+  "judge_summary": "The packet shows a correctly labelled 50-scene architecture (inciting incident Sc1-2, threshold Sc11-12, midpoint reversal Sc25, all-is-lost Sc38, climax Sc39-41, evacuation Sc44-46) with real escalating threats and one strong character scene (Sc17) plus one distinctive antagonist voice, but almost every scene exists as a summary field plus a single exchange, so its beats are asserted rather than dramatized. Continuity fails at the seams \u2014 the rig sinks in Sc46 before Sc47 is set inside its beacon, Vance is imprisoned in Sc41 and back on the radio in Sc48, the eclipse deadline arrives at Sc40-42 with no plant, two of three symbolic payoffs are unpaid per the packet's own findings, and literal plant phrases appear in spoken dialogue in Sc42 and Sc48."
+}

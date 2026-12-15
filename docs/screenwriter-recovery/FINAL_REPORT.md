@@ -237,6 +237,35 @@ evaluation through the endpoint:
   plus staged-action fields — a generator/persistence change, not a
   scoring change. Evidence: production-dynamic-report.json.
 
+### Multi-line dialogue run (2026-12-16 later still)
+
+Scene dialogue schema upgraded to speaker-attributed multi-line
+exchanges (`dialogue_lines`, 2-5 lines when 2+ characters speak),
+parsed with single-line backward compatibility (one-element synthesis),
+persisted into scene_metadata, and distributed across shots with
+"Speaker: line" prefixes for multi-speaker scenes. Verified in the
+production database after regeneration: 49/50 scenes carry >1 dialogue
+line, 6 distinct speakers (Protagonist, Antagonist, Cole, Sarah, Vance,
+Guard), exchanges distributed across shots in order.
+
+Deep Protocol (Recovery) regenerated in dynamic mode through the
+production API and re-judged with the expanded packet (852s):
+
+- Completeness: COMPLETE (50/50, durations 15/20/20/30s verified).
+- Integrity: 95/100, zero critical violations.
+- Judge dimensions: story 51, character 48, conflict 50, dialogue 36,
+  cinematic 40, originality 41. Weighted/effective: 45.
+- Vs the single-line dynamic run (36: 50/36/40/22/30/33) every dimension
+  improved (+1/+12/+10/+14/+10/+8), dialogue most of all, confirming the
+  monologue schema was a real ceiling.
+- 95-100 verdict: FAIL (45 < 95 in every dimension). Remaining measured
+  blockers: scenes still read as summary fields with a single exchange
+  rather than staged action; continuity seams at act boundaries
+  (rig sinks Sc46 before Sc47 beacon scene; Vance imprisoned Sc41 then
+  on radio Sc48); eclipse deadline unplanted; two symbolic payoffs
+  unpaid in-window; literal plant phrases leaking into spoken dialogue.
+  Evidence: production-multiline-report.json.
+
 ## 14. Remaining defects
 
 - Scene schema allows one speaker and one dialogue line per scene
