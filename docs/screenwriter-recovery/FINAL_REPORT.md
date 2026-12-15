@@ -190,6 +190,26 @@ feedback injected, and re-judged independently:
   channels lack balance, so no stronger verified generator was available.
   Evidence: docs/screenwriter-recovery/benchmark-report-revised.json.
 
+### Production API run (website path, 2026-12-16 later)
+
+scripts/run_production_recovery.py against the live API (treatment on
+geminis, acts on muse per chunk, director shots, then the evaluate
+endpoint) created project cc1a1a69-7c41-49f0-af6b-84cec7b0a2c1
+"Deep Protocol: Zero Hour (Recovery)": 50 scenes (12/13/13/12),
+100 shots, beat_sheet_source=llm_treatment, completeness COMPLETE,
+integrity 85, elapsed 533s. Independent judge: 41 weighted
+(story 44, character 38, conflict 48, dialogue 30, cinematic 45,
+originality 42). Evidence: production-run-report.json.
+
+Judge feedback exposed one real defect: speaking_character was not
+persisted into scene_metadata, so evaluation saw unattributed dialogue.
+Fixed at the source (build_scene_metadata + parser) with a cast-name
+fallback in the evaluate endpoint for older scenes. Re-evaluation of the
+same project with attribution: 39 weighted (48/38/42/26/40/34),
+integrity 85 — within judge run variance; the stricter summary now
+criticises stacked climaxes and late re-twists instead. The 95-100 bar
+remains unmet for the packet-depth and channel reasons above.
+
 ## 14. Remaining defects
 
 - gc/* pro channels quota-limited at probe time (env-restorable).

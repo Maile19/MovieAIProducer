@@ -560,18 +560,20 @@ def _parse_chunk_scenes(
                     if _payoff_action
                     else []
                 )
+                _speaker = str(sc.get("speaking_character", "")).strip() or fallback_character
                 _meta = build_scene_metadata(
                     narrative_goal=_raw_goal,
                     retention_mechanisms=_retention,
                     plant_phrases=[str(x) for x in (sc.get("plant_phrases") or [])],
                     payoff_targets=_payoff_targets,
+                    speaking_character=_speaker,
                 )
                 scenes_dict[s_num] = {
                     "scene_number": s_num,
                     "slugline": str(sc.get("slugline", "")).strip() or f"SCENE {s_num:03d} - INT. LOCATION - NIGHT",
                     "narrative_goal": _clean_goal or f"Act {act_number} dramatic beat.",
                     "dialogue": str(sc.get("dialogue", "")).strip(),
-                    "speaking_character": str(sc.get("speaking_character", "")).strip() or fallback_character,
+                    "speaking_character": _speaker,
                     "transition_intent": str(sc.get("transition_intent", "")).strip(),
                     "visual_motif_cue": str(sc.get("visual_motif_cue", "")).strip(),
                     "is_fallback": False,

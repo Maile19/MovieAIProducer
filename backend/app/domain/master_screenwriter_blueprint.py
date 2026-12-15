@@ -724,10 +724,11 @@ def build_scene_metadata(
     plant_phrases: list[str] | None = None,
     payoff_targets: list[dict[str, Any]] | None = None,
     micro_beat: str = "",
+    speaking_character: str = "",
 ) -> dict[str, Any]:
     """Build structured scene_metadata dict stored on SceneModel.scene_metadata."""
     labels = list(retention_mechanisms or []) or extract_mechanic_labels(narrative_goal or "")
-    return {
+    metadata: dict[str, Any] = {
         "retention_mechanisms": labels,
         "mechanic_labels": labels,
         "plant_phrases": [normalize_plant_phrase(p) for p in (plant_phrases or []) if normalize_plant_phrase(p)],
@@ -735,4 +736,10 @@ def build_scene_metadata(
         "micro_beat": micro_beat or "",
         "label_source": "metadata",
     }
+    # Persisted so later evaluation can attribute dialogue to its speaker
+    # (recovery fix: unattributed dialogue was scored as narration).
+    speaker = str(speaking_character or "").strip()
+    if speaker:
+        metadata["speaking_character"] = speaker
+    return metadata
 

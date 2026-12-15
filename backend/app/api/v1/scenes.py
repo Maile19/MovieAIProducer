@@ -1657,17 +1657,41 @@ async def evaluate_blueprint_screenplay(
         if text:
             dialogue_by_scene.setdefault(str(shot.scene_id), []).append(text)
 
+    # Speaker attribution: persisted metadata first; for scenes generated
+    # before speaker persistence existed, fall back to the cast name that
+    # opens the narrative goal (unattributed dialogue reads as narration
+    # to the judge and tanks the dialogue dimension unfairly).
+    _cast_names: list[str] = []
+    try:
+        from backend.app.infrastructure.database.models.character import CharacterModel
+
+        _cast_rows = (
+            await session.execute(
+                select(CharacterModel.name).where(CharacterModel.project_id == project.id)
+            )
+        ).scalars().all()
+        _cast_names = [str(n).strip() for n in _cast_rows if str(n).strip()]
+    except Exception:
+        _cast_names = []
+
     scenes_payload: list[dict[str, Any]] = []
     for sc in scene_rows:
         meta = sc.scene_metadata if isinstance(sc.scene_metadata, dict) else {}
+        speaker = str(meta.get("speaking_character") or "").strip()
+        goal_text = sc.narrative_goal or ""
+        if not speaker and _cast_names:
+            for _name in _cast_names:
+                if goal_text.strip().lower().startswith(_name.lower()):
+                    speaker = _name
+                    break
         scenes_payload.append(
             {
                 "scene_number": int(sc.scene_number or 0),
                 "act_number": int(sc.act_number or 0),
                 "slugline": sc.slugline or "",
-                "narrative_goal": sc.narrative_goal or "",
+                "narrative_goal": goal_text,
                 "dialogue": " ".join(dialogue_by_scene.get(str(sc.id), [])),
-                "speaking_character": str(meta.get("speaking_character") or ""),
+                "speaking_character": speaker,
                 "scene_metadata": meta,
             }
         )

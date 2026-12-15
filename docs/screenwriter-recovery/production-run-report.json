@@ -1,0 +1,38 @@
+{
+  "project_id": "cc1a1a69-7c41-49f0-af6b-84cec7b0a2c1",
+  "elapsed_seconds": 532.9,
+  "batch_write_keys": [
+    "acts",
+    "message",
+    "total_scenes",
+    "total_shots",
+    "treatment"
+  ],
+  "completeness": {
+    "complete": true,
+    "status": "COMPLETE",
+    "required_scenes": 50,
+    "present_scenes": 50,
+    "missing_acts": [],
+    "missing_scenes": [],
+    "missing_scenes_count": 0,
+    "numbering_gaps": [],
+    "payoff_violations": [],
+    "missing_beats": [],
+    "final_act_present": true,
+    "score_cap": 100
+  },
+  "evaluation_status": "evaluated",
+  "dimensions": {
+    "story_structure": 44,
+    "character_psychology": 38,
+    "dramatic_conflict": 48,
+    "dialogue_quality": 30,
+    "cinematic_storytelling": 45,
+    "originality_emotional_impact": 42
+  },
+  "weighted_score_uncapped": 41,
+  "effective_score": 41,
+  "judge_summary": "This is a beat-sheet artifact rather than a playable script: the architecture is legible (Scene 1 seal, Scene 12 traitor break, Scene 22 portal midpoint, Scene 42-44 climax) but two of three planted payoffs fail deterministically, the climax is staged twice, and the 'my name is on the list' revelation is played three times. Evaluated strictly on the evidence, the dialogue column is unattributed first-person narration with no subtext or distinguishing voices, the antagonist and Sarah have no want of their own, and beat-sheet tags plus raw clue strings are embedded in the action lines \u2014 so scores across all six dimensions land in the 30-48 range.",
+  "integrity_overall": 85
+}
