@@ -397,6 +397,53 @@ def test_distribute_dialogue_lines_across_shots():
     assert solo[0]["dialogue"] == "Alone again."
 
 
+def test_state_lock_and_clock_registry_blocks():
+    from backend.app.domain.scene_beat_sheet import SceneBeat as _SB
+    from backend.app.domain.screenwriter import _build_state_lock_block
+
+    def beat(n, goal, setups=None):
+        return _SB(
+            scene_number=n, act_number=1, slugline="INT. RIG - NIGHT",
+            narrative_goal=goal, dramatic_objective=goal, character_objective="hold",
+            conflict="storm", obstacle="hatch", emotional_state_before="tense",
+            emotional_state_after="resolved", information_revealed=goal,
+            decision_or_reversal=goal, setup_references=setups or [],
+            payoff_references=[], continuity_requirements=[],
+            transition_to_next_scene="carries", estimated_duration_seconds=10.0,
+        )
+
+    prior = [
+        beat(5, "Vance is imprisoned in the brig and the hatch is sealed"),
+        beat(7, "The eclipse deadline approaches with six hours left"),
+    ]
+    block = _build_state_lock_block(prior_beats=prior, prior_scenes=[], chunk_beats=[], chunk_start=10)
+    assert "STATE LOCKS" in block
+    assert "Scene 5" in block
+    assert "CLOCK REGISTRY" in block and "Scene 7" in block
+    # First-mention chunk: instructs explicit planting.
+    block2 = _build_state_lock_block(
+        prior_beats=[], prior_scenes=[], chunk_beats=[beat(10, "The eclipse will blind the sensors at dawn")], chunk_start=10
+    )
+    assert "PLANT IT EXPLICITLY" in block2
+
+
+def test_action_lines_parser_and_packet():
+    from backend.app.domain.screenplay_evaluation import build_evidence_packet
+    from backend.app.domain.screenwriter import _parse_chunk_scenes
+
+    raw = [{
+        "scene_number": 1, "slugline": "INT. RIG - NIGHT",
+        "narrative_goal": "Marcus wrenches the jammed valve wheel against flooding steam",
+        "speaking_character": "Marcus Cole", "dialogue": "Hold the line!",
+        "action_lines": ["Marcus grips the valve wheel", "steam bursts sideways", "he locks it seated"],
+    }]
+    scenes = _parse_chunk_scenes(raw, chunk_start=1, chunk_end=1, act_number=1, fallback_character="Marcus Cole")
+    assert scenes[1]["action_lines"][0].startswith("Marcus grips")
+    assert scenes[1]["scene_metadata"]["action_lines"]
+    packet = build_evidence_packet({"title": "T"}, [scenes[1]])
+    assert "ACTION: Marcus grips the valve wheel" in packet
+
+
 def test_effective_api_key_prefers_dedicated_llm_key():
     # Regression (2026-12-16): a stale OPENAI_API_KEY shadowed the valid
     # dedicated LLM_API_KEY and every 9Router call failed HTTP 401.

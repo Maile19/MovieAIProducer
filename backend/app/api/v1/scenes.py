@@ -1288,6 +1288,33 @@ async def generate_blueprint_act(
                 _prior_loc[_pnum] = _ploc
     except Exception:
         _prior_mech, _prior_loc = {}, {}
+        _prior_rows = []
+
+    # Cross-act narrative tail: last scenes of earlier acts in full, so the
+    # seam into this act inherits exact goals/speakers instead of summaries.
+    _tail_lines: list[str] = []
+    _earlier = [
+        r for r in (_prior_rows or [])
+        if int(getattr(r, "act_number", 0) or 0) < payload.act_number
+    ]
+    for _trow in _earlier[-3:]:
+        _tmeta = getattr(_trow, "scene_metadata", None) or {}
+        _tmeta = _tmeta if isinstance(_tmeta, dict) else {}
+        _tspeaker = str(_tmeta.get("speaking_character") or "")
+        _tlines = _tmeta.get("dialogue_lines") or []
+        _tlast = ""
+        if _tlines and isinstance(_tlines[-1], dict):
+            _tlast = f"{_tlines[-1].get('speaker') or _tspeaker}: {_tlines[-1].get('line') or ''}"
+        _tail_lines.append(
+            f"- Scene {int(getattr(_trow, 'scene_number', 0) or 0)}: {getattr(_trow, 'slugline', '')} | "
+            f"Goal: {getattr(_trow, 'narrative_goal', '')} | Speaker: {_tspeaker}"
+            + (f" | Last line: {_tlast}" if _tlast else "")
+        )
+    _previous_scenes_tail = (
+        "[PREVIOUS ACT FINAL SCENES — SEAM STATE]\n" + "\n".join(_tail_lines)
+        if _tail_lines
+        else ""
+    )
 
     try:
         act_result = await writer.generate_act_scenes(
@@ -1303,6 +1330,7 @@ async def generate_blueprint_act(
             blueprint_contract=contract,
             prior_scene_mechanics=_prior_mech,
             prior_scene_locations=_prior_loc,
+            previous_scenes_tail=_previous_scenes_tail,
         )
     except ValueError as exc:
         if "Invalid act number" in str(exc):

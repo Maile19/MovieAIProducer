@@ -123,6 +123,9 @@ def build_evidence_packet(
             f"  SPEAKER: {sc.get('speaking_character') or meta.get('speaking_character') or '(unattributed)'}\n"
             f"  GOAL: {sc.get('narrative_goal') or ''}"
         )
+        _actions = sc.get("action_lines") or (meta or {}).get("action_lines") or []
+        if _actions:
+            lines.append(f"  ACTION: {' / '.join(str(a)[:160] for a in _actions)}")
         if number in dialogue_numbers and str(sc.get("dialogue") or "").strip():
             lines.append(f"  DIALOGUE: {str(sc.get('dialogue'))[:700]}")
         plants = (meta or {}).get("plant_phrases") or []

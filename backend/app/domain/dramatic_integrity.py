@@ -137,9 +137,19 @@ def _check_setup_payoff(
     ledger = [e for e in ((treatment or {}).get("plant_and_payoff_map") or []) if isinstance(e, dict)]
     if not ledger:
         return {"status": "pass", "score": 100, "violations": [], "unresolved": [], "detail": []}
+    def _scene_text(s: dict[str, Any]) -> str:
+        parts = [str(s.get("narrative_goal") or ""), str(s.get("dialogue") or ""), str(s.get("slugline") or "")]
+        _lines = s.get("dialogue_lines") or []
+        parts.extend(str(x.get("line") or "") for x in _lines if isinstance(x, dict))
+        _actions = s.get("action_lines") or []
+        parts.extend(str(a) for a in _actions)
+        _meta = s.get("scene_metadata") if isinstance(s.get("scene_metadata"), dict) else {}
+        parts.extend(str(a) for a in ((_meta or {}).get("action_lines") or []))
+        return " ".join(parts)
+
     by_number = {
         int(s.get("scene_number") or 0): {
-            "narrative_goal": s.get("narrative_goal") or "",
+            "narrative_goal": _scene_text(s),
             "dialogue": s.get("dialogue") or "",
             "slugline": s.get("slugline") or "",
         }

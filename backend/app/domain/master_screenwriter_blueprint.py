@@ -726,6 +726,7 @@ def build_scene_metadata(
     micro_beat: str = "",
     speaking_character: str = "",
     dialogue_lines: list[dict[str, Any]] | None = None,
+    action_lines: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build structured scene_metadata dict stored on SceneModel.scene_metadata."""
     labels = list(retention_mechanisms or []) or extract_mechanic_labels(narrative_goal or "")
@@ -749,5 +750,8 @@ def build_scene_metadata(
     ]
     if lines:
         metadata["dialogue_lines"] = lines
+    actions = [str(a).strip()[:300] for a in (action_lines or []) if str(a).strip()][:4]
+    if actions:
+        metadata["action_lines"] = actions
     return metadata
 

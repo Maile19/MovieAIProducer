@@ -451,6 +451,92 @@ def _slugline_location(slugline: str) -> str:
     return m.group(2).strip() if m else (slugline or "").strip().upper()
 
 
+_STATE_LOCK_RE = re.compile(
+    r"imprisoned|captured|arrested|locked away|locked up|sealed inside|"
+    r"is dead|has died|killed|destroyed|wrecked|sinking|sunk|has sunk|"
+    r"departed|abandoned the|cut off from|no longer speaks",
+    re.IGNORECASE,
+)
+_CLOCK_RE = re.compile(
+    r"eclipse|deadline|countdown|before dawn|before sunrise|hours? left|"
+    r"minutes? left|time runs out|window closes|last chance",
+    re.IGNORECASE,
+)
+
+
+def _build_state_lock_block(
+    *,
+    prior_beats: list[Any],
+    prior_scenes: list[dict[str, Any]],
+    chunk_beats: list[Any],
+    chunk_start: int,
+) -> str:
+    """Deterministic continuity locks + clock registry for one chunk.
+
+    State locks: irreversible-sounding states established in earlier beats
+    or generated scenes (imprisoned, destroyed, sunk, dead...) that later
+    scenes must not silently contradict. Clock registry: the first beat
+    that declares a deadline/eclipse/countdown and whether it was planted
+    (setup_references), so an unplanted deadline is planted on screen at
+    first mention instead of governing later scenes from nowhere.
+    """
+    lines: list[str] = []
+    lock_hits: list[str] = []
+    sources: list[tuple[int, str]] = []
+    for beat in prior_beats or []:
+        text = " ".join(
+            str(getattr(beat, f, "") or "")
+            for f in ("narrative_goal", "information_revealed", "decision_or_reversal")
+        )
+        if _STATE_LOCK_RE.search(text):
+            sources.append((int(beat.scene_number), text.strip()[:160]))
+    for sc in prior_scenes or []:
+        text = str(sc.get("narrative_goal") or "")
+        if _STATE_LOCK_RE.search(text):
+            sources.append((int(sc.get("scene_number") or 0), text.strip()[:160]))
+    seen: set[str] = set()
+    for number, text in sorted(sources):
+        key = text[:60]
+        if key in seen:
+            continue
+        seen.add(key)
+        lock_hits.append(f"Scene {number}: {text}")
+    if lock_hits:
+        lines.append("[STATE LOCKS — ESTABLISHED STATES, DO NOT CONTRADICT]")
+        lines.append(
+            "These states were established earlier. A locked/imprisoned/destroyed/sunk entity stays in that "
+            "state until you stage an explicit on-screen reversal; characters do not freely reappear, speak, "
+            "or act from places or conditions the story already closed:"
+        )
+        lines.extend(f"- {hit}" for hit in lock_hits[-4:])
+
+    all_beats = list(prior_beats or []) + list(chunk_beats or [])
+    clock_first: tuple[int, str, bool] | None = None
+    for beat in sorted(all_beats, key=lambda b: int(b.scene_number)):
+        text = " ".join(
+            str(getattr(beat, f, "") or "")
+            for f in ("narrative_goal", "dramatic_objective", "conflict", "information_revealed", "decision_or_reversal")
+        )
+        if _CLOCK_RE.search(text):
+            planted = bool(getattr(beat, "setup_references", None))
+            clock_first = (int(beat.scene_number), text.strip()[:140], planted)
+            break
+    if clock_first is not None:
+        first_scene, first_text, planted = clock_first
+        lines.append("[CLOCK REGISTRY]")
+        if first_scene < chunk_start:
+            lines.append(
+                f"- Deadline/clock first declared in Scene {first_scene}: {first_text} "
+                f"({'planted there' if planted else 'planted on screen there'}). Countdowns only move forward; never restart, extend, or silently drop the clock."
+            )
+        else:
+            lines.append(
+                f"- Deadline/clock first appears in Scene {first_scene} of this chunk: {first_text}. "
+                "PLANT IT EXPLICITLY in that scene (visible cue + plant_phrases entry) before it governs later stakes; an unplanted deadline is a defect."
+            )
+    return ("\n" + "\n".join(lines) + "\n") if lines else ""
+
+
 def _build_anti_repetition_block(
     *,
     prior_mechanics: dict[int, list[str]],
@@ -592,6 +678,12 @@ def _parse_chunk_scenes(
                         _dialogue_text = _dialogue_lines[0]["line"]
                     if not str(sc.get("speaking_character", "")).strip():
                         _speaker = _dialogue_lines[0]["speaker"] or _speaker
+                _raw_actions = sc.get("action_lines")
+                _action_lines = (
+                    [str(a).strip()[:300] for a in _raw_actions if str(a).strip()][:4]
+                    if isinstance(_raw_actions, list)
+                    else []
+                )
                 _meta = build_scene_metadata(
                     narrative_goal=_raw_goal,
                     retention_mechanisms=_retention,
@@ -599,6 +691,7 @@ def _parse_chunk_scenes(
                     payoff_targets=_payoff_targets,
                     speaking_character=_speaker,
                     dialogue_lines=_dialogue_lines,
+                    action_lines=_action_lines,
                 )
                 scenes_dict[s_num] = {
                     "scene_number": s_num,
@@ -606,6 +699,7 @@ def _parse_chunk_scenes(
                     "narrative_goal": _clean_goal or f"Act {act_number} dramatic beat.",
                     "dialogue": _dialogue_text,
                     "dialogue_lines": _dialogue_lines,
+                    "action_lines": _action_lines,
                     "speaking_character": _speaker,
                     "transition_intent": str(sc.get("transition_intent", "")).strip(),
                     "visual_motif_cue": str(sc.get("visual_motif_cue", "")).strip(),
@@ -3727,6 +3821,7 @@ Return a strictly valid JSON object matching this schema:
         blueprint_contract: Any = None,
         prior_scene_mechanics: dict[int, list[str]] | None = None,
         prior_scene_locations: dict[int, str] | None = None,
+        previous_scenes_tail: str = "",
         _qc_feedback: str = "",
         **kwargs: Any,
     ) -> dict[str, Any]:
@@ -4081,6 +4176,12 @@ Scenes 1 through 3 MUST serve as a high-velocity 30-second Cold Open hook montag
                     all_generated_scenes, treatment=treatment, beats=_act_beats
                 )
             )
+            _locks_block = _build_state_lock_block(
+                prior_beats=[b for b in _all_beats if b.scene_number < c_start],
+                prior_scenes=list(all_generated_scenes),
+                chunk_beats=_chunk_beats,
+                chunk_start=c_start,
+            )
 
             _qc_block = f"\n{_qc_feedback}\n" if _qc_feedback else ""
             prompt = f"""You are Polya AI — Master Hollywood Screenwriter.
@@ -4103,9 +4204,10 @@ Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence
 {cast_str}
 {cold_open_instruction}{blueprint_block}{_beats_block}
 {_ledger_render}
-{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
+{_locks_block}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
 PERSISTENT CONTEXT FROM PREVIOUS ACTS:
 {context_str}
+{previous_scenes_tail}
 
 {handover_str}
 """
@@ -4123,14 +4225,15 @@ Write exactly {chunk_scenes_needed} scenes from Scene {c_start} to Scene {c_end}
 For each scene provide:
 - scene_number (integer from {c_start} to {c_end})
 - slugline (standard uppercase screenplay slugline, e.g. 'EXT. LOCATION - TIME')
-- narrative_goal (the beat's dramatic action in one sentence: who does what, what changes; NEVER describe wardrobe, costume, or appearance — wardrobe is visual continuity for shot fields only, never story; follow the SCENE BEAT SHEET block above for this scene)
+- narrative_goal (STAGED present-tense action in one sentence: a named character ATTEMPTS a concrete action against a concrete obstacle and the situation CHANGES by scene end — show the attempt, never summarize feelings, themes, or outcomes; NEVER describe wardrobe, costume, or appearance — wardrobe is visual continuity for shot fields only, never story; follow the SCENE BEAT SHEET block above for this scene)
+- action_lines (2-4 short present-tense staged action beats for this scene: visible physical actions in order, e.g. attempt, obstacle hit, counter-move, turn — filmable events, not narration)
 - narrative_goal MUST be a natural dramatic action sentence. NEVER write mechanic/retention labels (e.g. "pattern interrupt", "oath cost", "intimacy beat", "surveillance reframe", "final suspense") inside narrative_goal; those belong only in the metadata fields below. Escape-token compliance: if any such label token appears anywhere in narrative_goal, the scene is invalid.
 - retention_mechanisms (list of mechanic ids for this scene, e.g. ["pattern_interrupt"]; omit or [] if none — NEVER repeat the same mechanic in scenes within 3 scenes of each other)
 - plant_phrases (literal object phrases planted or referenced, copied VERBATIM (exact words, same order) from the ACTIVE PLANT-AND-PAYOFF LEDGER block above — never a synonym, shortened variant, or generic single word like "seal")
 - payoff_action (when this scene is in the payoff window: the literal action executing the payoff with the SAME canonical plant phrase + payoff verb from the ledger, e.g. "shatters the fractured obsidian seal bearing the crown insignia to free the dragon"; symbolic echoes do NOT count; otherwise "")
 - speaking_character (name of character speaking from active cast, or 'None' for non-verbal/SFX)
 - dialogue (pacing-calibrated spoken line reflecting speaker's Voice DNA, or [SFX: ...] atmospheric cue)
-- dialogue_lines (REQUIRED when two or more characters speak in the scene: list of {{"speaker": name, "line": spoken line}} exchanges in speaking order, 2-5 lines, alternating/reacting speakers, each line within the word cap and in that speaker's Voice DNA with subtext. A confrontation, negotiation, or revelation scene MUST NOT be a single-speaker monologue — the other party answers. speaking_character/dialogue remain the first line for compatibility.)
+- dialogue_lines (REQUIRED when two or more characters speak in the scene: list of {{"speaker": name, "line": spoken line}} exchanges in speaking order, MINIMUM 3 lines, alternating/reacting speakers, each line within the word cap and in that speaker's Voice DNA with subtext; every party to the conflict speaks and reacts at least once. A confrontation, negotiation, or revelation scene MUST NOT be a single-speaker monologue — the other party answers. speaking_character/dialogue remain the first line for compatibility.)
 - transition_intent (brief editorial transition cue: J_CUT / L_CUT / MATCH_CUT / HARD_CUT + audio/visual bridge)
 - visual_motif_cue (recurring prop/sensory motif anchor if applicable)
 
@@ -4153,6 +4256,7 @@ Return valid JSON in this exact structure:
       "speaking_character": "{char_names[0]}",
       "dialogue": "{'[SFX: Physical pantomime foley]' if not spoken_allowed else f'First exchange line under {max_words} words'}",
       "dialogue_lines": [{{"speaker": "{char_names[0]}", "line": "opening line with subtext"}}, {{"speaker": "{char_names[1] if len(char_names) > 1 else 'Second Character'}", "line": "reacting line that changes power or knowledge"}}],
+      "action_lines": ["staged action beat one", "obstacle intervenes", "counter-move changes the scene"],
       "transition_intent": "J_CUT -1.2s ambient pre-lap",
       "visual_motif_cue": "Recurring prop/motif cue"
     }}
