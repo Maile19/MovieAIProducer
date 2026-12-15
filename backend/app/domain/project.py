@@ -183,8 +183,11 @@ class Project(Entity):
         # key simply map to None.
         merged_settings = dict(settings or {})
         if creative_brief is None and "creative_brief" in merged_settings:
-            creative_brief = CreativeBrief.from_dict(
-                merged_settings.pop("creative_brief")
+            raw_brief = merged_settings.pop("creative_brief")
+            # An explicit null brief is a legacy row with no brief attached,
+            # not a malformed payload.
+            creative_brief = (
+                CreativeBrief.from_dict(raw_brief) if raw_brief is not None else None
             )
         elif creative_brief is not None and "creative_brief" in merged_settings:
             raise BusinessRuleValidationException(
