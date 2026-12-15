@@ -141,7 +141,7 @@ class Settings(BaseSettings):
 
     # LLM Screenplay Writer Configuration
     llm_base_url: str = "http://127.0.0.1:8080/v1"
-    llm_api_key: str = "sk-3f8dbe69b93ed880-df5qur-b3936273"
+    llm_api_key: str = ""  # set via env/.env (OPENAI_API_KEY or LLM_API_KEY); never hardcode
     llm_model: str = "geminis"
     screenwriter_llm_model: str = "gemini/gemini-3.5-flash-lite"
     llm_timeout_seconds: float = 180.0
@@ -154,7 +154,7 @@ class Settings(BaseSettings):
 
     @property
     def effective_llm_api_key(self) -> str:
-        return self.openai_api_key or self.llm_api_key or "sk-3f8dbe69b93ed880-df5qur-b3936273"
+        return self.openai_api_key or self.llm_api_key or ""
 
     # Polia AI Director RAG Bridge (Local Port 8765)
     polia_rag_enabled: bool = True
