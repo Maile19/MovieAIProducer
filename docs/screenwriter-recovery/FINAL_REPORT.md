@@ -166,6 +166,30 @@ channels sustain the treatment+beats response within timeout;
 (2) dialogue-depth iteration using judge revision instructions;
 (3) re-judge. No score was hardcoded or threshold-adjusted at any point.
 
+### Revision iteration (judge-feedback, muse acts)
+
+scripts/revise_deep_protocol.py: re-judged the previous regeneration
+(32/100 in this run's thinner packet: no beat sheet, summary-only
+treatment), harvested its weaknesses/revision instructions (3,500 chars),
+regenerated treatment+beats on the fast channel, then regenerated all
+four acts on the `muse` channel in per-chunk calls (split request — the
+single-call muse treatment that timed out is avoided) with the judge
+feedback injected, and re-judged independently:
+
+- Revised screenplay: 50/50 scenes COMPLETE, integrity 100, per-act
+  integrity 88/88/88/92, unique goals 50/50, all act calls model=muse
+  phase=scene attempts=1. Elapsed 566s.
+- Judge (same run, comparable pair): 32 -> 39 weighted.
+  Revised dimensions: story 45, character 36, conflict 43, dialogue 24,
+  cinematic 47, originality 37.
+- 95-100 bar: NOT met. Concrete remaining blockers: (a) judge evidence
+  packet compresses scenes to one-line summaries with dialogue sampled
+  at 220 chars, starving dialogue/character evidence; (b) the 10s /
+  28-word micro-scene format caps dialogue depth and voice separation;
+  (c) gc/* pro channels remain quota-blocked (403 resets) and ds/* paid
+  channels lack balance, so no stronger verified generator was available.
+  Evidence: docs/screenwriter-recovery/benchmark-report-revised.json.
+
 ## 14. Remaining defects
 
 - gc/* pro channels quota-limited at probe time (env-restorable).

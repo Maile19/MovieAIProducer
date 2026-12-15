@@ -1,0 +1,445 @@
+{
+  "elapsed_seconds": 566.2,
+  "channels": {
+    "treatment": "geminis",
+    "act_scene": "muse",
+    "judge": "oc/deepseek-v4.1-flash-free (default)"
+  },
+  "previous_judge_scores": {
+    "story_structure": 28,
+    "character_psychology": 34,
+    "dramatic_conflict": 32,
+    "dialogue_quality": 30,
+    "cinematic_storytelling": 35,
+    "originality_emotional_impact": 33
+  },
+  "previous_weighted": 32,
+  "judge_feedback_used": "- [story_structure] weakness: Two mutually exclusive endings (self-sacrifice in core at Scenes 30-38 vs. live rescue at Scenes 39-42) with no bridge, destroying causal continuity.\n- [story_structure] weakness: Climax is resolved by Scene 41, so the entire Act 4 sequence (Scenes 42-50) lacks dramatic necessity and reads as an unrelated second story.\n- [story_structure] weakness: Vespera's 'trap' set in Scene 23 never pays off; the opposition thread dies without a decision.\n- [story_structure] weakness: Scene-level goals in Scenes 3-6, 13-14, 17, 19 are information transfers, not causal turning points.\n- [story_structure] fix: Pick one outcome: either Marcus dies sealing the monolith (Scenes 30-38) or he survives (Scenes 39-42). Delete the contradictory sequence and rewrite the remaining acts so the purge/final seal is a single irreversible act with one result.\n- [story_structure] fix: Cut or fold Scenes 43-50 into a compressed 2-3 scene coda that resolves the question the film actually asked (did the truth survive Vespera's cover-up?), and plant the audit/liability confrontation earlier (e.g., Scene 6 or 11) so it is set up.\n- [story_structure] fix: Convert Scenes 3-6 from discovery reports into decisions with cost \u2014 each discovery must force a choice that closes a door.\n- [story_structure] fix: Resolve Maren's sacrifice (Scene 27) consistently: either she dies and a survivor replaces her in Scene 42, or her return must be dramatized as an escape with cost.\n- [story_structure] fix: Rework Scene 23's trap so it fires in the climax; give Vespera one active counter-move after Scene 22 rather than passive observation.\n- [character_psychology] weakness: No dramatized dilemma where Marcus's loyalty is tested at cost to himself; the flip to rebellion is reflexive, not chosen.\n- [character_psychology] weakness: Antagonist Vespera has no interiority or vulnerability \u2014 she is a policy statement, not a person.\n- [character_psychology] weakness: Bram's turn/defeat is narrated by Marcus rather than chosen by Bram.\n- [character_psychology] weakness: Orin and Maren lack distinct wants; their dialogue is interchangeable plot relay.\n- [character_psychology] weakness: Transformation at Scenes 45-46 is asserted through aphorism rather than demonstrated by a costly choice.\n- [character_psychology] fix: Insert a scene between Scenes 4 and 12 in which Marcus must enforce a punitive protocol on a crew member who is right, and sees the consequence \u2014 the rebellion must cost him his self-image, not just his access.\n- [character_psychology] fix: Give Vespera one scene of private cost (a person on the rig she cannot sacrifice, or a threat from her own employer) so her line in Scene 31 becomes tragic rather than quoth-the-villain.\n- [character_psychology] fix: Let Bram make an on-screen decision in Scene 28 \u2014 have him choose to stand down or to fire against his own orders \u2014 and show the consequence.\n- [character_psychology] fix: Differentiate Orin (physical/technical, deals in machinery) from Maren (signal/voice, deals in transmission and sacrifice); give each one private want that conflicts with Marcus's plan.\n- [character_psychology] fix: Replace Scenes 45-46's aphorisms with a single concrete action that proves Marcus now values people over protocol (e.g., he refuses an order, at real cost), and let that be the transformation image.\n- [dramatic_conflict] weakness: Opposition collapses after Act 2; Vespera never forces Marcus to pay a price mid-story.\n- [dramatic_",
+  "acts": {
+    "1": {
+      "scenes": 12,
+      "blueprint_quality_score": 80,
+      "integrity_overall": 88,
+      "model_provenance": {
+        "phase": "scene",
+        "model": "muse",
+        "temperature": 0.5,
+        "attempts": 1
+      }
+    },
+    "2": {
+      "scenes": 13,
+      "blueprint_quality_score": 80,
+      "integrity_overall": 88,
+      "model_provenance": {
+        "phase": "scene",
+        "model": "muse",
+        "temperature": 0.5,
+        "attempts": 1
+      }
+    },
+    "3": {
+      "scenes": 13,
+      "blueprint_quality_score": 80,
+      "integrity_overall": 88,
+      "model_provenance": {
+        "phase": "scene",
+        "model": "muse",
+        "temperature": 0.5,
+        "attempts": 1
+      }
+    },
+    "4": {
+      "scenes": 12,
+      "blueprint_quality_score": 83,
+      "integrity_overall": 92,
+      "model_provenance": {
+        "phase": "scene",
+        "model": "muse",
+        "temperature": 0.5,
+        "attempts": 1
+      }
+    }
+  },
+  "scenes_generated": 50,
+  "integrity_overall": 100,
+  "integrity_critical": [],
+  "evaluation_status": "evaluated",
+  "dimensions": {
+    "story_structure": 45,
+    "character_psychology": 36,
+    "dramatic_conflict": 43,
+    "dialogue_quality": 24,
+    "cinematic_storytelling": 47,
+    "originality_emotional_impact": 37
+  },
+  "weighted_score_uncapped": 39,
+  "effective_score": 39,
+  "completeness": {
+    "complete": true,
+    "status": "COMPLETE",
+    "required_scenes": 50,
+    "present_scenes": 50,
+    "missing_acts": [],
+    "missing_scenes": [],
+    "missing_scenes_count": 0,
+    "numbering_gaps": [],
+    "payoff_violations": [],
+    "missing_beats": [],
+    "final_act_present": true,
+    "score_cap": 100
+  },
+  "judge_summary": "The script has a legible premise, a labeled four-act spine with a genuine midpoint reversal (Scene 19), and one standout original mechanic in which the hum is both the monolith's pulse and the override code (Scenes 44, 47), but the logic breaks between Scene 26's welded-safe pods and Scene 41's lifeboat escape, and the climax resolves the same, sacrifice three times (Scenes 42, 48, 49). The evidence is also only in compressed one-line scene summaries, in which every character speaks in the same clipped technical-cadence and every revelation is announced rather than staged (Scenes 4, 19, 34), and the key supporting turns (Maren in Scene 28, Bram in Scene 32, Vespera in Scenes 33 and 40) arrive with no setup.",
+  "scenes": [
+    {
+      "scene_number": 1,
+      "slugline": "INT. DRILL DECK - NIGHT",
+      "narrative_goal": "Marcus Cole initiates an emergency lockdown as the rig groans under a gravity surge and a mysterious hum fills the drill deck.",
+      "dialogue": "Lockdown. Seal the drill deck now. That mysterious hum is climbing through the hull plates, and gravity readings are spiking.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 2,
+      "slugline": "INT. COMMAND CENTER - CONTINUOUS",
+      "narrative_goal": "Vespera Vane dismisses Marcus Cole's warnings and orders him to ignore the anomaly readings, concealing what she knows about their origin.",
+      "dialogue": "Ignore the readings, Commander. Weather. Instruments. Faults. Why are you inventing a crisis on my rig again tonight?",
+      "speaking_character": "Vespera Vane"
+    },
+    {
+      "scene_number": 3,
+      "slugline": "INT. ENGINE ROOM - NIGHT",
+      "narrative_goal": "Orin Weaver-Born shows Marcus Cole that the structural damage is systemic and warns him the rig is being pulled downward into a death trap.",
+      "dialogue": "Marcus, listen to the frame. Stress is systemic, keel plates bending inward, and the whole rig is being pulled down.",
+      "speaking_character": "Orin Weaver-Born"
+    },
+    {
+      "scene_number": 4,
+      "slugline": "INT. MARCUS'S QUARTERS - MORNING",
+      "narrative_goal": "Marcus Cole wrestles with his contract in his quarters and chooses to follow Vespera Vane's orders, suppressing his instinct that the rig is unsafe.",
+      "dialogue": "Contract says hold position. Orders say stand down. I feel the deck wrong in my teeth, but I will obey.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 5,
+      "slugline": "INT. RIG CORRIDOR - DAY",
+      "narrative_goal": "Marcus Cole follows the increasingly loud mysterious hum through the rig corridor and decides to investigate its source below deck.",
+      "dialogue": "That mysterious hum is louder here. It is not machinery. It is counting. Pulse, pause, pulse, pause, like a heartbeat below us.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 6,
+      "slugline": "INT. COMMAND CENTER - DAY",
+      "narrative_goal": "Marcus Cole confronts Vespera Vane over the falsified structural logs, realizes she knows about the monolith, and decides to investigate the rig on his own.",
+      "dialogue": "You knew about the monolith before the readings spiked. You buried the logs. Why, Vespera? What are you drilling us into?",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 7,
+      "slugline": "INT. COMM STATION - DAY",
+      "narrative_goal": "Marcus asks Maren to break the corporate firewall, and she agrees to help him send a signal despite the encrypted jamming that has cut the rig off-grid.",
+      "dialogue": "Jamming's layered, Marcus. Corporate firewall just cut our uplink, we're off-grid, invisible. I can force a burst through. I'll help you.",
+      "speaking_character": "Maren Kross"
+    },
+    {
+      "scene_number": 8,
+      "slugline": "INT. MESS HALL - DAY",
+      "narrative_goal": "Marcus earns Orin's trust in the mess hall as Orin reveals the mysterious hum comes from an ancient monolith, and they agree to trace it together.",
+      "dialogue": "I didn't trust the readings, Marcus. Pulse, pause, pulse, that's not rock stress. That rhythm's older than this rig. We'll trace it together.",
+      "speaking_character": "Orin Weaver-Born"
+    },
+    {
+      "scene_number": 9,
+      "slugline": "INT. SECURITY OFFICE - NIGHT",
+      "narrative_goal": "After three failed attempts to open the locked structural logs, Marcus hacks the security terminal and discovers Vespera sealed the falsified records.",
+      "dialogue": "First lockout. Second lockout. Third, Vespera's personal seal. Fine. Protocol says wait. I'm done waiting. Watch this terminal obey me.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 10,
+      "slugline": "INT. BRIDGE - NIGHT",
+      "narrative_goal": "Marcus plays Kiran's encoded warning on the bridge amid the mysterious hum and learns Kiran was silenced for documenting the falsified logs, realizing he is next to be targeted.",
+      "dialogue": "Marcus, they silenced me for writing this down. The logs lie because the truth would stop the drill. You're next if you read them.",
+      "speaking_character": "Kiran Brightshield"
+    },
+    {
+      "scene_number": 11,
+      "slugline": "INT. HANGAR - NIGHT",
+      "narrative_goal": "Bram confronts Marcus in the hangar to protect Vespera's orders, and Marcus escapes Bram's physical dominance by slipping away into the rig.",
+      "dialogue": "Stop. Hands visible. Vespera's orders, Cole. That terminal stays dark. Move again and I break the hand that touched it.",
+      "speaking_character": "Bram Hollowed"
+    },
+    {
+      "scene_number": 12,
+      "slugline": "EXT. RIG DECK - NIGHT",
+      "narrative_goal": "Marcus crosses onto the storm-lashed deck as the mysterious hum swells and the sinking rig lurches beneath him, and he cuts his survival contract to commit to saving the crew.",
+      "dialogue": "Contract's void. I cut it myself. Feel that deck drop? Rig's sinking under us, and I'm not obeying her into the deep.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 13,
+      "slugline": "INT. DRILL SHAFT - NIGHT",
+      "narrative_goal": "Orin reports the drill striking a hard resonant layer as debris falls, forcing Marcus to order the descent deeper despite structural collapse risk.",
+      "dialogue": "Bit just struck something solid down there, Marcus. Telemetry flatlines, then screams. That rock rings like steel. We continue down, or the shaft collapses behind us.",
+      "speaking_character": "Orin Weaver-Born"
+    },
+    {
+      "scene_number": 14,
+      "slugline": "INT. COMM STATION - NIGHT",
+      "narrative_goal": "Maren discovers corporate encryption intercepting her distress burst and attempts a manual hardline override to bypass the blockade.",
+      "dialogue": "Blocked again. Encryption wall just ate my burst. They are listening to every word, Marcus. I am cutting to manual override, hardline only now.",
+      "speaking_character": "Maren Kross"
+    },
+    {
+      "scene_number": 15,
+      "slugline": "INT. CORRIDOR - NIGHT",
+      "narrative_goal": "Marcus and Orin realize the monolith reacts to sound and plan a silent approach to stop the excavation team without waking it.",
+      "dialogue": "It answers sound, Orin. Every drill pulse wakes it. We kill the noise, move silent, take the shaft team out without triggering another surge.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 16,
+      "slugline": "INT. VESPERA'S OFFICE - NIGHT",
+      "narrative_goal": "Vespera orders Bram to hunt Marcus and accepts crew casualties to keep the excavation moving on schedule.",
+      "dialogue": "Crew interference is unacceptable, Bram. Contain Cole. He is expendable. The excavation continues regardless of casualties. Do you understand your orders, or shall I replace you?",
+      "speaking_character": "Vespera Vane"
+    },
+    {
+      "scene_number": 17,
+      "slugline": "INT. ENGINE ROOM - NIGHT",
+      "narrative_goal": "Marcus feigns loyalty to Bram while secretly preparing to strike first after Bram signals he sees through the deception.",
+      "dialogue": "Orders received, Bram. I am still your man on this rig. Vespera's protocol holds. Tell her the shaft crew is secured and ready for extraction.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 18,
+      "slugline": "INT. ENGINE ROOM - CONTINUOUS",
+      "narrative_goal": "Marcus fights Bram in the engine room and disables the primary generator, slowing but not stopping the rig's descent systems.",
+      "dialogue": "Generator's down. Your strength buys her minutes, Bram, not control. Rig still wants to descend, and now it descends blind, deaf, and uncommanded tonight.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 19,
+      "slugline": "INT. CONTROL HUB - NIGHT",
+      "narrative_goal": "Marcus watches the telemetry reverse and realizes the drilling is a ritual excavation waking the monolith, abandoning his contract to focus on crew survival.",
+      "dialogue": "That pulse isn't drilling. It's answering us. The monolith just answered back \u2014 and it's alive down there, Orin, listening.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 20,
+      "slugline": "EXT. DECK - NIGHT",
+      "narrative_goal": "Marcus and Maren shelter from the storm on deck and agree to abandon the contract and save every crew member still aboard.",
+      "dialogue": "I heard that hum through the hull, Marcus. I stayed on comms because you stayed. We get them all out. All of them.",
+      "speaking_character": "Maren Kross"
+    },
+    {
+      "scene_number": 21,
+      "slugline": "INT. COMM STATION - NIGHT",
+      "narrative_goal": "Maren detects Vespera's corporate override hijacking their distress signal as a trap and cuts the transmission before it draws security to them.",
+      "dialogue": "Mayday channel open \u2014 wait, that's not rescue answering. That's Vespera's override echoing our voice back. Kill the signal. Kill it now!",
+      "speaking_character": "Maren Kross"
+    },
+    {
+      "scene_number": 22,
+      "slugline": "INT. HALLWAY - NIGHT",
+      "narrative_goal": "Marcus and Orin regroup in the hallway as lockdowns seal decks and the rig sinks faster, forcing them to move toward the sub-level.",
+      "dialogue": "Lockdown doors cycling every forty seconds, Marcus. Hull pitch rising three degrees per minute. Sub-level route stays open \u2014 if we move now.",
+      "speaking_character": "Orin Weaver-Born"
+    },
+    {
+      "scene_number": 23,
+      "slugline": "INT. SUB-LEVEL - NIGHT",
+      "narrative_goal": "Marcus and Orin enter the sub-level chamber and confront the monolith's scale and gravity pull, realizing it is a gateway they must destroy.",
+      "dialogue": "Gravity's bending toward it. That's not rock, Orin. That's a doorway breathing under us. We don't contain this. We destroy it.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 24,
+      "slugline": "INT. VESPERA'S OFFICE - NIGHT",
+      "narrative_goal": "Vespera activates her backup generator in her office and restarts the drill despite Marcus's sabotage, accepting crew casualties to continue the excavation.",
+      "dialogue": "Generator down? Amusing. Backup generator online, Cole. You hear that? Drill restarting now. Casualties noted, logged, accepted. Proceed.",
+      "speaking_character": "Vespera Vane"
+    },
+    {
+      "scene_number": 25,
+      "slugline": "INT. ENGINE ROOM - NIGHT",
+      "narrative_goal": "Marcus Cole orders Orin Weaver-Born to sound evacuation after the restarted drill shears the turbine and proves the sinking rig cannot be saved.",
+      "dialogue": "Turbine's shearing, hull's breaking, we can't patch this, Orin. Rig's doomed. Sound evacuation now. Everyone off before the drill pulls us under.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 26,
+      "slugline": "INT. ESCAPE POD BAY - NIGHT",
+      "narrative_goal": "Marcus Cole discovers the escape pods are welded shut with no launches possible and orders the crew to stay and fight the rig's collapse.",
+      "dialogue": "Pods are welded shut. No launches logged. Vespera sold us a story, not a way out. We fight here.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 27,
+      "slugline": "INT. BRIDGE - NIGHT",
+      "narrative_goal": "Marcus Cole confronts Maren Kross on the bridge after the logs prove she transmitted through the corporate jamming as Vespera's mole.",
+      "dialogue": "Your signal cut through their jamming. Your code. Your voice. Tell me that log is lying, Maren, right now.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 28,
+      "slugline": "INT. CORRIDOR - NIGHT",
+      "narrative_goal": "Maren Kross admits she was coerced into feeding Vespera timings and Marcus Cole leaves her behind in the corridor to reach the engine room.",
+      "dialogue": "They threatened my brother's contract. I fed them timings, not positions. I never meant the drill to shear, Marcus.",
+      "speaking_character": "Maren Kross"
+    },
+    {
+      "scene_number": 29,
+      "slugline": "INT. ENGINE ROOM - NIGHT",
+      "narrative_goal": "Orin Weaver-Born gives Marcus Cole the shutdown code in the collapsing engine room despite falling debris threatening to crush him.",
+      "dialogue": "Marcus, the shutdown code is in my palm. Turbine is dying anyway. Take it. Seal the core before it wakes fully.",
+      "speaking_character": "Orin Weaver-Born"
+    },
+    {
+      "scene_number": 30,
+      "slugline": "INT. SUB-LEVEL - NIGHT",
+      "narrative_goal": "Marcus Cole presses through the monolith's field toward the core, accepting that sealing it will take his life, and chooses to proceed.",
+      "dialogue": "Field is burning through my suit. The seal needs a living hand on the core. I am not turning back now.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 31,
+      "slugline": "INT. VESPERA'S OFFICE - NIGHT",
+      "narrative_goal": "Marcus Cole confronts Vespera Vane in her office and learns she considers the rig expendable, then turns to fight Bram Hollowed blocking his path.",
+      "dialogue": "The rig is expendable. The crew is expendable. Answer me plain right now, Cole: was obedience ever just survival, then?",
+      "speaking_character": "Vespera Vane"
+    },
+    {
+      "scene_number": 32,
+      "slugline": "INT. OFFICE - CONTINUOUS",
+      "narrative_goal": "Marcus Cole defeats Bram Hollowed in brutal hand-to-hand combat, forcing Bram to stand down after realizing Vespera Vane used him as a disposable pawn.",
+      "dialogue": "Orders dead. She never paid for us. Not once. Weapon down. I stand down. I choose to live.",
+      "speaking_character": "Bram Hollowed"
+    },
+    {
+      "scene_number": 33,
+      "slugline": "INT. OFFICE - CONTINUOUS",
+      "narrative_goal": "Vespera Vane reveals to Marcus Cole that she believes the ancient monolith chose her to keep drilling until it woke, and Marcus walks away from her in disgust.",
+      "dialogue": "You think I enjoy this, Cole? Answer plain. The ancient monolith woke us. I only kept faith while you ran.",
+      "speaking_character": "Vespera Vane"
+    },
+    {
+      "scene_number": 34,
+      "slugline": "INT. SUB-LEVEL - NIGHT",
+      "narrative_goal": "Alone in the sub-level, Marcus Cole admits the shutdown code requires his living hand on the core and accepts that sealing the ancient monolith will kill him.",
+      "dialogue": "The shutdown code is not a keycode. It is me. My palm, my pulse, my life to seal it shut.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 35,
+      "slugline": "INT. BRIDGE - NIGHT",
+      "narrative_goal": "Marcus Cole watches from the bridge as flooding and structural collapse spread across the rig, then prepares the final blow against the ancient monolith with no way back.",
+      "dialogue": "Visual confirmed, Marcus. Deck three flooding, mast shearing, ancient monolith surge tearing lights out. No turning back. I copy you.",
+      "speaking_character": "Maren Kross"
+    },
+    {
+      "scene_number": 36,
+      "slugline": "INT. ENGINE ROOM - NIGHT",
+      "narrative_goal": "In the engine room, Marcus Cole confronts his past obedience, understands his mistake, and chooses to save the crew by opening the vents instead of sealing the core alone.",
+      "dialogue": "Turbine pulse falling, Marcus. The shutdown code waits, vent sequence ready. Say the word and your crew breathes free.",
+      "speaking_character": "Orin Weaver-Born"
+    },
+    {
+      "scene_number": 37,
+      "slugline": "INT. SUB-LEVEL - NIGHT",
+      "narrative_goal": "Alone against the rising pressure of the ancient monolith, Marcus Cole reaches a peaceful resolve as the rig begins to fall around him and declares himself ready.",
+      "dialogue": "Pressure rising. The ancient monolith is listening. Hull groaning above me. I am ready. Let them live now.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 38,
+      "slugline": "INT. SUB-LEVEL CORE CHAMBER - NIGHT",
+      "narrative_goal": "Marcus Cole withstands the ancient monolith's field and initiates the shutdown sequence, using his one chance to seal the anomaly while the crew vents open.",
+      "dialogue": "Monolith field spiking hard against the hull. I enter the shutdown code now. One chance. No abort. Crew vents open. Execute.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 39,
+      "slugline": "INT. ENGINE ROOM - NIGHT",
+      "narrative_goal": "Marcus Cole destroys the engine to bring down the collapsing monolith and sever its hold on the rig.",
+      "dialogue": "Orin, vent the core now. I am blowing the engine whether Vespera signs it or not. Hold the line.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 40,
+      "slugline": "INT. VESPERA'S OFFICE - NIGHT",
+      "narrative_goal": "Vespera Vane realizes the monolith has abandoned her as structural failure consumes her office and she dies alone.",
+      "dialogue": "Where is my signal? Answer me now. The monolith does not abandon its owner. It does not leave me.",
+      "speaking_character": "Vespera Vane"
+    },
+    {
+      "scene_number": 41,
+      "slugline": "EXT. DECK - NIGHT",
+      "narrative_goal": "Maren Kross guides the crew off the tilting deck into the lifeboats as the storm breaks enough for escape.",
+      "dialogue": "Lifeboat two, clear the rail. Move now, crew. I have the beacon locked. You are coming home tonight.",
+      "speaking_character": "Maren Kross"
+    },
+    {
+      "scene_number": 42,
+      "slugline": "INT. SUB-LEVEL - NIGHT",
+      "narrative_goal": "Marcus Cole seals himself in the sub-level void, choosing to stay behind to hold the breach shut.",
+      "dialogue": "I stay here. Seal it behind me, Orin. No abort. No second chance. Tell them I chose this.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 43,
+      "slugline": "INT. BRIDGE - NIGHT",
+      "narrative_goal": "Orin Weaver-Born studies the distorted bridge feed and realizes the monolith was built into the rig from the start.",
+      "dialogue": "Feed is clean now. Look at the frame, Marcus. The monolith sits inside our hull. It was always part of the rig.",
+      "speaking_character": "Orin Weaver-Born"
+    },
+    {
+      "scene_number": 44,
+      "slugline": "INT. ENGINE ROOM - NIGHT",
+      "narrative_goal": "Marcus Cole uses the low hum as the override password to stop the monolith's pulse in the engine room.",
+      "dialogue": "I hear it. That calibration hum is the password. Low frequency, steady pulse. I am using it now.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 45,
+      "slugline": "INT. SUB-LEVEL - NIGHT",
+      "narrative_goal": "Marcus Cole shuts down the monolith as the calibration humming sound motif low frequency vibration falters and dies, revealing the dormant core has gone silent in the sub-level energy surge.",
+      "dialogue": "Pulse dropping. Core going dark. I am shutting it down now. No restart. No override.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 46,
+      "slugline": "INT. BRIDGE - NIGHT",
+      "narrative_goal": "Marcus Cole deletes the corporate upload on the bridge, destroying the data key Vespera Vane needs as the system locks him out and the rig begins to break apart.",
+      "dialogue": "Upload running, Cole. Abort that deletion. Obey now, or drown with your crew.",
+      "speaking_character": "Vespera Vane"
+    },
+    {
+      "scene_number": 47,
+      "slugline": "INT. CORRIDOR - NIGHT",
+      "narrative_goal": "Marcus Cole uses the calibration humming sound motif low frequency vibration to bypass the rig's self-destruct security and force the emergency bulkhead lock to release, breaking the marcus s signature safety lock keycard in the mechanism as Vespera Vane's override fails during the climactic confrontation.",
+      "dialogue": "Bulkhead locked. Hum is the code. I break the card, I break the lock. Crew first. Now.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 48,
+      "slugline": "EXT. DECK - NIGHT",
+      "narrative_goal": "Marcus Cole waits alone on the sinking deck as the ocean takes the rig, watching the evacuated crew's lights disappear into the storm.",
+      "dialogue": "Deck's gone. Water's rising. Crew's clear. I stay. That's the order I give myself.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 49,
+      "slugline": "INT. WATER - NIGHT",
+      "narrative_goal": "Marcus Cole uses the marcus s signature safety lock keycard to shatter it and manually override the emergency bulkhead, forcing the corporate protocol lock to seal the crew above him during the climactic confrontation as he accepts his fate in the flooding depth.",
+      "dialogue": "Sealed above me. They're alive. I can let go now.",
+      "speaking_character": "Marcus Cole"
+    },
+    {
+      "scene_number": 50,
+      "slugline": "EXT. OCEAN - DAWN",
+      "narrative_goal": "Maren Kross broadcasts the crew's rescue coordinates over silent ocean at dawn, accepting peace as the sunken monolith vanishes below and the hum fades into emptiness.",
+      "dialogue": "Signal sent. Crew alive. Rig's gone. No hum left out here. Just quiet water now.",
+      "speaking_character": "Maren Kross"
+    }
+  ]
+}
