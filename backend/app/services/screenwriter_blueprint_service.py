@@ -625,6 +625,11 @@ async def activate_blueprint(
 
     Deactivation runs first so the partial unique index never sees two
     active rows mid-transaction. Caller owns commit/rollback.
+
+    Recovery gate (2026-12-16): the canonical SYSTEM preset may not carry
+    PERFECT (sempurna) status while its configuration is incomplete —
+    existence in the database is not evidence of quality. User-created
+    blueprints keep the previous readiness-only rule.
     """
     row = await resolve_blueprint_row(session, blueprint_id)
     if str(row.readiness_status or "draft").lower() == "draft":
@@ -632,6 +637,15 @@ async def activate_blueprint(
             f"Blueprint '{row.slug}' v{row.version} is still draft; "
             "set readiness to siap_pakai or sempurna before activating for production."
         )
+    if bool(row.is_system) and str(row.readiness_status or "").lower() == "sempurna":
+        from backend.app.domain.screenwriter_v61_content import validate_blueprint_completeness
+
+        defects = validate_blueprint_completeness(row.content or {})
+        if defects:
+            raise BlueprintConflictError(
+                f"System blueprint '{row.slug}' v{row.version} cannot hold PERFECT "
+                f"status while incomplete: {'; '.join(defects)}"
+            )
     now = _now()
     await session.execute(
         update(ScreenwriterBlueprintModel)

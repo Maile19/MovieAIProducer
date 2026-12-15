@@ -410,7 +410,14 @@ def _master_blueprint_raw(
             "enabled": True,
             "scene_range": (1, 3),
             "duration_seconds": 30.0,
-            "separation_rule": "",
+            # Canonical default (recovery 2026-12-16): a selected blueprint's
+            # contract_raw overrides this; an empty rule silently disabled
+            # the cold-open separation mandate in production.
+            "separation_rule": (
+                "Cold-open scenes MUST preview peak stakes and plant the anchor without revealing the climax "
+                "mechanism, the antagonist's full plan, or any resolution; linear narrative begins immediately "
+                "after the cold-open scene range."
+            ),
         },
         "dialogue_calibration": {
             "spoken_dialogue_allowed": True,
@@ -433,9 +440,16 @@ def _master_blueprint_raw(
             "secondary_transition": "L_CUT",
             "j_cut_offset_sec": -1.2,
             "l_cut_offset_sec": 1.5,
-            "match_cut_policy": "",
+            # Canonical defaults (recovery 2026-12-16); contract_raw wins.
+            "match_cut_policy": (
+                "Use match cuts only between scenes sharing a deliberate visual or sonic rhyme that advances "
+                "the plant or motif; never as decoration between unrelated scenes."
+            ),
             "dialogue_carry_over": True,
-            "recurring_motif_mandate": "",
+            "recurring_motif_mandate": (
+                "Plant ONE recurring motif in the cold open, vary its meaning at each return, and pay it off "
+                "transformed in the climax or final image."
+            ),
         },
         "director_matrix_defaults": {
             "default_style_code": style,
