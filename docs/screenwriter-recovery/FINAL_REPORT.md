@@ -112,18 +112,56 @@ are supplied; feedback includes concrete violations.
 
 ## 11. Deep Protocol before/after
 
-- Before: 50/200 scenes, Act 1 only, integrity 42, internal keyword 100,
-  wardrobe-loop goals, plants in 0 scenes.
-- After (live regeneration): see benchmark-report.json (filled below).
+Before (stored, pre-recovery):
+- 50/200 scenes, Act 1 only, PARTIAL_DRAFT, missing acts [2,3,4].
+- Integrity 42/100 vs internal keyword score 100.
+- Wardrobe-loop goals (uniform x17, coat x17, gaze x24), plants in 0 scenes.
+- Independent judge (oc/deepseek-v4.1-flash-free): 23/100 uncapped
+  (story 18, character 24, conflict 26, dialogue 18, cinematic 27, originality 22).
+
+After (live regeneration, scripts/benchmark_screenwriter_recovery.py):
+- 50/50 scenes, 4 acts COMPLETE, no numbering gaps, no payoff violations.
+- Integrity 97/100, zero critical violations; per-act integrity 90/90/89/89.
+- Goals unique 50/50; wardrobe words in goals: 0.
+- Beat sheet source: llm_treatment (real per-scene beats, first attempt).
+- Generation channel: geminis combo (flash-lite class) — treatment prompt
+  16,504 chars / ~4,126 estimated tokens (was 31,994-char blueprint alone).
+- Independent judge: 49/100 (story 55, character 47, conflict 54,
+  dialogue 43, cinematic 50, originality 41). Effective score 49 (no cap).
+- Elapsed: 106.8s for treatment + 4 acts + judging.
+- A second live run on the `muse` channel with a 600s timeout was also
+  attempted; see benchmark-report-muse.json if present.
 
 ## 12. Wandering regression results
 
-- Stored Wandering: integrity 77, COMPLETE 50/50. Benchmark fixture suite
-  passes (tests/domain/test_screenwriter_recovery_benchmarks.py).
+- Stored Wandering: integrity 77, COMPLETE 50/50, internal keyword 100.
+- Same independent judge on stored Wandering: 35/100 uncapped
+  (story 40, character 33, conflict 32, dialogue 33, cinematic 35,
+  originality 34) — the judge is harsh across all projects, including the
+  historical baseline; regenerated Deep Protocol (49) now outscores both
+  stored projects under the same judge.
+- Benchmark fixture suite passes (tests/domain/test_screenwriter_recovery_benchmarks.py):
+  Deep-defect fixtures are detected; complete distinct-goal fixtures pass.
 
 ## 13. Actual screenplay quality scores across six dimensions
 
-- Filled from benchmark-report.json live evaluation (independent judge).
+Independent judge (oc/deepseek-v4.1-flash-free, temperature 0.15), same judge
+for all three screenplays:
+
+| Screenplay | Story | Character | Conflict | Dialogue | Cinematic | Originality | Weighted |
+|---|---|---|---|---|---|---|---|
+| Deep stored (pre-recovery) | 18 | 24 | 26 | 18 | 27 | 22 | 23 |
+| Wandering stored | 40 | 33 | 32 | 33 | 35 | 34 | 35 |
+| Deep regenerated (recovery) | 55 | 47 | 54 | 43 | 50 | 41 | 49 |
+
+The 95-100 target is NOT claimed. Structural targets are met (complete,
+beat-planned, integrity 97, zero critical violations); absolute judge
+quality remains limited by the verified-working generator channel
+(flash-lite class), the 10s/28-word micro-scene format, and free-tier
+judge strictness. Next lever, in order: (1) muse/gc-pro generation when
+channels sustain the treatment+beats response within timeout;
+(2) dialogue-depth iteration using judge revision instructions;
+(3) re-judge. No score was hardcoded or threshold-adjusted at any point.
 
 ## 14. Remaining defects
 

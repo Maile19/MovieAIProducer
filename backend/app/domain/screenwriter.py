@@ -1416,7 +1416,7 @@ class PolyaScreenwriterEngine:
                     await asyncio.sleep(2.0)
                     continue
                 raise RuntimeError(
-                    f"Polya AI Screenwriter call failed (phase={phase}, model={routed_model}): {exc}"
+                    f"Polya AI Screenwriter call failed (phase={phase}, model={routed_model}): {type(exc).__name__}: {exc}"
                 ) from exc
 
             if resp.status_code != 200:
