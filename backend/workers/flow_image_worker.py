@@ -1068,6 +1068,26 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                             "rendered_at": now_iso,
                             "status": "completed",
                         }
+                        _state_entry = dict(existing_meta.get(f"state_{state_id}") or {})
+                        _state_entry["anchor_stale"] = False
+                        existing_meta[f"state_{state_id}"] = _state_entry
+                        _remaining_state = any(
+                            bool((existing_meta.get(_s) or {}).get("anchor_stale"))
+                            for _s in (
+                                "front",
+                                "side",
+                                "three_quarter",
+                                "back",
+                                "tpose",
+                                "action",
+                                "expression",
+                            )
+                        ) or any(
+                            bool((v or {}).get("anchor_stale"))
+                            for _k, v in existing_meta.items()
+                            if _k.startswith("state_")
+                        )
+                        existing_meta["downstream_anchor_stale"] = _remaining_state
                         tx_conn.execute(
                             "UPDATE characters SET sheet_metadata = ? WHERE id = ?",
                             (json.dumps(existing_meta), parent_char_id),
@@ -1136,6 +1156,50 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 "rendered_at": now_iso,
                 "status": "completed",
             }
+            if slot_key == "closeup":
+                # Card 1 master anchor replaced via async Flow: downstream
+                # Cards 3-8/states generated against the old Card 1 are stale
+                # (parity with bible.py upload/generate/attach paths).
+                existing_meta["downstream_anchor_stale"] = True
+                _downstream_slots = (
+                    "front",
+                    "side",
+                    "three_quarter",
+                    "back",
+                    "tpose",
+                    "action",
+                    "expression",
+                )
+                for _slot in _downstream_slots:
+                    _entry = dict(existing_meta.get(_slot) or {})
+                    _entry["anchor_stale"] = True
+                    existing_meta[_slot] = _entry
+                for _key in list(existing_meta.keys()):
+                    if _key.startswith("state_"):
+                        _entry = dict(existing_meta.get(_key) or {})
+                        _entry["anchor_stale"] = True
+                        existing_meta[_key] = _entry
+            else:
+                _entry = dict(existing_meta.get(slot_key) or {})
+                _entry["anchor_stale"] = False
+                existing_meta[slot_key] = _entry
+                _remaining = any(
+                    bool((existing_meta.get(_s) or {}).get("anchor_stale"))
+                    for _s in (
+                        "front",
+                        "side",
+                        "three_quarter",
+                        "back",
+                        "tpose",
+                        "action",
+                        "expression",
+                    )
+                ) or any(
+                    bool((v or {}).get("anchor_stale"))
+                    for _k, v in existing_meta.items()
+                    if _k.startswith("state_")
+                )
+                existing_meta["downstream_anchor_stale"] = _remaining
 
             cur = tx_conn.execute(
                 f"UPDATE characters SET {target_col} = ?, sheet_metadata = ? WHERE id = ?",

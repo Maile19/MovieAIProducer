@@ -787,12 +787,14 @@ export interface MasterProductionBible {
   id: string;
   project_id: string;
   version: number;
+  revision_status?: "draft" | "pending_review" | "approved" | "superseded" | string;
+  supersedes_version?: number | null;
   is_locked: boolean;
   locked_at?: string | null;
   locked_by_user_id?: string | null;
   style_parameters: Record<string, unknown>;
   world_rules: Record<string, unknown>;
-  created_at: string;
+  created_at?: string;
   updated_at: string;
 }
 
@@ -1578,6 +1580,12 @@ export const api = {
       return apiRequest<{ data: MasterProductionBible }>(`/projects/${projectId}/bible/lock`, {
         method: "POST",
         body: JSON.stringify(payload || { approval_notes: "Master DNA Freeze", confirm_dna_freeze: true }),
+      });
+    },
+    newRevision: async (projectId: string, payload?: { reason?: string }): Promise<{ data: MasterProductionBible }> => {
+      return apiRequest<{ data: MasterProductionBible }>(`/projects/${projectId}/bible/new-revision`, {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
       });
     },
     generateWorldPropVariations: async (

@@ -17,6 +17,7 @@ import {
   Check,
   Info,
   Lock,
+  Unlock,
   Upload,
   Eye,
   Film,
@@ -1420,11 +1421,47 @@ export default function CharacterMatrixTab({
   };
 
   const [copiedSeed, setCopiedSeed] = useState(false);
+  const [editingSeedValue, setEditingSeedValue] = useState<number | null>(null);
+  const [isSavingSeed, setIsSavingSeed] = useState(false);
+  const [seedSaveError, setSeedSaveError] = useState<string | null>(null);
+
+  // Reset the inline seed editor whenever the selected character changes so a
+  // half-typed seed for one character is never saved against another character.
+  useEffect(() => {
+    setEditingSeedValue(null);
+    setSeedSaveError(null);
+  }, [selectedChar?.id]);
+
   const handleCopySeed = (seedVal?: number | string | null) => {
     if (!seedVal) return;
     navigator.clipboard.writeText(String(seedVal));
     setCopiedSeed(true);
     setTimeout(() => setCopiedSeed(false), 2000);
+  };
+
+  // DNA seed is editable whenever the active MPB revision is unlocked (draft).
+  // Backend: PATCH /projects/{id}/characters/{id} accepts dna_seed with no lock
+  // check (characters are project-scoped, not bible-revision-scoped).
+  const handleSaveSeed = async () => {
+    if (!selectedChar?.id || isLocked || isSavingSeed) return;
+    const nextSeed = editingSeedValue;
+    if (nextSeed == null || !Number.isFinite(nextSeed) || nextSeed === selectedChar.dna_seed) return;
+
+    try {
+      setIsSavingSeed(true);
+      setSeedSaveError(null);
+      await api.bible.updateCharacter(projectId, selectedChar.id, { dna_seed: nextSeed });
+      setEditingSeedValue(null);
+      // Master/sheet prompts embed the seed, so refetch them with new seed
+      // values before refreshing the character list from the server.
+      await fetchPrompts(selectedChar.id);
+      onRefresh();
+    } catch (err: any) {
+      console.error("Failed to save DNA seed:", err);
+      setSeedSaveError(err?.message || "Failed to save DNA seed. The seed was not changed.");
+    } finally {
+      setIsSavingSeed(false);
+    }
   };
 
   // Fetch ready-to-copy master prompts for all 7 sheets and dynamic states
@@ -3323,9 +3360,9 @@ export default function CharacterMatrixTab({
                   type="button"
                   onClick={() => handleCopySeed(selectedChar.dna_seed || "—")}
                   className="flex items-center gap-1.5 px-2.5 py-0.5 rounded text-[10px] font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 hover:bg-emerald-500/20 transition-colors"
-                  title="Click to copy locked DNA Seed"
+                  title={isLocked ? "Copy locked DNA Seed" : "Copy DNA Seed"}
                 >
-                  <Lock className="w-3 h-3 text-emerald-400" />
+                  {isLocked ? <Lock className="w-3 h-3 text-emerald-400" /> : <Unlock className="w-3 h-3 text-emerald-400" />}
                   <span>SEED: #{selectedChar.dna_seed || "—"}</span>
                   {copiedSeed ? (
                     <Check className="w-3 h-3 text-emerald-300 ml-1" />
@@ -3333,9 +3370,47 @@ export default function CharacterMatrixTab({
                     <Copy className="w-3 h-3 text-emerald-400/70 ml-1" />
                   )}
                 </button>
-                <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 font-bold">
-                  DNA SEED LOCKED
-                </span>
+                {isLocked ? (
+                  <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-amber-500/10 text-amber-400 border border-amber-500/30 font-bold">
+                    DNA SEED LOCKED
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1">
+                    <input
+                      type="number"
+                      value={editingSeedValue ?? selectedChar.dna_seed ?? ""}
+                      onChange={(e) => setEditingSeedValue(e.target.value === "" ? null : parseInt(e.target.value) || null)}
+                      className="w-24 px-1.5 py-0.5 rounded bg-panel border border-emerald-500/30 text-[10px] font-mono text-emerald-400 font-bold text-center focus:outline-none focus:border-emerald-400 hover:border-emerald-400/60"
+                      title="Edit DNA seed for this character on the current unlocked revision"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setEditingSeedValue(Math.floor(100000 + Math.random() * 900000))}
+                      disabled={isSavingSeed}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-panel hover:bg-elevated border border-border text-[10px] text-obsidian-secondary hover:text-emerald-400 font-semibold transition-colors disabled:opacity-50"
+                      title="Reroll random DNA seed"
+                    >
+                      <Dices className="w-3 h-3 text-emerald-500" />
+                      <span>Reroll</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSaveSeed}
+                      disabled={isSavingSeed || editingSeedValue == null || editingSeedValue === selectedChar.dna_seed}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-500 hover:bg-emerald-600 text-canvas text-[10px] font-bold transition-colors disabled:opacity-50"
+                      title="Save DNA seed"
+                    >
+                      {isSavingSeed ? <Loader2 className="w-3 h-3 animate-spin" /> : <Check className="w-3 h-3" />}
+                      <span>Save Seed</span>
+                    </button>
+                    <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 font-bold">
+                      DNA SEED EDITABLE
+                    </span>
+                  </span>
+                )}
+                {seedSaveError && !isLocked && (
+                  <span className="w-full block text-[10px] font-mono text-rose-400">{seedSaveError}</span>
+                )}
                 {selectedChar.imported_from_bank_id && (
                   <span className="px-1.5 py-0.5 rounded text-[9px] font-mono bg-indigo-500/15 text-indigo-300 border border-indigo-400/40 font-semibold">
                     BANK CLONE
@@ -4502,8 +4577,17 @@ export default function CharacterMatrixTab({
                       <span>Reroll Seed</span>
                     </button>
                     <span className="px-1.5 py-0.5 rounded text-[9px] bg-emerald-500/10 text-emerald-400 border border-emerald-500/30 flex items-center gap-1">
-                      <Lock className="w-2.5 h-2.5" />
-                      <span>LOCKED</span>
+                      {isLocked ? (
+                        <>
+                          <Lock className="w-2.5 h-2.5" />
+                          <span>LOCKED</span>
+                        </>
+                      ) : (
+                        <>
+                          <Unlock className="w-2.5 h-2.5" />
+                          <span>EDITABLE</span>
+                        </>
+                      )}
                     </span>
                   </div>
                 </div>

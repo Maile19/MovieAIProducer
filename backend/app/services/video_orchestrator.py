@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 import json
 import os
 import re
@@ -323,7 +325,12 @@ def _prepare_audio(
     try:
         from backend.app.services.elevenlabs_service import generate_elevenlabs_audio
 
-        local_path = generate_elevenlabs_audio(text, project_id, scene_id)
+        # generate_elevenlabs_audio is async and returns (path, duration);
+        # this sync path runs in a threadpool thread, so drive it explicitly.
+        result = generate_elevenlabs_audio(text, project_id, scene_id)
+        if inspect.isawaitable(result):
+            result = asyncio.run(result)
+        local_path = result[0] if isinstance(result, tuple) else result
     except Exception:
         return payload
 

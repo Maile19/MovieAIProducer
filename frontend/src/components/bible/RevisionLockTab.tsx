@@ -35,6 +35,8 @@ export default function RevisionLockTab({
   onRefresh,
 }: RevisionLockTabProps) {
   const [isLocking, setIsLocking] = useState(false);
+  const [isCreatingRevision, setIsCreatingRevision] = useState(false);
+  const [revisionError, setRevisionError] = useState<string | null>(null);
   const [approvalNotes, setApprovalNotes] = useState(
     "Showrunner Master Production Bible DNA Freeze approved. All character states, environments, and optical invariants signed off for production execution."
   );
@@ -62,6 +64,26 @@ export default function RevisionLockTab({
       console.error(err);
     } finally {
       setIsLocking(false);
+    }
+  };
+
+  const handleCreateNewRevision = async () => {
+    try {
+      setIsCreatingRevision(true);
+      setRevisionError(null);
+      await api.bible.newRevision(projectId, {
+        reason: "Showrunner requested editable revision from frozen DNA (ADR-0004).",
+      });
+      onRefresh();
+    } catch (err) {
+      console.error(err);
+      setRevisionError(
+        err instanceof Error
+          ? err.message
+          : "Failed to create a new MPB revision. The frozen revision was not modified."
+      );
+    } finally {
+      setIsCreatingRevision(false);
     }
   };
 
@@ -211,13 +233,13 @@ export default function RevisionLockTab({
               </h3>
               <p className="text-xs text-obsidian-muted mt-0.5">
                 {isLocked
-                  ? `Locked on ${bible?.locked_at ? new Date(bible.locked_at).toLocaleString() : "Active Stage"}. All characters, worlds, and styles are immutable.`
+                  ? `Locked on ${bible?.locked_at ? new Date(bible.locked_at).toLocaleString() : "Active Stage"}. This revision is immutable; spawn a versioned revision to edit character prompts across the entire cast.`
                   : "Locking the Bible freezes visual continuity for batch generation across generative models."}
               </p>
             </div>
           </div>
 
-          <div>
+          <div className="flex flex-col items-stretch gap-2">
             {!isLocked ? (
               <button
                 type="button"
@@ -228,10 +250,36 @@ export default function RevisionLockTab({
                 <span>Execute DNA Freeze Lock</span>
               </button>
             ) : (
-              <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-canvas border border-amber-500/30 text-amber-400 text-xs font-mono">
-                <ShieldCheck className="w-4 h-4" />
-                <span>Cryptographically Sealed</span>
-              </div>
+              <>
+                <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-canvas border border-amber-500/30 text-amber-400 text-xs font-mono">
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Cryptographically Sealed</span>
+                </div>
+                <button
+                  type="button"
+                  disabled={isCreatingRevision}
+                  onClick={handleCreateNewRevision}
+                  className="flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-canvas font-bold text-xs transition-all shadow-glow"
+                >
+                  {isCreatingRevision ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Spawning v{(bible?.version || 1) + 1}…</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileText className="w-4 h-4" />
+                      <span>Create New Revision v{(bible?.version || 1) + 1}</span>
+                    </>
+                  )}
+                </button>
+                <p className="text-[10px] font-mono text-obsidian-muted leading-relaxed">
+                  v{bible?.version || 1} stays frozen &amp; superseded. The new draft unlocks prompts and DNA fields for every character in the cast.
+                </p>
+                {revisionError && (
+                  <p className="text-[11px] font-mono text-rose-400">{revisionError}</p>
+                )}
+              </>
             )}
           </div>
         </div>

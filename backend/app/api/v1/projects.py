@@ -730,6 +730,7 @@ async def process_stage_gate(
         bible = (await session.execute(bible_stmt)).scalar_one_or_none()
         if bible:
             bible.is_locked = True
+            bible.revision_status = "approved"
             bible.locked_at = now
             bible.locked_by_user_id = current_user.id
             entry["bible_locked"] = True

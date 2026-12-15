@@ -366,21 +366,21 @@ async def safe_delete_old_media_file_async(
 
     try:
         if await is_media_file_referenced_async(session, target_path):
-            logger.info("media_cleanup_skip_referenced", file=target_path.name)
+            logger.info("media_cleanup_skip_referenced file=%s", target_path.name)
             return False
     except Exception as exc:
-        logger.warning("media_cleanup_ref_check_warning", file=target_path.name, error=str(exc))
+        logger.warning("media_cleanup_ref_check_warning file=%s error=%s", target_path.name, exc)
         return False
 
     try:
         if target_path.exists() and target_path.is_file():
             os.remove(target_path)
-            logger.info("media_cleanup_deleted_old_file", path=str(target_path))
+            logger.info("media_cleanup_deleted_old_file path=%s", target_path)
             return True
-        logger.warning("media_cleanup_file_missing", path=str(target_path))
+        logger.warning("media_cleanup_file_missing path=%s", target_path)
         return False
     except Exception as exc:
-        logger.warning("media_cleanup_delete_failed", path=str(target_path), error=str(exc))
+        logger.warning("media_cleanup_delete_failed path=%s error=%s", target_path, exc)
         return False
 
 
@@ -488,21 +488,21 @@ async def safe_delete_old_preview_file_async(
         return False
     target = resolve_strict_preview_image_path(old_url)
     if target is None:
-        logger.warning("preview_cleanup_unresolvable", url=old_url)
+        logger.warning("preview_cleanup_unresolvable url=%s", old_url)
         return False
     try:
         if await is_preview_file_referenced_active_async(session, target):
-            logger.info("preview_cleanup_skip_referenced", file=target.name)
+            logger.info("preview_cleanup_skip_referenced file=%s", target.name)
             return False
     except Exception as exc:
-        logger.warning("preview_cleanup_ref_check_warning", file=target.name, error=str(exc))
+        logger.warning("preview_cleanup_ref_check_warning file=%s error=%s", target.name, exc)
         return False
     try:
         target.unlink()
-        logger.info("preview_cleanup_deleted_old_file", path=str(target))
+        logger.info("preview_cleanup_deleted_old_file path=%s", target)
         return True
     except FileNotFoundError:
         return False
     except Exception as exc:
-        logger.warning("preview_cleanup_delete_failed", path=str(target), error=str(exc))
+        logger.warning("preview_cleanup_delete_failed path=%s error=%s", target, exc)
         return False

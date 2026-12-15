@@ -229,4 +229,4 @@ def test_wave4_bible_editing_export_audio_script_and_subtitles(client: TestClien
     assert vtt_resp.status_code == 200
     assert vtt_resp.text.startswith("WEBVTT")
     assert "00:00:03.800 -->" in vtt_resp.text
-    assert "<v Ren Sato>" in vtt_resp.text
+    assert "Ren Sato:" in vtt_resp.text

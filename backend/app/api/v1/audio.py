@@ -199,7 +199,7 @@ async def get_project_subtitles(
     if fmt not in ("srt", "vtt"):
         raise HTTPException(status_code=400, detail="Unsupported subtitle format. Use 'srt' or 'vtt'.")
 
-    subtitle_text = AudioScriptCompiler.compile_subtitles(compiled, fmt=fmt, include_sfx=include_sfx)
+    subtitle_text = AudioScriptCompiler.export_clean_srt(compiled, fmt=fmt, include_sfx=include_sfx)
     media_type = "text/vtt; charset=utf-8" if fmt == "vtt" else "application/x-subrip; charset=utf-8"
     active_block = await _active_blueprint_review_block(session)
     headers = {"Content-Disposition": f'attachment; filename="{project.slug}-subtitles.{fmt}"'}
@@ -240,7 +240,7 @@ async def review_project_subtitles(
     if fmt not in ("srt", "vtt"):
         raise HTTPException(status_code=400, detail="Unsupported subtitle format. Use 'srt' or 'vtt'.")
 
-    subtitle_text = AudioScriptCompiler.compile_subtitles(compiled, fmt=fmt, include_sfx=include_sfx)
+    subtitle_text = AudioScriptCompiler.export_clean_srt(compiled, fmt=fmt, include_sfx=include_sfx)
     cues = [block for block in subtitle_text.split("\n\n") if block.strip()]
     active_block = await _active_blueprint_review_block(session)
 

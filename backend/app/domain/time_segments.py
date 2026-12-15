@@ -45,7 +45,7 @@ class TimeSegment(BaseModel):
     ambience: str | None = None
     foley: str | None = None
     dialogue_start_sec: float | None = Field(default=None, ge=0.0)
-    dialogue_end_sec: float | None = Field(default=None, gt=0.0)
+    dialogue_end_sec: float | None = Field(default=None, ge=0.0)
     continuity_delta: str | None = None
 
     @property

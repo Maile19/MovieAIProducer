@@ -7,13 +7,14 @@ as manual preview endpoints, across both FastAPI (async) and flow_image_worker (
 
 from __future__ import annotations
 
-import asyncio
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timedelta, timezone
+import httpx
 import json
 import logging
 import sqlite3
 from typing import Any
+from datetime import datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
+import asyncio
 import uuid
 
 from sqlalchemy import func, select, update
@@ -32,6 +33,7 @@ from backend.app.domain.character_prompt_compiler import (
     resolve_scene_cast,
 )
 from backend.app.domain.transpiler import LivePromptTranspiler
+from backend.app.domain.srt_to_director import SrtShotSpec, SrtToDirectorAdapter
 from backend.app.infrastructure.database.engine import create_database_engine, run_sqlite_immediate_tx
 from backend.app.infrastructure.database.session import create_session_factory
 from backend.app.infrastructure.database.models.character import (
@@ -278,6 +280,7 @@ def _build_compile_spec(
     provider_target: str,
     ignore_existing_preview: bool,
     suppress_primary_preview_until_unlock: bool = False,
+    srt_shot: SrtShotSpec | None = None,
 ) -> dict[str, Any]:
     """Build pure-Python transpile kwargs and reference candidates from preloaded ORM objects."""
     active_shot = shot or primary_shot
@@ -354,6 +357,15 @@ def _build_compile_spec(
         "duration_seconds": active_shot.duration_seconds if active_shot else scene.duration_target,
     }
 
+    if srt_shot is not None:
+        # V3.4-clean SRT is authoritative for action, dialogue, speaker,
+        # duration and cinematography. Legacy ORM values are only fallback.
+        overrides = srt_shot.transpile_overrides()
+        overrides.pop("srt_index", None)
+        if not overrides.get("action_description"):
+            overrides.pop("action_description", None)
+        transpile_kwargs.update(overrides)
+
     is_first = (
         shot is None
         or (primary_shot is not None and shot.id == primary_shot.id)
@@ -384,6 +396,8 @@ def _build_compile_spec(
         "seed": lead_char.get("dna_seed") if lead_char else None,
         "character_match": _character_match_payload(resolved),
         "subjectless": subjectless,
+        "srt_index": srt_shot.srt_index if srt_shot is not None else None,
+        "srt_shot": srt_shot.to_dict() if srt_shot is not None else None,
     }
 
 
@@ -396,6 +410,7 @@ async def compile_target_flow_job_inputs_async(
     aspect_ratio: str = "16:9",
     provider_target: str = "google_flow",
     ignore_existing_preview: bool = True,
+    srt_shot: SrtShotSpec | None = None,
 ) -> dict[str, Any]:
     """Compile prompt, RAG enrichment, and canonical reference paths for a scene/shot target."""
     ctx = await _load_project_compile_context_async(
@@ -410,6 +425,7 @@ async def compile_target_flow_job_inputs_async(
         primary_shot=primary_shot,
         provider_target=provider_target,
         ignore_existing_preview=ignore_existing_preview,
+        srt_shot=srt_shot,
     )
     transpile_res = await LivePromptTranspiler.transpile_with_rag(**spec["transpile_kwargs"])
     prompt = transpile_res["positive_prompt"]
@@ -425,7 +441,51 @@ async def compile_target_flow_job_inputs_async(
         "max_retries": spec["max_retries"],
         "seed": seed_val,
         "character_match": spec.get("character_match"),
+        "srt_index": spec.get("srt_index"),
+        "srt_shot": spec.get("srt_shot"),
     }
+
+
+async def compile_srt_backed_flow_job_inputs_async(
+    session: AsyncSession,
+    *,
+    script_data: dict[str, Any],
+    scene: SceneModel,
+    shot: ShotModel | None,
+    primary_shot: ShotModel | None,
+    aspect_ratio: str = "16:9",
+    provider_target: str = "google_flow",
+    ignore_existing_preview: bool = True,
+    include_sfx: bool = False,
+) -> dict[str, Any]:
+    """Hook 1/2/3: compile a visual target from the single unified SRT export.
+
+    ``AudioScriptCompiler.export_clean_srt()`` is called here and its exact
+    text is adapted into 1-to-1 shot specs. The spec matching this ORM shot
+    overrides action/dialogue/speaker/duration/camera/speed in the transpiler.
+    """
+    srt_text, specs = SrtToDirectorAdapter.export_and_adapt(
+        script_data, include_sfx=include_sfx, fmt="srt"
+    )
+    SrtToDirectorAdapter.assert_one_to_one(specs)
+    srt_shot = SrtToDirectorAdapter.find_for_shot(
+        specs,
+        scene_id=getattr(scene, "id", None),
+        shot_id=getattr(shot or primary_shot, "id", None),
+    )
+    compiled = await compile_target_flow_job_inputs_async(
+        session,
+        scene=scene,
+        shot=shot,
+        primary_shot=primary_shot,
+        aspect_ratio=aspect_ratio,
+        provider_target=provider_target,
+        ignore_existing_preview=ignore_existing_preview,
+        srt_shot=srt_shot,
+    )
+    compiled["srt_text"] = srt_text
+    compiled["srt_shot_count"] = len(specs)
+    return compiled
 
 
 async def run_muse_batch_shot_async(
@@ -464,7 +524,28 @@ async def run_muse_batch_shot_async(
         base_url_override=base_url_override,
         api_key_override=api_key_override,
     )
-    result = await UniversalImageAdapter().generate_image(req)
+
+    for attempt in range(4):
+        try:
+            result = await UniversalImageAdapter().generate_image(req)
+            break
+        except (httpx.TimeoutException, httpx.ConnectError, TimeoutError, asyncio.TimeoutError, RuntimeError) as e:
+            if attempt < 3:
+                if isinstance(e, RuntimeError):
+                    msg = str(e).lower()
+                    if not any(marker in msg for marker in ["429", "502", "503", "504", "rate limit"]):
+                        raise
+
+                attempt_str = attempt + 1
+                shot_num = shot.shot_number if shot else "N/A"
+                logger.warning(f"[RETRY {attempt_str}/3] Shot #{shot_num} transient error, retrying in {2**attempt_str:.1f}s... Error: {e}")
+                await asyncio.sleep(2 ** attempt_str)
+                continue
+            else:
+                raise
+    else:
+        # Should not be reachable if raise in else
+        raise RuntimeError("Generation failed after retries")
 
     # Remove the superseded asset only after the new image is safely on disk.
     if old_preview_url:

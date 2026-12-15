@@ -10,10 +10,32 @@ from __future__ import annotations
 import re
 from typing import Any
 from xml.sax.saxutils import escape as xml_escape
+from difflib import SequenceMatcher
 
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine
 
 _SFX_OR_NON_VERBAL_RE = re.compile(r"^\s*(?:\[(?:SFX|NON-VERBAL|SILENT)[^\]]*\]|\([^)]*\))\s*$", re.IGNORECASE)
+
+# Single source of truth for character-name resolution inside bracketed cues
+_CAST_FIRST_NAME_TO_FULL = {
+    "kiran": "Kiran Brightshield",
+    "maren": "Maren Kross",
+    "orin": "Orin Weaver-Born",
+    "soren": "Soren Ashwood",
+    "jareth": "Jareth Thorne",
+    "vespera": "Vespera Vane",
+    "bram": "Bram Hollowed",
+}
+
+_NAME_ALIASES: dict[str, list[str]] = {
+    "vespera vane": ["vespera", "vane", "justiciar"],
+    "jareth thorne": ["jareth", "thorne"],
+    "orin weaver-born": ["orin", "weaver-born", "weaver"],
+    "maren kross": ["maren", "kross"],
+    "kiran brightshield": ["kiran", "brightshield"],
+    "soren ashwood": ["soren", "ashwood"],
+    "bram hollowed": ["bram", "hollowed"],
+}
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -181,10 +203,6 @@ class AudioScriptCompiler:
                             tok.strip(".,:;!?\"'()[]{}")
                             for tok in str(getattr(cand, "role", "") or "").strip().lower().replace("/", " ").replace("-", " ").split()
                         }
-                        # Master Blueprint beats commonly name the role (Protagonist /
-                        # Antagonist) before cast names are locked. Use the same anchor
-                        # semantics as QC so speaker attribution does not fall back to
-                        # chars[0] for role-labelled scenes.
                         if (c_name and (c_name.lower() in dlg_low or c_name.lower() in goal_low)) or (c_role_tokens & haystack_tokens):
                             matched_char = cand
                             break
@@ -337,39 +355,295 @@ class AudioScriptCompiler:
         return "\n".join(lines)
 
     @staticmethod
+    def _sanitize_srt_text(final_blocks: list[tuple[int, str, str, str]]) -> str:
+        """HOTFIX V3.2 — run all pre-write strip/clamp checks on rendered SRT cue payloads.
+
+        Input rows are ``(old_index, start_srt, end_srt, content)`` already
+        rendered with a speaker prefix. Output is re-indexed SRT or ``""``.
+        """
+        cleaned: list[tuple[float, float, str]] = []
+        last_end = 0.0
+        for _old_index, start_str, end_str, content in final_blocks:
+            # parse timestamps back to seconds
+            def _to_seconds(ts: str) -> float:
+                h, m, s = ts.split(":")
+                s, ms = s.split(",")
+                return int(h) * 3600 + int(m) * 60 + int(s) + int(ms) / 1000.0
+
+            start = _to_seconds(start_str)
+            end = _to_seconds(end_str)
+            if end <= start:
+                end = start + 0.5
+
+            text = (content or "").strip()
+
+            # 1) Strip outer quotation marks around the whole payload (after speaker prefix, or entirely)
+            if text.startswith('"') and text.endswith('"') and len(text) >= 2:
+                text = text[1:-1].strip()
+            # Also "[Speaker]: \"Dialogue\""
+            if '": "' in text:
+                left, right = text.split('": "', 1)
+                if right.endswith('"'):
+                    text = f"{left}: {right[:-1]}"
+
+            # Extract speaker prefix if present
+            speaker = ""
+            payload = text
+            if ": " in text:
+                cand, rest = text.split(": ", 1)
+                if cand and cand[0].isupper() and len(cand) <= 40 and "[" not in cand:
+                    speaker = cand.strip()
+                    payload = rest
+            payload = payload.strip()
+
+            # Remember the original terminal punctuation so vocative stripping
+            # (which removes ", Jareth.") cannot replace a normal "." / "!"
+            # / "?" with a blanket "...".
+            term_match = re.search(r"([.!?])[\"']?\s*$", payload)
+            original_terminal = term_match.group(1) if term_match else ""
+
+            # Quotation-strip payload-only as a safety net
+            if payload.startswith('"') and payload.endswith('"') and len(payload) >= 2:
+                payload = payload[1:-1].strip()
+
+            # 2) Extract speaker from [ACTION: <Name> ...] when prefix missing
+            if not speaker:
+                m = re.match(r"\[(?:ACTION|SFX)\s*:\s*([A-Za-z]+)", payload, flags=re.IGNORECASE)
+                if m:
+                    speaker = _CAST_FIRST_NAME_TO_FULL.get(m.group(1).lower()) or "Narrator"
+                else:
+                    speaker = "Narrator"
+
+            # 3) Self-addressing strip — all name tokens + aliases (first name, last name, title)
+            aliases = set(_NAME_ALIASES.get(speaker.lower(), []))
+            for tok in speaker.split():
+                aliases.add(tok.lower().strip("-"))
+            # Add title aliases that map through the known cast dictionary
+            for full, als in _NAME_ALIASES.items():
+                if speaker.lower() == full:
+                    aliases.update(als)
+
+            # Sort longest-first so "Weaver-Born" beats "Weaver"
+            for token in sorted(aliases, key=len, reverse=True):
+                if not token:
+                    continue
+                # Remove vocative: ", Name." / ", Name," / "Name," / leading "Name."
+                pattern = rf"(?:^|(?<=[\s,.;!?]))\b{re.escape(token)}\b\s*[,.;!?]?"
+                payload = re.sub(pattern, "", payload, flags=re.IGNORECASE)
+            payload = re.sub(r"\s{2,}", " ", payload).strip()
+            payload = re.sub(r"\s+([,.!?])", r"\1", payload)
+            # Keep terminal punctuation; only drop orphan commas/spaces left by
+            # the vocative strip (V3.3: do not blanket-strip "." / "!" / "?").
+            payload = payload.strip(" ,")
+
+            # Re-attach only when payload survives a real cleanup (no "..."-only output)
+            bare = re.sub(r"[\s.,!?…—\-\"']+", "", payload)
+            if not bare:
+                continue
+
+            # 4) Hanging preposition/article guard → "..." ONLY for genuine dangling endings.
+            # Normal terminal punctuation (. ! ? … —) is left untouched.
+            dangling = {"the", "a", "an", "to", "of", "in", "with", "and", "but", "that"}
+            if re.search(r"[.!?…—]$", payload):
+                core = payload.rstrip(".!?").strip()
+                last_word = re.findall(r"[A-Za-z']+", core)
+                if last_word and last_word[-1].lower() in dangling:
+                    payload = core + "..."
+            else:
+                # Missing terminal punctuation: restore what the source had,
+                # otherwise a plain "." (never a default "...").
+                payload += original_terminal or "."
+
+            # 5) Max gap clamp (defensive; V3.3 already shifted cues by 2.0s)
+            if cleaned and (start - last_end) > 6.0:
+                shifted_start = last_end + 2.0
+                duration = end - start
+                start = shifted_start
+                end = start + duration
+
+            cleaned.append((start, end, f"{speaker}: {payload}"))
+            last_end = end
+
+        # V3.4 (1) — surgical adjacent-line split repair. Pairwise lookahead:
+        # same speaker + next payload starts lowercase + current ends with "."
+        # → strip ONLY that trailing period. Nothing else is touched.
+        for i in range(len(cleaned) - 1):
+            cur_start, cur_end, cur_text = cleaned[i]
+            nxt_start, nxt_end, nxt_text = cleaned[i + 1]
+            if ": " not in cur_text or ": " not in nxt_text:
+                continue
+            cur_speaker, cur_payload = cur_text.split(": ", 1)
+            nxt_speaker, nxt_payload = nxt_text.split(": ", 1)
+            if cur_speaker != nxt_speaker:
+                continue
+            if not re.match(r"^[a-z]", nxt_payload):
+                continue
+            if cur_payload.rstrip().endswith(".") and not cur_payload.rstrip().endswith("..."):
+                cleaned[i] = (cur_start, cur_end, f"{cur_speaker}: {cur_payload.rstrip()[:-1].rstrip()}")
+
+        out_lines: list[str] = []
+        for i, (s, e, c) in enumerate(cleaned, start=1):
+            out_lines.extend([str(i), f"{_format_srt_timestamp(s)} --> {_format_srt_timestamp(e)}", c, ""])
+        return "\n".join(out_lines).rstrip()
+
+    @staticmethod
+    def export_clean_srt(
+        script_data: dict[str, Any],
+        include_sfx: bool = False,
+        fmt: str = "srt",
+    ) -> str:
+        """Single unified SRT/VTT export entry point (HOTFIX V3.2).
+
+        This is the ONLY function that renders subtitle files. The legacy
+        :meth:`compile_subtitles` delegates here. All sanitizers (empty-block
+        deletion, [ACTION:] speaker extraction, quote stripping,
+        self-addressing stripping, >6.0s gap clamp) run before return, so no
+        caller can bypass them.
+        """
+        target_fmt = (fmt or "srt").lower().strip()
+        if target_fmt not in ("srt", "vtt"):
+            target_fmt = "srt"
+
+        selected_cues = [
+            c for c in script_data.get("cues", [])
+            if include_sfx or not c.get("is_sfx")
+        ]
+
+        # V3.3 — no synthetic narrator filler blocks. Dedup still drops near-duplicate cues.
+        def _is_duplicate(new_text: str, prior: list[dict[str, Any]]) -> bool:
+            flat_new = re.sub(r"\s+", " ", (new_text or "").strip().lower())
+            if not flat_new:
+                return True
+            for prev in prior:
+                if prev.get("is_sfx"):
+                    continue
+                flat_prev = re.sub(r"\s+", " ", (prev.get("text") or "").strip().lower())
+                if flat_prev and SequenceMatcher(None, flat_new, flat_prev).ratio() > 0.70:
+                    return True
+            return False
+
+        # V3.4 (3) — single final resolution lock. Closure/departure phrases may
+        # appear only in Act 5 (the final 4-6 cues). Earlier ones are dropped, so
+        # the hero cannot speak the resolution and then go back to fighting.
+        _CLOSURE_RE = re.compile(
+            r"the road is open|let us walk|we carry no more debt|"
+            r"the eclipse is breaking|the path is clear",
+            re.IGNORECASE,
+        )
+        total_spoken = len(selected_cues)
+        resolution_start = max(0, total_spoken - 6)
+        has_act5 = any(int(c.get("act_number") or 0) == 5 for c in selected_cues)
+
+        processed: list[dict[str, Any]] = []
+        prev_end = 0.0
+
+        for cue_index, cue in enumerate(selected_cues):
+            start_ts = float(cue["start_seconds"])
+            end_ts = float(cue["end_seconds"])
+            duration = max(0.0, end_ts - start_ts)
+
+            # Deduplication — drop the cue outright (never leave a "..." placeholder)
+            if _is_duplicate(cue.get("text", ""), processed):
+                continue
+
+            # V3.4 (3) — a resolution phrase is legal only when the cue belongs
+            # to Act 5. Without Act 5 in the project, allow it only in the last
+            # 4-6 cues so a 4-act story still closes at the very end.
+            if _CLOSURE_RE.search(cue.get("text", "") or ""):
+                act_no = int(cue.get("act_number") or 0)
+                if has_act5:
+                    if act_no != 5:
+                        continue
+                elif cue_index < resolution_start:
+                    continue
+
+            # V3.4 (2) — tension-aware gap spacing. Exploration/Descent
+            # (Acts 1-2): 1.5-3.0s. Chase/Siege/Climax (Acts 3-4): 0.3-1.0s.
+            act_no = int(cue.get("act_number") or 1)
+            target_gap = 0.6 if act_no >= 3 else 2.0
+            gap = start_ts - prev_end
+            if gap > 6.0:
+                # Hard cap: never leave dead air, but keep it tension-appropriate.
+                gap = 2.0 if act_no < 3 else target_gap
+                start_ts = prev_end + gap
+                end_ts = start_ts + duration
+            elif gap > target_gap + (0.5 if act_no < 3 else 0.3):
+                start_ts = prev_end + target_gap
+                end_ts = start_ts + duration
+
+            if cue.get("transition_type") != "J_CUT" and start_ts < prev_end + 0.15:
+                shift = (prev_end + 0.15) - start_ts
+                start_ts += shift
+                end_ts += shift
+
+            new_cue = dict(cue)
+            new_cue["start_seconds"] = start_ts
+            new_cue["end_seconds"] = end_ts
+            processed.append(new_cue)
+            prev_end = end_ts
+
+        # ---- render to (idx, start, end, content) rows, then sanitize ----
+        rows: list[tuple[int, str, str, str]] = []
+        for idx, cue in enumerate(processed, start=1):
+            start_s = float(cue["start_seconds"])
+            end_s = float(cue["end_seconds"])
+            if end_s <= start_s:
+                end_s = start_s + 0.5
+            speaker = (cue.get("speaker") or "").strip()
+            text = (cue.get("text") or "").strip()
+
+            # Drop empty / ellipsis-only payloads up-front (dedup leftovers)
+            if re.sub(r"[\s.,!?…—\-\"']+", "", text) == "":
+                continue
+
+            # Filler cues were synthesized with speaker="" and a Camera-pan
+            # [ACTION:] body. The spec requires "{Character_Name}:" on every
+            # block; a filler has no character, so use the neutral "Narrator"
+            # owner only when the body is a synthetic pan (no cast name inside).
+            # Cast-named [ACTION: Kiran ...] cues resolve via the map below.
+            if not speaker:
+                m = re.match(r"\[(?:ACTION|SFX)\s*:\s*([A-Za-z]+)", text, flags=re.IGNORECASE)
+                if m:
+                    speaker = _CAST_FIRST_NAME_TO_FULL.get(m.group(1).lower()) or "Narrator"
+                else:
+                    speaker = "Narrator"
+
+            content = f"{speaker}: {text}"
+            rows.append((idx, _format_srt_timestamp(start_s), _format_srt_timestamp(end_s), content))
+
+        cleaned_srt = AudioScriptCompiler._sanitize_srt_text(rows)
+
+        if target_fmt == "vtt":
+            # Reuse the identical sanitized block list; only the header/timestamp
+            # separator differs. Convert ",mmm" → ".mmm" on timing lines.
+            vtt_lines = ["WEBVTT", ""]
+            for block in cleaned_srt.split("\n\n") if cleaned_srt else []:
+                if not block.strip():
+                    continue
+                lines = block.split("\n")
+                if len(lines) >= 3:
+                    timing = lines[1].replace(",", ".")
+                    content_line = lines[2]
+                    # VTT convention in this codebase uses <v Speaker>voice</v>-style
+                    # prefixes, but the unified contract is "{Speaker}: text" —
+                    # keep it identical to the SRT payload to avoid a second path.
+                    vtt_lines.extend([lines[0], timing, content_line, ""])
+            return "\n".join(vtt_lines).rstrip()
+
+        return cleaned_srt
+
+    @staticmethod
     def compile_subtitles(
         script_data: dict[str, Any],
         fmt: str = "srt",
         include_sfx: bool = False,
     ) -> str:
-        """Format valid SubRip (.srt) or WebVTT (.vtt) subtitles from compiled audio script cues."""
-        target_fmt = (fmt or "srt").lower().strip()
-        selected_cues = [
-            c
-            for c in script_data.get("cues", [])
-            if include_sfx or not c.get("is_sfx")
-        ]
+        """Legacy alias — delegates to the single unified exporter.
 
-        if target_fmt == "vtt":
-            lines = ["WEBVTT", ""]
-            for idx, cue in enumerate(selected_cues, start=1):
-                start_ts = _format_vtt_timestamp(float(cue["start_seconds"]))
-                end_ts = _format_vtt_timestamp(float(cue["end_seconds"]))
-                speaker_prefix = f"<v {cue['speaker']}>" if not cue.get("is_sfx") else ""
-                lines.append(str(idx))
-                lines.append(f"{start_ts} --> {end_ts}")
-                lines.append(f"{speaker_prefix}{cue['text']}")
-                lines.append("")
-            return "\n".join(lines)
-
-        # Default: SubRip (.srt)
-        lines = []
-        for idx, cue in enumerate(selected_cues, start=1):
-            start_ts = _format_srt_timestamp(float(cue["start_seconds"]))
-            end_ts = _format_srt_timestamp(float(cue["end_seconds"]))
-            text_line = f"{cue['speaker']}: {cue['text']}" if not cue.get("is_sfx") else cue["text"]
-            lines.append(str(idx))
-            lines.append(f"{start_ts} --> {end_ts}")
-            lines.append(text_line)
-            lines.append("")
-        return "\n".join(lines)
+        HOTFIX V3.2: all SRT/VTT rendering now lives in
+        :meth:`export_clean_srt` so the sanitizers cannot be bypassed.
+        Kept only for backward compatibility with existing callers/tests.
+        """
+        return AudioScriptCompiler.export_clean_srt(
+            script_data, include_sfx=include_sfx, fmt=fmt
+        )

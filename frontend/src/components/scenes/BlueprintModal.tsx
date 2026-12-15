@@ -365,8 +365,13 @@ export default function BlueprintModal({
       typeof tr.dialogue_carry_over === "boolean" ? tr.dialogue_carry_over : true
     );
 
+    // Fallback: prefer active contract, otherwise first style
+    const activeContractFallback = activeContractSnapshot?.director_matrix_defaults?.default_style_code ||
+                                    (presets.length > 0 ? presets[0].contract?.director_matrix_defaults?.default_style_code : "") ||
+                                    DEFAULT_STYLES[0].code;
+
     setTargetStyleOverride(
-      ov.target_style_code || dm.default_style_code || fallbackStyle || projectStyleCode || ""
+      ov.target_style_code || dm.default_style_code || activeContractFallback || fallbackStyle || projectStyleCode || ""
     );
     if (dc.spoken_dialogue_allowed === false) {
       setWpsMinOverride("0");

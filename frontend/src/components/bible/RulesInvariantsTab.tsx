@@ -18,6 +18,7 @@ import {
   Layers,
   ChevronDown,
   ChevronUp,
+  FileText,
 } from "lucide-react";
 import { api, RulesGenerationMeta } from "@/lib/api";
 import ContinuityAuditPanel from "@/components/scenes/ContinuityAuditPanel";
@@ -129,6 +130,7 @@ export default function RulesInvariantsTab({
   const [newLaw, setNewLaw] = useState("");
   const [newNegative, setNewNegative] = useState("");
   const [isGenerating, setIsGenerating] = useState(false);
+  const [isCreatingRevision, setIsCreatingRevision] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saveSuccessMsg, setSaveSuccessMsg] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
@@ -236,6 +238,28 @@ export default function RulesInvariantsTab({
     setPromptNegatives((prev) => mergeUnique(prev, pack.negatives));
   };
 
+  const handleCreateNewRevision = async () => {
+    if (!projectId || isCreatingRevision) return;
+
+    try {
+      setIsCreatingRevision(true);
+      setErrorMsg(null);
+      await api.bible.newRevision(projectId, {
+        reason: "Showrunner requested editable revision from frozen DNA (ADR-0004).",
+      });
+      if (onRefresh) {
+        await onRefresh();
+      }
+    } catch (err: any) {
+      setErrorMsg(
+        err?.message ||
+          "Failed to create a new MPB revision. The frozen revision was not modified."
+      );
+    } finally {
+      setIsCreatingRevision(false);
+    }
+  };
+
   // Refinement 2: Instant React State Synchronization from POST response
   const handleGenerate = async () => {
     if (!projectId || isLocked || isGenerating) return;
@@ -328,10 +352,33 @@ export default function RulesInvariantsTab({
             </button>
           )}
           {isLocked ? (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-panel border border-border text-obsidian-muted font-mono text-xs">
-              <Lock className="w-3.5 h-3.5 text-amber-500/70" />
-              <span>DNA Frozen</span>
-            </span>
+            <>
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-panel border border-border text-obsidian-muted font-mono text-xs">
+                <Lock className="w-3.5 h-3.5 text-amber-500/70" />
+                <span>DNA Frozen</span>
+              </span>
+              {projectId && onRefresh && (
+                <button
+                  type="button"
+                  disabled={isCreatingRevision}
+                  onClick={handleCreateNewRevision}
+                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-canvas font-mono font-bold text-xs transition-colors shadow-sm shrink-0"
+                  title="Spawn version+1 as an unlocked draft; the frozen revision stays immutable (ADR-0004)"
+                >
+                  {isCreatingRevision ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Spawning revision…</span>
+                    </>
+                  ) : (
+                    <>
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Create New Revision</span>
+                    </>
+                  )}
+                </button>
+              )}
+            </>
           ) : (
             <>
               {hasData && projectId && (
@@ -574,10 +621,31 @@ export default function RulesInvariantsTab({
                   </>
                 )}
               </button>
-              {isLocked && (
-                <p className="text-[10px] font-mono text-rose-400 mt-2">
-                  Master Production Bible is locked (DNA Frozen). Unlock or create a new revision to generate.
-                </p>
+              {isLocked && projectId && onRefresh && (
+                <div className="mt-3 flex flex-col items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleCreateNewRevision}
+                    disabled={isCreatingRevision}
+                    className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-600 disabled:opacity-50 text-canvas font-mono font-bold text-xs sm:text-sm transition-all shadow-glow hover:scale-[1.02] active:scale-[0.98]"
+                    title="Spawn version+1 as an unlocked draft; the frozen revision stays immutable (ADR-0004)"
+                  >
+                    {isCreatingRevision ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Spawning revision…</span>
+                      </>
+                    ) : (
+                      <>
+                        <FileText className="w-4 h-4" />
+                        <span>Create New Revision</span>
+                      </>
+                    )}
+                  </button>
+                  <p className="text-[10px] font-mono text-obsidian-muted mt-1">
+                    Master Production Bible is locked (DNA Frozen). Spawn an unlocked draft revision to generate — the frozen revision stays immutable.
+                  </p>
+                </div>
               )}
             </div>
           </div>

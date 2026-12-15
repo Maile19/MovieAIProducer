@@ -651,10 +651,10 @@ def list_master_blueprint_presets() -> list[dict[str, Any]]:
     return [{
         "preset_id": contract.preset_id,
         "slug": MASTER_BLUEPRINT_SLUG,
-        "name": contract.name,
+        "name": "Master Screenwriter Blueprint (Professional Edition v5.1)",
         "category": "master_blueprint",
-        "tagline": contract.tagline,
-        "description": "Master Screenwriter Blueprint (STEP 2 canonical dramaturgy).",
+        "tagline": "Advanced Narrative & Continuity Architecture v5.1",
+        "description": "Upgraded Canonical Master Screenwriter Blueprint v5.1.",
         "target_archetype": contract.target_archetype,
         "avoid_when": contract.avoid_when,
         "emotional_arc_thesis": contract.emotional_arc_thesis,

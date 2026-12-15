@@ -64,6 +64,7 @@ from backend.app.domain.screenwriter import (
     sanitize_negative_prompts_for_style,
 )
 from backend.app.core.config import get_settings
+from backend.app.core.media_cleanup import safe_delete_old_preview_file_async
 from backend.app.services.character_bank_sync import sync_character_to_bank_async
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, check_socks5_health, get_cached_socks5_health
 from backend.app.infrastructure.database.models.flow import FlowAccountModel, FlowImageJobModel, FlowSettingModel
@@ -136,6 +137,10 @@ class BibleUpdateRequest(BaseModel):
 class BibleLockRequest(BaseModel):
     approval_notes: str = Field(default="Showrunner DNA freeze approval", description="Lock justification")
     confirm_dna_freeze: bool = Field(default=True, description="Explicit confirmation of DNA immutability")
+
+
+class BibleNewRevisionRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=512, description="Why a new MPB revision is being spawned")
 
 
 class WorldPropsGenerateRequest(BaseModel):
@@ -596,6 +601,7 @@ async def get_project_bible(
             id=uuid.uuid4(),
             project_id=project.id,
             version=1,
+            revision_status="draft",
             is_locked=False,
             style_parameters={"master_style_code": project.target_style_code},
             world_rules={},
@@ -611,6 +617,8 @@ async def get_project_bible(
             "id": str(bible.id),
             "project_id": str(project.id),
             "version": bible.version,
+            "revision_status": bible.revision_status or ("approved" if bible.is_locked else "draft"),
+            "supersedes_version": bible.supersedes_version,
             "is_locked": bible.is_locked,
             "locked_at": bible.locked_at.isoformat() if bible.locked_at else None,
             "locked_by_user_id": str(bible.locked_by_user_id) if bible.locked_by_user_id else None,
@@ -644,8 +652,8 @@ async def update_project_bible(
 
     if bible.is_locked:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Master Production Bible is locked. DNA freeze is active; create a new version to modify.",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Master Production Bible is locked (DNA Frozen). Create a new revision via POST /projects/{project_id}/bible/new-revision to modify; the locked revision is immutable (ADR-0004).",
         )
 
     if payload.style_parameters is not None:
@@ -674,6 +682,8 @@ async def update_project_bible(
             "id": str(bible.id),
             "project_id": str(project.id),
             "version": bible.version,
+            "revision_status": bible.revision_status or ("approved" if bible.is_locked else "draft"),
+            "supersedes_version": bible.supersedes_version,
             "is_locked": bible.is_locked,
             "style_parameters": bible.style_parameters,
             "world_rules": bible.world_rules,
@@ -704,6 +714,7 @@ async def lock_project_bible(
 
     now = datetime.now(timezone.utc)
     bible.is_locked = True
+    bible.revision_status = "approved"
     bible.locked_at = now
     bible.locked_by_user_id = current_user.id
     bible.updated_at = now
@@ -716,11 +727,108 @@ async def lock_project_bible(
             "id": str(bible.id),
             "project_id": str(project.id),
             "version": bible.version,
+            "revision_status": bible.revision_status,
+            "supersedes_version": bible.supersedes_version,
             "is_locked": bible.is_locked,
             "locked_at": bible.locked_at.isoformat() if bible.locked_at else None,
             "locked_by_user_id": str(bible.locked_by_user_id) if bible.locked_by_user_id else None,
             "approval_notes": payload.approval_notes,
             "message": "Master Production Bible DNA locked successfully.",
+        }
+    }
+
+
+@router.post("/projects/{project_id}/bible/new-revision", status_code=status.HTTP_201_CREATED)
+async def create_bible_new_revision(
+    project_id: str,
+    payload: BibleNewRevisionRequest | None = None,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Spawn version+1 as an unlocked draft cloned from the latest MPB row.
+
+    ADR-0004 / CDA-0003: a locked (approved) revision is immutable and is
+    never unlocked in place. Instead the source row is marked ``superseded``
+    (provenance preserved: is_locked/locked_at/locked_by unchanged) and a new
+    ``version + 1`` draft row is cloned with deep-copied style_parameters and
+    world_rules, is_locked=False, locked_at=None, locked_by_user_id=None.
+    Characters are project-scoped (no bible FK), so the entire cast — every
+    character's base_prompt / DNA / states — becomes editable again on the new
+    revision with no per-character restriction. The clone then follows
+    draft -> pending_review -> approved (lock) and supersedes this revision.
+    """
+    project = await _resolve_project(project_id, session)
+
+    stmt = (
+        select(MasterProductionBibleModel)
+        .where(MasterProductionBibleModel.project_id == project.id)
+        .order_by(MasterProductionBibleModel.version.desc())
+        .limit(1)
+    )
+    source = (await session.execute(stmt)).scalar_one_or_none()
+    if not source:
+        raise HTTPException(status_code=404, detail="Bible not found")
+
+    if not source.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Latest Master Production Bible revision is not locked; it is already editable. Lock it (DNA freeze) before spawning a new revision.",
+        )
+
+    now = datetime.now(timezone.utc)
+
+    def _deepcopy_json(value):
+        return json.loads(json.dumps(value)) if value is not None else value
+
+    new_bible = MasterProductionBibleModel(
+        id=uuid.uuid4(),
+        project_id=project.id,
+        version=source.version + 1,
+        revision_status="draft",
+        supersedes_version=source.version,
+        is_locked=False,
+        locked_at=None,
+        locked_by_user_id=None,
+        style_parameters=_deepcopy_json(source.style_parameters or {}),
+        world_rules=_deepcopy_json(source.world_rules or {}),
+        created_at=now,
+        updated_at=now,
+    )
+
+    # Preserve the locked source row as historical provenance; only its
+    # lifecycle status advances to superseded. Never mutate is_locked back.
+    source.revision_status = "superseded"
+    source.updated_at = now
+
+    session.add(new_bible)
+
+    cast_stmt = select(CharacterModel).where(CharacterModel.project_id == project.id)
+    cast_rows = (await session.execute(cast_stmt)).scalars().all()
+    characters_count = len(cast_rows)
+
+    await session.commit()
+    await session.refresh(new_bible)
+    await session.refresh(source)
+
+    return {
+        "data": {
+            "id": str(new_bible.id),
+            "project_id": str(project.id),
+            "version": new_bible.version,
+            "revision_status": new_bible.revision_status,
+            "supersedes_version": new_bible.supersedes_version,
+            "is_locked": new_bible.is_locked,
+            "locked_at": None,
+            "locked_by_user_id": None,
+            "style_parameters": new_bible.style_parameters,
+            "world_rules": new_bible.world_rules,
+            "created_at": new_bible.created_at.isoformat(),
+            "updated_at": new_bible.updated_at.isoformat(),
+            "superseded_version": source.version,
+            "superseded_revision_status": source.revision_status,
+            "characters_count": characters_count,
+            "reason": (payload.reason if payload else None),
+            "message": f"Master Production Bible v{source.version} superseded; new unlocked draft v{new_bible.version} spawned for the full cast.",
         }
     }
 
@@ -760,7 +868,7 @@ async def generate_world_props_endpoint(
     if bible.is_locked:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Master Production Bible is locked (DNA Frozen). Create a new revision to modify world and props.",
+            detail="Master Production Bible is locked (DNA Frozen). Create a new revision via POST /projects/{project_id}/bible/new-revision to modify world and props.",
         )
 
     # 1. Ingest Character Cast & Dynamic States from DB
@@ -976,7 +1084,7 @@ async def generate_rules_invariants_endpoint(
     if bible.is_locked:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Master Production Bible is locked (DNA Frozen). Create a new revision to modify rules and invariants.",
+            detail="Master Production Bible is locked (DNA Frozen). Create a new revision via POST /projects/{project_id}/bible/new-revision to modify rules and invariants.",
         )
 
     # 1. Ingest Character Cast & Dynamic States from DB
@@ -2977,6 +3085,48 @@ _SLOT_URL_ATTR_MAP: dict[str, str] = {
     "expression": "expression_image_url",
 }
 
+_STALE_ANCHOR_FLAG = "downstream_anchor_stale"
+
+
+def _mark_downstream_anchors_stale(char: CharacterModel) -> None:
+    """Flag downstream slots/states as stale after the Card 1 master anchor is replaced."""
+    meta = dict(char.sheet_metadata or {})
+    meta[_STALE_ANCHOR_FLAG] = True
+    for slot in _SLOT_URL_ATTR_MAP:
+        if slot == "closeup":
+            continue
+        entry = dict(meta.get(slot) or {})
+        entry["anchor_stale"] = True
+        meta[slot] = entry
+    for key, value in list(meta.items()):
+        if key.startswith("state_"):
+            entry = dict(value or {})
+            entry["anchor_stale"] = True
+            meta[key] = entry
+    char.sheet_metadata = meta
+    flag_modified(char, "sheet_metadata")
+
+
+def _clear_stale_anchor_for_slot(char: CharacterModel, slot_key: str | None) -> None:
+    """Clear the stale flag for a freshly uploaded/regenerated slot and recompute the global flag."""
+    meta = dict(char.sheet_metadata or {})
+    if slot_key:
+        entry = dict(meta.get(slot_key) or {})
+        entry["anchor_stale"] = False
+        meta[slot_key] = entry
+    remaining = any(
+        bool((meta.get(slot) or {}).get("anchor_stale"))
+        for slot in _SLOT_URL_ATTR_MAP
+        if slot != "closeup"
+    ) or any(
+        bool((value or {}).get("anchor_stale"))
+        for key, value in meta.items()
+        if key.startswith("state_")
+    )
+    meta[_STALE_ANCHOR_FLAG] = remaining
+    char.sheet_metadata = meta
+    flag_modified(char, "sheet_metadata")
+
 
 def compile_sheet_prompt(
     character: CharacterModel,
@@ -2991,6 +3141,16 @@ def compile_sheet_prompt(
 ) -> dict[str, Any]:
     """Pure compiler producing project-synced, 4-family style-authentic prompts for Cards 1-8 and dynamic states."""
     slot_key = _normalize_sheet_slot(slot or "closeup", default="front")
+
+    # Stale downstream anchors (e.g. Card 3 generated before a Card 1 replacement)
+    # are excluded from reference candidates until they are re-rendered or re-uploaded.
+    _sheet_meta = character.sheet_metadata if isinstance(getattr(character, "sheet_metadata", None), dict) else {}
+    _anchors_stale = bool(_sheet_meta.get(_STALE_ANCHOR_FLAG))
+
+    def _front_anchor_url() -> str | None:
+        if _anchors_stale and bool((_sheet_meta.get("front") or {}).get("anchor_stale")):
+            return None
+        return getattr(character, "front_image_url", None)
 
     # Deterministic DNA Seed
     dna_seed = character.dna_seed or (int(hashlib.sha256(str(character.id).encode()).hexdigest()[:8], 16) % 900000 + 100000)
@@ -3084,6 +3244,13 @@ def compile_sheet_prompt(
         ref_candidates = []
         if getattr(character, "face_ref_asset_id", None):
             ref_candidates.append(("Face Reference Asset", str(character.face_ref_asset_id)))
+        # Fallback: the currently uploaded/replaced Card 1 close-up is the master visual anchor.
+        # Resolve it to a local file now so provider-side reference upload uses the newest image.
+        current_closeup = getattr(character, "closeup_image_url", None)
+        if current_closeup:
+            local_closeup = _url_to_local_path(current_closeup)
+            if local_closeup:
+                ref_candidates.append(("Card 1 Character Close-Up (current)", local_closeup))
 
         if is_frozen_active:
             closeup_res = compile_casting_closeup_prompt(
@@ -3151,7 +3318,7 @@ def compile_sheet_prompt(
         ref_candidates = []
         if getattr(character, "closeup_image_url", None):
             ref_candidates.append(("Card 1 Character Close-Up", character.closeup_image_url))
-        if getattr(character, "front_image_url", None):
+        if _front_anchor_url():
             ref_candidates.append(("Card 3 Full Body Front", character.front_image_url))
 
         ref_labels = [lbl for lbl, u in ref_candidates if u]
@@ -3177,7 +3344,7 @@ def compile_sheet_prompt(
         ref_candidates = []
         if getattr(character, "closeup_image_url", None):
             ref_candidates.append(("Card 1 Character Close-Up", character.closeup_image_url))
-        if getattr(character, "front_image_url", None):
+        if _front_anchor_url():
             ref_candidates.append(("Card 3 Full Body Front", character.front_image_url))
 
         ref_labels = [lbl for lbl, u in ref_candidates if u]
@@ -3204,7 +3371,7 @@ def compile_sheet_prompt(
         # Card 6 faces 180 degrees away (no front face visible): Card 3 MUST be Image 1 (Primary Anchor)
         # so Panel 4 (right-hand column rear wardrobe view) dominates 100%, with Card 1 demoted to Image 2 (hair/age only).
         ref_candidates = []
-        if getattr(character, "front_image_url", None):
+        if _front_anchor_url():
             ref_candidates.append(("Card 3 Full Body Front", character.front_image_url))
         if getattr(character, "closeup_image_url", None):
             ref_candidates.append(("Card 1 Character Close-Up", character.closeup_image_url))
@@ -3231,7 +3398,7 @@ def compile_sheet_prompt(
         ref_candidates = []
         if getattr(character, "closeup_image_url", None):
             ref_candidates.append(("Card 1 Character Close-Up", character.closeup_image_url))
-        if getattr(character, "front_image_url", None):
+        if _front_anchor_url():
             ref_candidates.append(("Card 3 Full Body Front", character.front_image_url))
 
         ref_labels = [lbl for lbl, u in ref_candidates if u]
@@ -3257,7 +3424,7 @@ def compile_sheet_prompt(
         ref_candidates = []
         if getattr(character, "closeup_image_url", None):
             ref_candidates.append(("Card 1 Character Close-Up", character.closeup_image_url))
-        if getattr(character, "front_image_url", None):
+        if _front_anchor_url():
             ref_candidates.append(("Card 3 Full Body Front", character.front_image_url))
 
         ref_labels = [lbl for lbl, u in ref_candidates if u]
@@ -3291,7 +3458,7 @@ def compile_sheet_prompt(
         ref_candidates = []
         if getattr(character, "closeup_image_url", None):
             ref_candidates.append(("Card 1 Character Close-Up", character.closeup_image_url))
-        if getattr(character, "front_image_url", None):
+        if _front_anchor_url():
             ref_candidates.append(("Card 3 Full Body Front", character.front_image_url))
 
         ref_note = f"Strictly preserving character identity and baseline proportions from the reference {fam_spec['ref_noun']} while applying state progression. " if ref_candidates else ""
@@ -3961,10 +4128,12 @@ async def _save_uploaded_state_image(
     }
     char.sheet_metadata = meta
     flag_modified(char, "sheet_metadata")
+    _clear_stale_anchor_for_slot(char, meta_key)
 
     await session.commit()
     await session.refresh(char)
     await session.refresh(target_state)
+    await safe_delete_old_preview_file_async(session, prev_active_url, new_url)
     await _safe_sync_character_to_bank(session, char.id)
 
     return {
@@ -4275,9 +4444,14 @@ async def upload_character_sheet(
     }
     char.sheet_metadata = meta
     flag_modified(char, "sheet_metadata")
+    if slot_key == "closeup":
+        _mark_downstream_anchors_stale(char)
+    else:
+        _clear_stale_anchor_for_slot(char, slot_key)
 
     await session.commit()
     await session.refresh(char)
+    await safe_delete_old_preview_file_async(session, prev_active_url, new_url)
     await _safe_sync_character_to_bank(session, char.id)
 
     return {
@@ -4592,6 +4766,7 @@ async def generate_character_asset(
         }
         char.sheet_metadata = meta
         flag_modified(char, "sheet_metadata")
+        _clear_stale_anchor_for_slot(char, f"state_{target_state.id}")
     else:
         if angle_key == "closeup":
             char.closeup_image_url = gen_res_url
@@ -4629,6 +4804,10 @@ async def generate_character_asset(
         }
         char.sheet_metadata = meta
         flag_modified(char, "sheet_metadata")
+        if angle_key == "closeup":
+            _mark_downstream_anchors_stale(char)
+        else:
+            _clear_stale_anchor_for_slot(char, angle_key)
 
     await session.commit()
     await _safe_sync_character_to_bank(session, char.id)
@@ -4749,6 +4928,7 @@ async def attach_character_job_result(
             }
             char.sheet_metadata = meta
             flag_modified(char, "sheet_metadata")
+            _clear_stale_anchor_for_slot(char, f"state_{target_state.id}")
     else:
         if angle_key == "closeup":
             char.closeup_image_url = job.image_url
@@ -4784,6 +4964,10 @@ async def attach_character_job_result(
         }
         char.sheet_metadata = meta
         flag_modified(char, "sheet_metadata")
+        if angle_key == "closeup":
+            _mark_downstream_anchors_stale(char)
+        else:
+            _clear_stale_anchor_for_slot(char, angle_key)
 
     await session.commit()
     await _safe_sync_character_to_bank(session, char.id)

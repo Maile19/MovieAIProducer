@@ -292,9 +292,15 @@ class ForensicBlueprintLinter:
                                             or de is None
                                             or not (0.0 <= ds < de <= seg.duration_sec + 0.1)
                                         ):
-                                            soft_warnings.append(
-                                                f"Scene {s_num} Shot {idx} segment {seg_idx}: dialogue window ({ds}-{de}) outside segment window (0.0-{seg.duration_sec:.1f}s)."
-                                            )
+                                            if ds == 0.0 and de == 0.0:
+                                                # Auto-repair empty dialogue windows
+                                                seg.dialogue_start_sec = None
+                                                seg.dialogue_end_sec = None
+                                                effective_dur = seg.duration_sec
+                                            else:
+                                                soft_warnings.append(
+                                                    f"Scene {s_num} Shot {idx} segment {seg_idx}: dialogue window ({ds}-{de}) outside segment window (0.0-{seg.duration_sec:.1f}s)."
+                                                )
                                         else:
                                             effective_dur = round(float(de) - float(ds), 4)
                                     if seg_words == 0:

@@ -389,7 +389,7 @@ async def apply_preset_to_project(
     if bible and bible.is_locked:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
-            detail="Master Production Bible is locked. DNA freeze is active; unlock the Bible before applying a new preset.",
+            detail="Master Production Bible is locked (DNA Frozen). Create a new revision via POST /projects/{project_id}/bible/new-revision before applying a new preset; locked revisions are immutable (ADR-0004).",
         )
 
     # 2. Extract preset configurations
@@ -433,6 +433,7 @@ async def apply_preset_to_project(
             id=uuid.uuid4(),
             project_id=project.id,
             version=1,
+            revision_status="draft",
             is_locked=False,
             style_parameters=bible_blueprint.get("style_parameters", {}),
             world_rules=bible_blueprint.get("world_rules", {}),

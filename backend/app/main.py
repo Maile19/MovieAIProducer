@@ -298,6 +298,34 @@ def _ensure_sqlite_schema_sync(connection) -> None:
                 )
             )
 
+    # MPB revision lifecycle (ADR-0004 / CDA-0003): additive + backfill only,
+    # never drops or rewrites existing version rows / snapshots.
+    if "master_production_bibles" in tables:
+        mpb_cols = {col["name"] for col in inspector.get_columns("master_production_bibles")}
+        if "revision_status" not in mpb_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE master_production_bibles "
+                    "ADD COLUMN revision_status VARCHAR(32) NOT NULL DEFAULT 'draft'"
+                )
+            )
+        if "supersedes_version" not in mpb_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE master_production_bibles "
+                    "ADD COLUMN supersedes_version INTEGER"
+                )
+            )
+        connection.execute(
+            text(
+                "UPDATE master_production_bibles "
+                "SET revision_status = CASE "
+                "WHEN revision_status IS NULL OR revision_status = '' "
+                "THEN (CASE WHEN is_locked = 1 THEN 'approved' ELSE 'draft' END) "
+                "ELSE revision_status END"
+            )
+        )
+
     _seed_flow_pool_if_empty(connection)
     if "production_presets" in inspector.get_table_names():
         from backend.app.infrastructure.database.blueprint_preset_seeder import seed_master_blueprint_presets_sync

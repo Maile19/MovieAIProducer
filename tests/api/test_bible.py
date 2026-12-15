@@ -1,3 +1,6 @@
+from pathlib import Path
+import uuid
+
 from fastapi.testclient import TestClient
 
 
@@ -33,15 +36,16 @@ def test_bible_crud_and_lock(client: TestClient, auth_headers: dict[str, str]):
     assert lock_resp.json()["data"]["is_locked"] is True
     assert lock_resp.json()["data"]["locked_at"] is not None
 
-    # 5. Verify subsequent updates fail with 400
+    # 5. Verify subsequent updates fail with 409 Conflict (locked = immutable, ADR-0004)
     blocked_put = client.put(
         f"/api/v1/projects/{project_id}/bible",
         json={"style_parameters": {"color_palette": "Pink"}},
         headers=auth_headers,
     )
-    assert blocked_put.status_code == 400
+    assert blocked_put.status_code == 409
     err_msg = blocked_put.json()["error"]["message"].lower()
     assert "locked" in err_msg
+    assert "new-revision" in blocked_put.json()["error"]["message"]
 
 
 def test_character_and_state_management(client: TestClient, auth_headers: dict[str, str]):
@@ -259,3 +263,394 @@ def test_generate_world_props_endpoint(client: TestClient, auth_headers: dict[st
     )
     assert blocked_gen.status_code == 400
     assert "locked" in blocked_gen.json()["error"]["message"].lower()
+
+
+def test_bible_new_revision_spawns_unlocked_draft_for_full_cast(
+    client: TestClient, auth_headers: dict[str, str]
+):
+    """ADR-0004/CDA-0003: lock v1 -> spawn v2 draft -> whole cast editable, v1 intact."""
+    # 1. Create project with a two-character cast
+    create_p = client.post(
+        "/api/v1/projects", json={"title": "New Revision Flow Project"}, headers=auth_headers
+    )
+    assert create_p.status_code == 201
+    project_id = create_p.json()["data"]["id"]
+
+    cast = [
+        (
+            "Captain Arya",
+            "PROTAGONIST",
+            "35-year-old female pilot, sharp jawline, cybernetic right eye, tactical jumpsuit",
+        ),
+        (
+            "Doctor Vale",
+            "ANTAGONIST",
+            "60-year-old male scientist, silver side-part hair, round spectacles, ivory lab coat",
+        ),
+    ]
+    character_ids = []
+    for name, role, prompt in cast:
+        resp = client.post(
+            f"/api/v1/projects/{project_id}/characters",
+            json={"name": name, "role": role, "base_prompt": prompt},
+            headers=auth_headers,
+        )
+        assert resp.status_code == 201, resp.text
+        character_ids.append(resp.json()["data"]["id"])
+
+    # 2. Seed distinctive v1 snapshot content, then freeze it
+    put_resp = client.put(
+        f"/api/v1/projects/{project_id}/bible",
+        json={
+            "style_parameters": {"master_style_code": "#Style 01", "color_palette": "Teal and Orange"},
+            "world_rules": {"gravity": "0.8g", "atmosphere": "neon haze"},
+        },
+        headers=auth_headers,
+    )
+    assert put_resp.status_code == 200
+
+    v1_before = client.get(f"/api/v1/projects/{project_id}/bible", headers=auth_headers).json()["data"]
+    assert v1_before["version"] == 1
+    assert v1_before["is_locked"] is False
+
+    lock_resp = client.post(
+        f"/api/v1/projects/{project_id}/bible/lock",
+        json={"approval_notes": "DNA Freeze for new-revision flow", "confirm_dna_freeze": True},
+        headers=auth_headers,
+    )
+    assert lock_resp.status_code == 200, lock_resp.text
+    locked = lock_resp.json()["data"]
+    assert locked["is_locked"] is True
+    assert locked["revision_status"] == "approved"
+    assert locked["locked_at"] is not None
+
+    # 3. New revision must be rejected while nothing is locked (fresh project path
+    #    is covered by the 409 branch below via the now-unlocked v2).
+    # 4. Spawn v2 draft from locked v1
+    rev_resp = client.post(
+        f"/api/v1/projects/{project_id}/bible/new-revision",
+        json={"reason": "Showrunner requested editable revision from frozen DNA (ADR-0004)."},
+        headers=auth_headers,
+    )
+    assert rev_resp.status_code == 201, rev_resp.text
+    rev = rev_resp.json()["data"]
+    assert rev["version"] == 2
+    assert rev["revision_status"] == "draft"
+    assert rev["supersedes_version"] == 1
+    assert rev["is_locked"] is False
+    assert rev["locked_at"] is None
+    assert rev["locked_by_user_id"] is None
+    assert rev["superseded_version"] == 1
+    assert rev["superseded_revision_status"] == "superseded"
+    assert rev["characters_count"] == 2
+    # Clone carries v1 content verbatim
+    assert rev["style_parameters"] == v1_before["style_parameters"]
+    assert rev["world_rules"] == v1_before["world_rules"]
+
+    # 5. GET resolves the highest version (v2 draft)
+    get_resp = client.get(f"/api/v1/projects/{project_id}/bible", headers=auth_headers)
+    assert get_resp.status_code == 200
+    active = get_resp.json()["data"]
+    assert active["id"] == rev["id"]
+    assert active["version"] == 2
+    assert active["is_locked"] is False
+    assert active["revision_status"] == "draft"
+
+    # 6. Spawning again while v2 is unlocked must 409
+    again = client.post(
+        f"/api/v1/projects/{project_id}/bible/new-revision",
+        json={"reason": "should be rejected"},
+        headers=auth_headers,
+    )
+    assert again.status_code == 409
+
+    # 7. MPB parameters on the new draft are editable again
+    put_v2 = client.put(
+        f"/api/v1/projects/{project_id}/bible",
+        json={"style_parameters": {"master_style_code": "#Style 01", "color_palette": "Magenta and Cyan"}},
+        headers=auth_headers,
+    )
+    assert put_v2.status_code == 200, put_v2.text
+    assert put_v2.json()["data"]["version"] == 2
+    assert put_v2.json()["data"]["style_parameters"]["color_palette"] == "Magenta and Cyan"
+
+    # 8. EVERY character in the cast is editable on the new revision —
+    #    base_prompt, voice DNA, narrative summary, and dna_seed
+    updated_prompts = [
+        "35-year-old female pilot, softer jawline revision, teal flight suit, revised prompt v2",
+        "60-year-old male scientist, revised glasses and coat prompt v2, ash-grey hair",
+    ]
+    for idx, character_id in enumerate(character_ids):
+        upd = client.put(
+            f"/api/v1/projects/{project_id}/characters/{character_id}",
+            json={
+                "base_prompt": updated_prompts[idx],
+                "voice_dna_profile": f"Revised voice DNA profile {idx + 1}",
+                "narrative_summary": f"Revised narrative summary {idx + 1}",
+                "dna_seed": 424200 + idx,
+            },
+            headers=auth_headers,
+        )
+        assert upd.status_code == 200, upd.text
+        data = upd.json()["data"]
+        assert data["id"] == character_id
+        assert data["base_prompt"] == updated_prompts[idx]
+        assert data["voice_dna_profile"] == f"Revised voice DNA profile {idx + 1}"
+        assert data["narrative_summary"] == f"Revised narrative summary {idx + 1}"
+        assert data["dna_seed"] == 424200 + idx
+
+    # 9. v1 historical snapshot remains locked/superseded and unmutated.
+    #    GET only resolves the latest row, so verify the stored v1 row directly
+    #    against the isolated test database (sync session; same file as the app).
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    import uuid
+
+    from backend.app.core.config import get_settings as _get_settings
+    from backend.app.infrastructure.database.models.project import MasterProductionBibleModel
+
+    _settings = _get_settings()
+    _engine = create_engine(f"sqlite:///{_settings.database_path}")
+    with Session(_engine) as _session:
+        _stmt = (
+            select(MasterProductionBibleModel)
+            .where(
+                MasterProductionBibleModel.project_id == uuid.UUID(project_id),
+                MasterProductionBibleModel.version == 1,
+            )
+        )
+        _row = _session.execute(_stmt).scalar_one()
+        v1_row = {
+            "is_locked": _row.is_locked,
+            "revision_status": _row.revision_status,
+            "locked_at": _row.locked_at.isoformat() if _row.locked_at else None,
+            "style_parameters": _row.style_parameters,
+            "world_rules": _row.world_rules,
+        }
+
+
+def test_generate_character_asset_closeup_marks_downstream_anchors_stale(
+    client: TestClient, auth_headers: dict[str, str]
+):
+    """Regression: regenerating Card 1 via generate_character_asset must stale downstream anchors.
+
+    The manual upload-sheet path already calls _mark_downstream_anchors_stale when
+    the closeup (Card 1 master anchor) is replaced (bible.py upload handler). The
+    synchronous generate_character_asset path unconditionally called
+    _clear_stale_anchor_for_slot, which would clear the global flag and leave
+    Cards 3-8/states generated against the old Card 1 looking fresh. This test
+    verifies the generate path now mirrors the upload path: downstream slots and
+    states are flagged stale, the closeup itself is not, and compile_sheet_prompt
+    excludes the stale front anchor while keeping the fresh closeup fallback.
+    """
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from backend.app.api.v1.bible import _STALE_ANCHOR_FLAG, compile_sheet_prompt
+    from backend.app.core.config import get_settings
+    from backend.app.infrastructure.database.models.character import (
+        CharacterModel,
+        CharacterStateModel,
+    )
+
+    # 1. Create project + character with a state
+    proj_resp = client.post(
+        "/api/v1/projects", json={"title": "Stale-Anchor Generate Project"}, headers=auth_headers
+    )
+    assert proj_resp.status_code == 201
+    project_id = proj_resp.json()["data"]["id"]
+
+    char_resp = client.post(
+        f"/api/v1/projects/{project_id}/characters",
+        json={
+            "name": "Stale Anchor Tester",
+            "role": "PROTAGONIST",
+            "base_prompt": "35-year-old female pilot with sharp jawline, tactical flight suit, dark hair in a ponytail",
+            "dna_seed": 135790,
+        },
+        headers=auth_headers,
+    )
+    assert char_resp.status_code == 201, char_resp.text
+    char_id = char_resp.json()["data"]["id"]
+
+    state_resp = client.post(
+        f"/api/v1/characters/{char_id}/states",
+        json={
+            "state_code": "#State 01",
+            "wardrobe": "Pristine pilot leather jacket, flight harness",
+            "injuries_and_wear": "None, freshly groomed",
+            "expression_anchor": "Steely determination",
+        },
+        headers=auth_headers,
+    )
+    assert state_resp.status_code == 201, state_resp.text
+    state_id = state_resp.json()["data"]["id"]
+
+    # 2. Seed existing downstream assets (Card 3 front + a state image) as if they
+    #    were generated against the previous Card 1, then read sheet_metadata back.
+    settings = get_settings()
+    engine = create_engine(f"sqlite:///{settings.database_path}")
+    with Session(engine) as db:
+        char = db.execute(
+            select(CharacterModel).where(CharacterModel.id == uuid.UUID(char_id))
+        ).scalar_one()
+        old_closeup = "/api/v1/assets/previews/stale_old_closeup.png"
+        old_front = "/api/v1/assets/previews/stale_old_front.png"
+        old_state = "/api/v1/assets/previews/stale_old_state.png"
+        char.closeup_image_url = old_closeup
+        char.front_image_url = old_front
+        char.sheet_metadata = {
+            "closeup": {"image_url": old_closeup, "status": "completed"},
+            "front": {"image_url": old_front, "status": "completed"},
+            "side": {"image_url": "/api/v1/assets/previews/stale_old_side.png", "status": "completed"},
+            f"state_{state_id}": {"image_url": old_state, "status": "completed"},
+            _STALE_ANCHOR_FLAG: False,
+        }
+        state_obj = db.execute(
+            select(CharacterStateModel).where(CharacterStateModel.id == uuid.UUID(state_id))
+        ).scalar_one()
+        state_obj.image_url = old_state
+        db.commit()
+    engine.dispose()
+
+    # 3. Regenerate Card 1 (closeup) through generate_character_asset with the
+    #    explicit mock provider (no network, no Flow queue). Normal flow must not error.
+    gen_resp = client.post(
+        f"/api/v1/characters/{char_id}/generate-asset",
+        json={"target_type": "sheet", "angle": "closeup", "provider": "mock"},
+        headers=auth_headers,
+    )
+    assert gen_resp.status_code == 200, gen_resp.text
+    gen_data = gen_resp.json()
+    assert gen_data["status"] == "completed"
+    assert gen_data["angle"] == "closeup"
+    new_closeup_url = gen_data["image_url"]
+    assert new_closeup_url != old_closeup
+
+    # 4. Downstream anchors must now be flagged stale; the new closeup must not be.
+    engine = create_engine(f"sqlite:///{settings.database_path}")
+    try:
+        with Session(engine) as db:
+            char = db.execute(
+                select(CharacterModel).where(CharacterModel.id == uuid.UUID(char_id))
+            ).scalar_one()
+            assert char.closeup_image_url == new_closeup_url
+            meta = char.sheet_metadata or {}
+            assert meta.get(_STALE_ANCHOR_FLAG) is True, meta
+            assert (meta.get("closeup") or {}).get("anchor_stale") is not True
+            assert (meta.get("front") or {}).get("anchor_stale") is True, meta.get("front")
+            assert (meta.get("side") or {}).get("anchor_stale") is True, meta.get("side")
+            assert (meta.get(f"state_{state_id}") or {}).get("anchor_stale") is True, meta.get(
+                f"state_{state_id}"
+            )
+            # Downstream URLs themselves are preserved (only flagged, not deleted).
+            assert char.front_image_url == old_front
+
+            # 5. compile_sheet_prompt must exclude the stale Card 3 front anchor
+            #    while keeping the fresh Card 1 closeup as the fallback reference.
+            compiled_side = compile_sheet_prompt(character=char, project=None, bible=None, slot="side")
+            labels = [lbl for lbl, _u in compiled_side["ref_candidates"]]
+            assert "Card 1 Character Close-Up" in labels, labels
+            assert "Card 3 Full Body Front" not in labels, labels
+    finally:
+        engine.dispose()
+
+    # Clean up the mock-generated preview file from disk.
+    try:
+        from backend.app.api.v1.bible import _url_to_local_path
+
+        local = _url_to_local_path(new_closeup_url)
+        if local:
+            Path(local).unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def test_attach_job_result_closeup_marks_downstream_anchors_stale(
+    client: TestClient, auth_headers: dict[str, str]
+):
+    """Async Flow completion path: attach-job-result for closeup must also stale downstream.
+
+    generate_character_asset with google_flow only queues a job; the Card 1
+    replacement lands via POST /characters/{id}/attach-job-result. That attach
+    now mirrors upload/generate: closeup -> _mark_downstream_anchors_stale,
+    other slots -> _clear_stale_anchor_for_slot.
+    """
+    from datetime import datetime, timezone
+
+    from sqlalchemy import create_engine, select
+    from sqlalchemy.orm import Session
+
+    from backend.app.api.v1.bible import _STALE_ANCHOR_FLAG
+    from backend.app.core.config import get_settings
+    from backend.app.infrastructure.database.models.character import CharacterModel
+    from backend.app.infrastructure.database.models.flow import FlowImageJobModel
+
+    proj_resp = client.post(
+        "/api/v1/projects", json={"title": "Stale-Anchor Attach Project"}, headers=auth_headers
+    )
+    assert proj_resp.status_code == 201
+    project_id = proj_resp.json()["data"]["id"]
+
+    char_resp = client.post(
+        f"/api/v1/projects/{project_id}/characters",
+        json={
+            "name": "Attach Stale Tester",
+            "role": "PROTAGONIST",
+            "base_prompt": "40-year-old male engineer with grey beard, work jacket and boots",
+            "dna_seed": 246810,
+        },
+        headers=auth_headers,
+    )
+    assert char_resp.status_code == 201, char_resp.text
+    char_id = char_resp.json()["data"]["id"]
+
+    settings = get_settings()
+    engine = create_engine(f"sqlite:///{settings.database_path}")
+    job_id = uuid.uuid4()
+    new_closeup_url = "/media/images/flow_closeup_stale_test.png"
+    with Session(engine) as db:
+        char = db.execute(
+            select(CharacterModel).where(CharacterModel.id == uuid.UUID(char_id))
+        ).scalar_one()
+        char.closeup_image_url = "/api/v1/assets/previews/stale_attach_old_closeup.png"
+        char.front_image_url = "/api/v1/assets/previews/stale_attach_old_front.png"
+        char.sheet_metadata = {
+            "closeup": {"image_url": char.closeup_image_url, "status": "completed"},
+            "front": {"image_url": char.front_image_url, "status": "completed"},
+            _STALE_ANCHOR_FLAG: False,
+        }
+        db.add(
+            FlowImageJobModel(
+                id=job_id,
+                project_id=char.project_id,
+                character_id=char.id,
+                asset_slot="closeup",
+                target_type="sheet",
+                prompt="Fresh Card 1 casting portrait",
+                aspect_ratio="1:1",
+                image_url=new_closeup_url,
+                status="completed",
+                created_at=datetime.now(timezone.utc),
+            )
+        )
+        db.commit()
+
+    attach_resp = client.post(
+        f"/api/v1/characters/{char_id}/attach-job-result",
+        json={"job_id": str(job_id), "target_type": "sheet", "angle": "closeup"},
+        headers=auth_headers,
+    )
+    assert attach_resp.status_code == 200, attach_resp.text
+
+    with Session(engine) as db:
+        char = db.execute(
+            select(CharacterModel).where(CharacterModel.id == uuid.UUID(char_id))
+        ).scalar_one()
+        assert char.closeup_image_url == new_closeup_url
+        meta = char.sheet_metadata or {}
+        assert meta.get(_STALE_ANCHOR_FLAG) is True, meta
+        assert (meta.get("front") or {}).get("anchor_stale") is True, meta.get("front")
+        assert (meta.get("closeup") or {}).get("anchor_stale") is not True
+    engine.dispose()

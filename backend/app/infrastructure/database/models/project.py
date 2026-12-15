@@ -100,6 +100,16 @@ class MasterProductionBibleModel(Base):
         default=1,
         nullable=False,
     )
+    revision_status: Mapped[str] = mapped_column(
+        String(32),
+        default="draft",
+        nullable=False,
+        server_default="draft",
+    )
+    supersedes_version: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+    )
     is_locked: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
