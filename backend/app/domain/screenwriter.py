@@ -1421,11 +1421,17 @@ class PolyaScreenwriterEngine:
 
             if resp.status_code != 200:
                 if resp.status_code in (429, 500, 502, 503, 504) and attempt < attempts:
+                    # Quota channels report "reset after Ns": honour the
+                    # reset on the SAME model (never a silent downgrade).
+                    _reset_match = re.search(r"reset after (\d+)s", resp.text or "")
+                    _sleep = 2.0
+                    if _reset_match:
+                        _sleep = min(25.0, float(_reset_match.group(1)) + 1.0)
                     logger.warning(
-                        "Polya AI LLM transient HTTP %s phase=%s model=%s (attempt %s/%s); retrying.",
-                        resp.status_code, phase, routed_model, attempt, attempts,
+                        "Polya AI LLM transient HTTP %s phase=%s model=%s (attempt %s/%s); retrying in %.0fs.",
+                        resp.status_code, phase, routed_model, attempt, attempts, _sleep,
                     )
-                    await asyncio.sleep(2.0)
+                    await asyncio.sleep(_sleep)
                     continue
                 raise RuntimeError(
                     f"Polya AI LLM returned HTTP {resp.status_code} (phase={phase}, model={routed_model}): {resp.text[:300]}"

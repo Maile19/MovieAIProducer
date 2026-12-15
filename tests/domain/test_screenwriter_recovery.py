@@ -292,6 +292,20 @@ def test_complete_screenplay_passes_completeness_gate():
     assert result["score_cap"] == 100
 
 
+def test_effective_api_key_prefers_dedicated_llm_key():
+    # Regression (2026-12-16): a stale OPENAI_API_KEY shadowed the valid
+    # dedicated LLM_API_KEY and every 9Router call failed HTTP 401.
+    from backend.app.core.config import Settings
+
+    settings = Settings(_env_file=None)
+    settings.llm_api_key = "dedicated-llm-key"
+    settings.openai_api_key = "stale-openai-key"
+    settings.openai_base_url = None
+    assert settings.effective_llm_api_key == "dedicated-llm-key"
+    settings.openai_base_url = "https://api.openai.com/v1"
+    assert settings.effective_llm_api_key == "stale-openai-key"
+
+
 def test_model_routing_phase_models_and_temperatures():
     from backend.app.core.config import get_settings
 

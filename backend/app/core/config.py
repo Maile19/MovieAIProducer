@@ -145,17 +145,22 @@ class Settings(BaseSettings):
     llm_model: str = "geminis"
     screenwriter_llm_model: str = "gemini/gemini-3.5-flash-lite"
     # Phase-specific screenwriter routing (recovery Phase 5, 2026-12-16).
-    # Pro-class models for creative phases; an independent family for the
-    # judge so generation never grades itself. Override via env:
+    # Defaults are the channels VERIFIED working through 9Router on
+    # 2026-12-16 with the dedicated LLM_API_KEY: `muse` (Muse Ember combo)
+    # for creative phases, `oc/deepseek-v4.1-flash-free` (independent
+    # family) for continuity checking and judging. The gc/gemini-3.1-pro
+    # channels were preferred initially but returned 403 quota resets /
+    # timeouts in live probes, and ds/* paid channels returned 402
+    # insufficient balance; restore them via env once their quotas allow:
     # SCREENWRITER_MODEL_TREATMENT / _ACT / _SCENE / _DIALOGUE /
     # _CONTINUITY / _JUDGE. No silent downgrade: failures raise with the
     # requested phase+model recorded in the error and provenance log.
-    screenwriter_model_treatment: str = "gc/gemini-3.1-pro-preview"
-    screenwriter_model_act: str = "gc/gemini-3.1-pro-preview"
-    screenwriter_model_scene: str = "gc/gemini-3.1-pro-preview"
-    screenwriter_model_dialogue: str = "gc/gemini-3.1-pro-preview"
-    screenwriter_model_continuity: str = "ds/deepseek-v4.1-flash"
-    screenwriter_model_judge: str = "ds/deepseek-v4-pro"
+    screenwriter_model_treatment: str = "muse"
+    screenwriter_model_act: str = "muse"
+    screenwriter_model_scene: str = "muse"
+    screenwriter_model_dialogue: str = "muse"
+    screenwriter_model_continuity: str = "oc/deepseek-v4.1-flash-free"
+    screenwriter_model_judge: str = "oc/deepseek-v4.1-flash-free"
     llm_timeout_seconds: float = 180.0
     openai_base_url: str | None = None
     openai_api_key: str | None = None
@@ -166,7 +171,15 @@ class Settings(BaseSettings):
 
     @property
     def effective_llm_api_key(self) -> str:
-        return self.openai_api_key or self.llm_api_key or ""
+        # Recovery fix (2026-12-16): the dedicated LLM_API_KEY is the valid
+        # 9Router credential; the generic OPENAI_API_KEY in .env had gone
+        # stale and shadowed it, making every screenwriter call fail 401.
+        # Prefer the dedicated key unless the base URL is real OpenAI.
+        # (Local 9Router URLs also arrive via OPENAI_BASE_URL in .env and
+        # must use the dedicated 9Router credential.)
+        if self.openai_base_url and "openai.com" in self.openai_base_url:
+            return self.openai_api_key or self.llm_api_key or ""
+        return self.llm_api_key or self.openai_api_key or ""
 
     # Polia AI Director RAG Bridge (Local Port 8765)
     polia_rag_enabled: bool = True
