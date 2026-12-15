@@ -99,7 +99,7 @@ def test_generate_master_treatment_with_cast_and_bible():
 
     captured_messages = None
 
-    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True) -> dict:
+    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True, **kwargs) -> dict:
         nonlocal captured_messages
         captured_messages = messages
         return dict(mock_treatment_data)
@@ -138,7 +138,7 @@ def test_generate_act_scenes_chunking_and_intra_act_handover():
 
     # Simulate generating Act 1 of a 100-scene project (Act 1 = scenes 1 to 25
     # -> CHUNK_SIZE=6: 1-6, 7-12, 13-18, 19-24, 25)
-    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True) -> dict:
+    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True, **kwargs) -> dict:
         messages_received.append(messages)
         call_idx = len(messages_received) - 1
         start = call_idx * 6 + 1
@@ -285,7 +285,7 @@ def test_blueprint_api_treatment_and_generate_act(client: TestClient, auth_heade
         ],
     }
 
-    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True) -> dict:
+    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True, **kwargs) -> dict:
         user_content = messages[-1]["content"] if messages else ""
         if "Treatment" in user_content or "Story Treatment" in user_content:
             return dict(mock_treatment)

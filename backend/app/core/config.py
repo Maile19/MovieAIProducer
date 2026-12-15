@@ -144,6 +144,18 @@ class Settings(BaseSettings):
     llm_api_key: str = ""  # set via env/.env (OPENAI_API_KEY or LLM_API_KEY); never hardcode
     llm_model: str = "geminis"
     screenwriter_llm_model: str = "gemini/gemini-3.5-flash-lite"
+    # Phase-specific screenwriter routing (recovery Phase 5, 2026-12-16).
+    # Pro-class models for creative phases; an independent family for the
+    # judge so generation never grades itself. Override via env:
+    # SCREENWRITER_MODEL_TREATMENT / _ACT / _SCENE / _DIALOGUE /
+    # _CONTINUITY / _JUDGE. No silent downgrade: failures raise with the
+    # requested phase+model recorded in the error and provenance log.
+    screenwriter_model_treatment: str = "gc/gemini-3.1-pro-preview"
+    screenwriter_model_act: str = "gc/gemini-3.1-pro-preview"
+    screenwriter_model_scene: str = "gc/gemini-3.1-pro-preview"
+    screenwriter_model_dialogue: str = "gc/gemini-3.1-pro-preview"
+    screenwriter_model_continuity: str = "ds/deepseek-v4.1-flash"
+    screenwriter_model_judge: str = "ds/deepseek-v4-pro"
     llm_timeout_seconds: float = 180.0
     openai_base_url: str | None = None
     openai_api_key: str | None = None

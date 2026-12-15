@@ -34,8 +34,8 @@ from backend.app.domain.time_segments import (
     is_oner_marker,
     normalize_time_segments,
 )
+from backend.app.domain.blueprint_domains import phase_blueprint_block
 from backend.app.domain.master_screenwriter_blueprint import (
-    blueprint_prompt_block_from_manifest,
     clamp_shot_dialogue,
     format_scene_metadata_for_downstream,
     max_words_for_shot,
@@ -699,7 +699,7 @@ class PolyaDirectorBlueprintEngine:
                     "refusing director generation without the selected blueprint."
                 )
             director_blueprint_block = (
-                f"[MASTER BLUEPRINT (ACTIVE DB)]\n{blueprint_prompt_block_from_manifest(_bp_manifest, full=True)}\n"
+                f"[MASTER BLUEPRINT (ACTIVE DB)]\n{phase_blueprint_block(_bp_manifest, phase='director')}\n"
                 if _bp_block
                 else ""
             )

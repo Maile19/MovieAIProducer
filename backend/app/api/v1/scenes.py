@@ -1461,6 +1461,28 @@ async def generate_blueprint_act(
     project.settings["treatment"]["act_fallbacks"][str(payload.act_number)] = bool(
         act_result.get("used_fallback", False)
     )
+    # Recovery Phase 2: persist the beat sheet into the stored treatment so
+    # later acts, evaluation, and exports plan from the same record.
+    _result_beats = act_result.get("scene_beat_sheet") or []
+    if _result_beats:
+        _by_number = {
+            int(b.get("scene_number") or 0): b
+            for b in (project.settings["treatment"].get("scene_beat_sheet") or [])
+            if isinstance(b, dict) and int(b.get("scene_number") or 0) > 0
+        }
+        for _beat in _result_beats:
+            if isinstance(_beat, dict) and int(_beat.get("scene_number") or 0) > 0:
+                _by_number[int(_beat["scene_number"])] = _beat
+        project.settings["treatment"]["scene_beat_sheet"] = [_by_number[k] for k in sorted(_by_number)]
+        project.settings["treatment"]["beat_sheet_source"] = act_result.get(
+            "beat_sheet_source", project.settings["treatment"].get("beat_sheet_source", "llm_treatment")
+        )
+    _integrity = act_result.get("dramatic_integrity") or {}
+    if _integrity:
+        project.settings["treatment"].setdefault("act_integrity", {})[str(payload.act_number)] = {
+            "overall_score": _integrity.get("overall_score"),
+            "critical_violations": _integrity.get("critical_violations") or [],
+        }
     flag_modified(project, "settings")
     await session.commit()
 
@@ -1490,6 +1512,9 @@ async def generate_blueprint_act(
             "used_fallback": False,
             "generator_type": "polya_dual_agent_screenwriter_director",
             "rag_telemetry": combined_rag_telemetry,
+            "beat_sheet_source": act_result.get("beat_sheet_source"),
+            "dramatic_integrity_overall": (act_result.get("dramatic_integrity") or {}).get("overall_score"),
+            "prompt_diagnostics": act_result.get("prompt_diagnostics") or [],
             "linter_summary": {
                 "batches_executed": director_plan.get("batches_executed", 0),
                 "repaired_scenes": director_plan.get("repaired_scenes", []),
@@ -1542,6 +1567,29 @@ async def get_blueprint_status(
     ).where(SceneModel.project_id == project.id)
     total_shots = (await session.execute(total_shots_stmt)).scalar() or 0
 
+    # Recovery Phase 7: structural completeness is always visible next to
+    # counts, so a partial draft can never be mistaken for a complete film.
+    _completeness: dict[str, Any] = {}
+    if isinstance(treatment, dict) and treatment:
+        from backend.app.domain.dramatic_integrity import evaluate_screenplay_completeness
+        from backend.app.domain.scene_beat_sheet import beats_from_payload
+
+        _scene_rows = (
+            await session.execute(
+                select(SceneModel.scene_number, SceneModel.act_number)
+                .where(SceneModel.project_id == project.id)
+                .order_by(SceneModel.scene_number.asc())
+            )
+        ).all()
+        _completeness = evaluate_screenplay_completeness(
+            treatment,
+            [
+                {"scene_number": int(n), "act_number": int(a or 0)}
+                for n, a in _scene_rows
+            ],
+            beats=beats_from_payload(treatment) or None,
+        )
+
     return {
         "data": {
             "project_id": str(project.id),
@@ -1558,8 +1606,98 @@ async def get_blueprint_status(
             "act_summaries": act_summaries,
             "act_fallbacks": act_fallbacks,
             "completed_acts": [act for act, cnt in act_counts.items() if cnt > 0],
+            "screenplay_completeness": _completeness,
         }
     }
+
+
+@router.post("/projects/{project_id}/blueprint/evaluate", status_code=status.HTTP_200_OK)
+async def evaluate_blueprint_screenplay(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Independent six-dimension evaluation of the stored screenplay.
+
+    Builds the evidence packet from the persisted treatment, beat sheet,
+    scenes, and shot dialogue; scores it with the independent judge model
+    (phase="judge"); applies the completeness cap; persists a compact
+    summary back into the treatment. The generator never grades itself.
+    """
+    from backend.app.domain.scene_beat_sheet import beats_from_payload
+    from backend.app.domain.screenplay_evaluation import evaluate_screenplay_independent
+
+    project = await _resolve_project(project_id, session)
+    settings_dict = project.settings if isinstance(project.settings, dict) else {}
+    treatment = settings_dict.get("treatment")
+    if not isinstance(treatment, dict) or not treatment:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="No treatment exists for this project; generate the blueprint treatment before evaluation.",
+        )
+
+    scene_rows = (
+        await session.execute(
+            select(SceneModel)
+            .where(SceneModel.project_id == project.id)
+            .order_by(SceneModel.scene_number.asc())
+        )
+    ).scalars().all()
+    shot_rows = (
+        await session.execute(
+            select(ShotModel)
+            .join(SceneModel, ShotModel.scene_id == SceneModel.id)
+            .where(SceneModel.project_id == project.id)
+            .order_by(SceneModel.scene_number.asc(), ShotModel.shot_number.asc())
+        )
+    ).scalars().all()
+    dialogue_by_scene: dict[str, list[str]] = {}
+    for shot in shot_rows:
+        text = str(getattr(shot, "dialogue", "") or "").strip()
+        if text:
+            dialogue_by_scene.setdefault(str(shot.scene_id), []).append(text)
+
+    scenes_payload: list[dict[str, Any]] = []
+    for sc in scene_rows:
+        meta = sc.scene_metadata if isinstance(sc.scene_metadata, dict) else {}
+        scenes_payload.append(
+            {
+                "scene_number": int(sc.scene_number or 0),
+                "act_number": int(sc.act_number or 0),
+                "slugline": sc.slugline or "",
+                "narrative_goal": sc.narrative_goal or "",
+                "dialogue": " ".join(dialogue_by_scene.get(str(sc.id), [])),
+                "speaking_character": str(meta.get("speaking_character") or ""),
+                "scene_metadata": meta,
+            }
+        )
+
+    _active_db, contract = await _resolve_current_blueprint_contract(project, session)
+    writer = PolyaScreenwriterEngine()
+    report = await evaluate_screenplay_independent(
+        writer._call_llm,
+        treatment,
+        scenes_payload,
+        beats=beats_from_payload(treatment) or None,
+        contract=contract,
+    )
+
+    # Persist a compact summary (full evidence stays in the response).
+    settings_dict["treatment"]["independent_evaluation"] = {
+        "status": report.get("status"),
+        "effective_score": report.get("effective_score"),
+        "final_score": report.get("final_score"),
+        "score_cap": report.get("score_cap"),
+        "completeness_status": (report.get("completeness") or {}).get("status"),
+        "dimensions": {
+            name: dim.get("score")
+            for name, dim in (report.get("dimensions") or {}).items()
+            if isinstance(dim, dict)
+        },
+    }
+    flag_modified(project, "settings")
+    await session.commit()
+    return {"data": report}
 
 
 @router.post("/projects/{project_id}/blueprint/batch-write", status_code=status.HTTP_200_OK)

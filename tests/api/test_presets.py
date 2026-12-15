@@ -267,7 +267,7 @@ def test_cold_open_treatment_and_act_scenes_generation(client: TestClient, auth_
         ],
     }
 
-    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True) -> dict:
+    async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True, **kwargs) -> dict:
         user_content = messages[-1]["content"] if messages else ""
         if "Treatment" in user_content or "Story Treatment" in user_content:
             return dict(mock_treatment)

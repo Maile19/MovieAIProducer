@@ -11,7 +11,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from backend.app.domain.blueprint_presets import resolve_blueprint_contract
-from backend.app.domain.screenwriter import PolyaScreenwriterEngine
+from backend.app.domain.screenwriter import (
+    PolyaScreenwriterEngine,
+    evaluate_master_blueprint_quality,
+)
 
 ASPECTS = [
     "cold_open_impact",
@@ -157,6 +160,14 @@ RICH_SCENE_GOAL = (
 
 
 def _scenes_payload(goal: str, dialogue: str):
+    # Recovery Phase 6 fixture repair: every scene carries its own distinct
+    # turn and line, because the Dramatic Integrity Engine now (correctly)
+    # penalises verbatim-repeated goals/dialogue across scenes.
+    turns = [
+        "at the flooded gatehouse where guards argue over drowned ledgers",
+        "inside silent archives beneath marble stairwells dusted hypothetically",
+        "across a collapsing rope bridge above frozen ravine winds tonight",
+    ]
     return {
         "act_number": 1,
         "act_title": "Setup",
@@ -165,9 +176,9 @@ def _scenes_payload(goal: str, dialogue: str):
             {
                 "scene_number": i,
                 "slugline": f"EXT. PLACE {i} - DAY",
-                "narrative_goal": goal,
+                "narrative_goal": f"{turns[i - 1].capitalize()} the hero acts: {goal}",
                 "primary_character": "Hero",
-                "dialogue": dialogue,
+                "dialogue": f"{dialogue} (beat {i})",
                 "duration_seconds": 10.0,
             }
             for i in range(1, 4)
@@ -207,7 +218,7 @@ def test_act_qc_retry_then_pass():
         )
     assert mock.call_count == 2
     assert result["blueprint_quality"]["score"] == 100
-    assert result["scenes"][0]["dialogue"] == "Rich compliant dialogue."
+    assert result["scenes"][0]["dialogue"].startswith("Rich compliant dialogue.")
     second_prompt = mock.call_args_list[1][0][0][1]["content"]
     assert "BLUEPRINT QC FAILED" in second_prompt
 
@@ -232,4 +243,141 @@ def test_act_qc_blocks_after_retry():
             )
         )
     assert mock.call_count == 2
+
+
+def test_scorer_recognizes_indonesian_keywords():
+    payload = {
+        "acts": [
+            {
+                "dramatic_goal": (
+                    "Adegan pembuka menanam jangkar motif cermin retak; "
+                    "ia ingin pulang tetapi butuh berdamai, subteks dan tema maaf"
+                ),
+                "key_beat": (
+                    "pengungkapan petunjuk adil adalah kejutan; "
+                    "komedi ironi membawa kedekatan hingga mereda dan lega; "
+                    "gema masa lalu terpecahkan lewat pilihan pengorbanan"
+                ),
+            }
+        ]
+    }
+    result = evaluate_master_blueprint_quality(payload, _contract())
+    assert result["score"] == 100
+    assert all(v == "pass" for v in result["aspects"].values())
+
+
+def test_act_scorer_skips_climax_before_final_act():
+    payload = {
+        "acts": [
+            {
+                "dramatic_goal": RICH_GOAL,
+                "key_beat": (
+                    "fair play twist clue; comic irony release; "
+                    "intimacy complication; payoff echo"
+                ),
+            }
+        ]
+    }
+    full = evaluate_master_blueprint_quality(payload, _contract())
+    assert full["aspects"]["climax_convergence"] == "warn"
+    assert full["score"] == 83
+
+    act1 = evaluate_master_blueprint_quality(payload, _contract(), act_number=1, num_acts=4)
+    assert "climax_convergence" not in act1["aspects"]
+    assert act1["score"] == 100
+
+    final = evaluate_master_blueprint_quality(payload, _contract(), act_number=4, num_acts=4)
+    assert final["aspects"]["climax_convergence"] == "warn"
+    assert final["score"] == 83
+
+    single = evaluate_master_blueprint_quality(payload, _contract(), act_number=1, num_acts=1)
+    assert single["aspects"]["climax_convergence"] == "warn"
+
+
+def _chunk_payload(numbers, goal=RICH_SCENE_GOAL):
+    return {
+        "act_summary": "Summary",
+        "scenes": [
+            {
+                "scene_number": i,
+                "slugline": f"EXT. PLACE {i} - DAY",
+                "narrative_goal": goal,
+                "dialogue": "Rich compliant dialogue.",
+                "speaking_character": "Hero",
+            }
+            for i in numbers
+        ],
+    }
+
+
+def test_generate_act_scenes_retries_missing_chunk_scenes_only():
+    engine = PolyaScreenwriterEngine()
+    calls = []
+
+    async def fake_call_llm(messages, retry_on_parse_error=True, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return _chunk_payload([1, 2])
+        return _chunk_payload([3])
+
+    with patch.object(engine, "_call_llm", side_effect=fake_call_llm):
+        result = asyncio.run(
+            engine.generate_act_scenes(
+                act_number=1,
+                total_scenes=12,
+                treatment=_TREATMENT_1,
+                blueprint_contract=_contract(),
+            )
+        )
+    assert [s["scene_number"] for s in result["scenes"]] == [1, 2, 3]
+    assert len(calls) == 2
+    retry_prompt = calls[1][1]["content"]
+    assert "missing" in retry_prompt.lower()
+    assert "3" in retry_prompt
+
+
+def test_generate_act_scenes_retries_malformed_chunk():
+    engine = PolyaScreenwriterEngine()
+    calls = []
+
+    async def fake_call_llm(messages, retry_on_parse_error=True, **kwargs):
+        calls.append(messages)
+        if len(calls) == 1:
+            return {"unexpected": True}
+        return _chunk_payload([1, 2, 3])
+
+    with patch.object(engine, "_call_llm", side_effect=fake_call_llm):
+        result = asyncio.run(
+            engine.generate_act_scenes(
+                act_number=1,
+                total_scenes=12,
+                treatment=_TREATMENT_1,
+                blueprint_contract=_contract(),
+            )
+        )
+    assert [s["scene_number"] for s in result["scenes"]] == [1, 2, 3]
+    assert len(calls) == 2
+
+
+def test_generate_act_scenes_chunk_retry_exhausted_blocks():
+    engine = PolyaScreenwriterEngine()
+    calls = []
+
+    async def fake_call_llm(messages, retry_on_parse_error=True, **kwargs):
+        calls.append(messages)
+        return _chunk_payload([1, 2])
+
+    with patch.object(engine, "_call_llm", side_effect=fake_call_llm), pytest.raises(
+        RuntimeError, match="omitted scene numbers"
+    ):
+        asyncio.run(
+            engine.generate_act_scenes(
+                act_number=1,
+                total_scenes=12,
+                treatment=_TREATMENT_1,
+                blueprint_contract=_contract(),
+            )
+        )
+    # Initial attempt plus at most two regenerations of the failed chunk.
+    assert len(calls) == 3
 

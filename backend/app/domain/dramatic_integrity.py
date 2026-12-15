@@ -1,0 +1,485 @@
+"""Dramatic Integrity Engine: deterministic semantic validation of scenes.
+
+Recovery Phase 6 replaces keyword-presence scoring with content checks over
+the actual generated scenes and their beat sheet: causal progression,
+semantic repetition, character consistency, conflict, emotional progression,
+scene purpose, setup/payoff closure, dialogue similarity, continuity, and
+act structure. Keyword checks remain only as a preliminary layer inside
+evaluate_master_blueprint_quality; they are never the final judgment here.
+
+Scores are deterministic penalties over counted violations (no LLM), so the
+same screenplay always receives the same integrity report. Beat-dependent
+checks are reported as unscored (skipped) when no beat sheet is supplied,
+never silently passed.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from backend.app.domain.master_screenwriter_blueprint import (
+    validate_payoff_window,
+)
+from backend.app.domain.scene_beat_sheet import SceneBeat
+
+_WORD_RE = re.compile(r"[a-z0-9']+")
+_SLUG_RE = re.compile(r"^\s*(INT\.|EXT\.)\s+.+\s*-\s*.+$", re.IGNORECASE)
+
+
+def _words(text: str) -> list[str]:
+    return _WORD_RE.findall(str(text or "").lower())
+
+
+def _word_set(text: str) -> set[str]:
+    return set(_words(text))
+
+
+def jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def _norm_dialogue(text: str) -> str:
+    return " ".join(_words(text))
+
+
+def detect_repetitions(scenes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Exact dialogue duplicates, near-duplicate goals, repeated openings."""
+    ordered = sorted(scenes, key=lambda s: int(s.get("scene_number") or 0))
+    exact_dialogue: list[dict[str, Any]] = []
+    similar_goals: list[dict[str, Any]] = []
+    openings: dict[str, list[int]] = {}
+    seen_dialogue: dict[str, int] = {}
+    goal_sets: list[tuple[int, set[str]]] = []
+    for sc in ordered:
+        number = int(sc.get("scene_number") or 0)
+        goal = str(sc.get("narrative_goal") or "")
+        dialogue = _norm_dialogue(str(sc.get("dialogue") or ""))
+        words = _words(goal)
+        if len(words) >= 6:
+            openings.setdefault(" ".join(words[:6]), []).append(number)
+        if dialogue and len(dialogue.split()) >= 3:
+            if dialogue in seen_dialogue:
+                exact_dialogue.append(
+                    {"scenes": [seen_dialogue[dialogue], number], "dialogue": dialogue[:120]}
+                )
+            else:
+                seen_dialogue[dialogue] = number
+        ws = _word_set(goal)
+        if len(ws) >= 8:
+            for prev_number, prev_set in goal_sets:
+                sim = jaccard(ws, prev_set)
+                if sim > 0.82:
+                    similar_goals.append({"scenes": [prev_number, number], "similarity": round(sim, 3)})
+            goal_sets.append((number, ws))
+    repeated_openings = [
+        {"opening": opening, "scenes": nums}
+        for opening, nums in openings.items()
+        if len(nums) >= 3
+    ]
+    return {
+        "exact_dialogue_duplicates": exact_dialogue,
+        "similar_goals": similar_goals[:50],
+        "repeated_openings": repeated_openings,
+    }
+
+
+def _check_repetition(scenes: list[dict[str, Any]]) -> dict[str, Any]:
+    found = detect_repetitions(scenes)
+    severe = len(found["similar_goals"]) + len(found["repeated_openings"])
+    penalty = 12 * len(found["similar_goals"]) + 15 * len(found["repeated_openings"]) + 10 * len(found["exact_dialogue_duplicates"])
+    violations: list[str] = []
+    for item in found["exact_dialogue_duplicates"][:10]:
+        violations.append(
+            f"dialogue repeated verbatim in scenes {item['scenes'][0]} and {item['scenes'][1]}"
+        )
+    for item in found["similar_goals"][:10]:
+        violations.append(
+            f"narrative goals in scenes {item['scenes'][0]} and {item['scenes'][1]} are near-duplicates (similarity {item['similarity']})"
+        )
+    for item in found["repeated_openings"][:10]:
+        violations.append(f"goal opening repeated in scenes {item['scenes']}: '{item['opening']}'")
+    return {
+        "status": "pass" if penalty == 0 else "warn",
+        "score": max(0, 100 - penalty),
+        "violations": violations,
+        "detail": found,
+        "severe_count": severe,
+    }
+
+
+def _check_dialogue_similarity(scenes: list[dict[str, Any]]) -> dict[str, Any]:
+    found = detect_repetitions(scenes)
+    dupes = found["exact_dialogue_duplicates"]
+    violations = [
+        f"identical dialogue in scenes {d['scenes'][0]} and {d['scenes'][1]}" for d in dupes[:15]
+    ]
+    return {
+        "status": "pass" if not dupes else "warn",
+        "score": max(0, 100 - 12 * len(dupes)),
+        "violations": violations,
+        "duplicate_count": len(dupes),
+    }
+
+
+def _check_setup_payoff(
+    scenes: list[dict[str, Any]],
+    treatment: dict[str, Any] | None,
+) -> dict[str, Any]:
+    ledger = [e for e in ((treatment or {}).get("plant_and_payoff_map") or []) if isinstance(e, dict)]
+    if not ledger:
+        return {"status": "pass", "score": 100, "violations": [], "unresolved": [], "detail": []}
+    by_number = {
+        int(s.get("scene_number") or 0): {
+            "narrative_goal": s.get("narrative_goal") or "",
+            "dialogue": s.get("dialogue") or "",
+            "slugline": s.get("slugline") or "",
+        }
+        for s in scenes
+    }
+    max_scene = max(by_number) if by_number else 0
+    violations: list[str] = []
+    unresolved: list[dict[str, Any]] = []
+    detail: list[dict[str, Any]] = []
+    for entry in ledger:
+        result = validate_payoff_window(entry, by_number)
+        detail.append(result)
+        try:
+            target = int(entry.get("payoff_scene") or result.get("payoff_scene") or 0)
+        except (TypeError, ValueError):
+            target = 0
+        if target > max_scene:
+            violations.append(
+                f"payoff for '{str(entry.get('plant') or '')[:60]}' targets scene {target} but only {max_scene} scenes generated"
+            )
+            unresolved.append({**result, "reason": "payoff_scene_out_of_range"})
+        elif result.get("status") != "PASS":
+            violations.append(
+                f"plant '{str(entry.get('plant') or '')[:60]}' not paid off in scenes {result.get('window_scenes')}"
+            )
+            unresolved.append(result)
+    return {
+        "status": "pass" if not violations else "warn",
+        "score": max(0, 100 - 25 * len(unresolved)),
+        "violations": violations,
+        "unresolved": unresolved,
+        "detail": detail,
+    }
+
+
+def _check_continuity(scenes: list[dict[str, Any]]) -> dict[str, Any]:
+    ordered = sorted(scenes, key=lambda s: int(s.get("scene_number") or 0))
+    violations: list[str] = []
+    numbers = [int(s.get("scene_number") or 0) for s in ordered]
+    if numbers:
+        expected = list(range(numbers[0], numbers[-1] + 1))
+        gaps = [n for n in expected if n not in set(numbers)]
+        if gaps:
+            violations.append(f"scene numbering gaps: {gaps[:20]}")
+    for sc in ordered:
+        number = int(sc.get("scene_number") or 0)
+        if not _SLUG_RE.match(str(sc.get("slugline") or "")):
+            violations.append(f"scene {number} slugline not in INT./EXT. LOCATION - TIME form")
+        if not str(sc.get("speaking_character") or "").strip() and str(sc.get("dialogue") or "").strip():
+            violations.append(f"scene {number} has dialogue without a speaking character")
+    return {
+        "status": "pass" if not violations else "warn",
+        "score": max(0, 100 - 8 * len(violations)),
+        "violations": violations[:25],
+    }
+
+
+def _check_act_structure(
+    scenes: list[dict[str, Any]],
+    treatment: dict[str, Any] | None,
+) -> dict[str, Any]:
+    acts = [a for a in ((treatment or {}).get("acts") or []) if isinstance(a, dict)]
+    if not acts:
+        return {"status": "skipped", "score": None, "violations": []}
+    violations: list[str] = []
+    present_acts = {int(s.get("act_number") or 0) for s in scenes if s.get("act_number")}
+    # Scenes generated per-act carry act_number from the generator; when
+    # absent, derive from treatment ranges.
+    if not present_acts:
+        for sc in scenes:
+            number = int(sc.get("scene_number") or 0)
+            for act in acts:
+                try:
+                    if int(act.get("start_scene") or 0) <= number <= int(act.get("end_scene") or 0):
+                        present_acts.add(int(act.get("act_number") or 0))
+                except (TypeError, ValueError):
+                    continue
+    for act in acts:
+        act_no = int(act.get("act_number") or 0)
+        if act_no < 1:
+            continue  # synthetic scorer payloads carry no act_number
+        if act_no not in present_acts:
+            violations.append(f"act {act_no} has no generated scenes")
+    score = max(0, 100 - 25 * len(violations))
+    return {"status": "pass" if not violations else "warn", "score": score, "violations": violations}
+
+
+def _beat_coverage(beats: list[SceneBeat] | None, field: str) -> float:
+    if not beats:
+        return 0.0
+    filled = sum(1 for b in beats if str(getattr(b, field) or "").strip())
+    return filled / len(beats)
+
+
+def evaluate_dramatic_integrity(
+    scenes: list[dict[str, Any]] | None,
+    *,
+    treatment: dict[str, Any] | None = None,
+    beats: list[SceneBeat] | None = None,
+    cast_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Ten deterministic content checks. Returns per-check scores + overall."""
+    scene_list = [s for s in (scenes or []) if isinstance(s, dict)]
+    checks: dict[str, Any] = {}
+    checks["causal_progression"] = (
+        {
+            "status": "skipped",
+            "score": None,
+            "violations": ["no beat sheet supplied; causal progression unscored"],
+        }
+        if not beats
+        else {
+            "status": "pass" if _beat_coverage(beats, "decision_or_reversal") >= 0.9 else "warn",
+            "score": round(100 * _beat_coverage(beats, "decision_or_reversal")),
+            "violations": [
+                f"scene {b.scene_number} beat has no decision or reversal"
+                for b in beats
+                if not str(b.decision_or_reversal or "").strip()
+            ][:15],
+        }
+    )
+    checks["semantic_repetition"] = _check_repetition(scene_list)
+    if cast_names:
+        unknown = [
+            s for s in scene_list
+            if str(s.get("speaking_character") or "").strip()
+            and str(s.get("speaking_character") or "").strip() not in cast_names
+            and str(s.get("speaking_character") or "").strip().lower() != "none"
+        ]
+        checks["character_consistency"] = {
+            "status": "pass" if not unknown else "warn",
+            "score": max(0, 100 - 10 * len(unknown)),
+            "violations": [
+                f"scene {s.get('scene_number')} speaker '{s.get('speaking_character')}' is not in the cast register"
+                for s in unknown[:15]
+            ],
+        }
+    else:
+        checks["character_consistency"] = {
+            "status": "pass" if all(str(s.get("speaking_character") or "").strip() for s in scene_list if str(s.get("dialogue") or "").strip()) else "warn",
+            "score": 100 if scene_list else 0,
+            "violations": [],
+        }
+    checks["dramatic_conflict"] = (
+        {"status": "skipped", "score": None, "violations": ["no beat sheet supplied; conflict unscored"]}
+        if not beats
+        else {
+            "status": "pass" if min(_beat_coverage(beats, "conflict"), _beat_coverage(beats, "obstacle")) >= 0.9 else "warn",
+            "score": round(100 * min(_beat_coverage(beats, "conflict"), _beat_coverage(beats, "obstacle"))),
+            "violations": [
+                f"scene {b.scene_number} beat missing conflict or obstacle"
+                for b in beats
+                if not str(b.conflict or "").strip() or not str(b.obstacle or "").strip()
+            ][:15],
+        }
+    )
+    if not beats:
+        checks["emotional_progression"] = {"status": "skipped", "score": None, "violations": ["no beat sheet supplied; emotional progression unscored"]}
+    else:
+        shifted = sum(
+            1 for b in beats
+            if str(b.emotional_state_before or "").strip()
+            and str(b.emotional_state_after or "").strip()
+            and b.emotional_state_before.strip().lower() != b.emotional_state_after.strip().lower()
+        )
+        checks["emotional_progression"] = {
+            "status": "pass" if beats and shifted / len(beats) >= 0.8 else "warn",
+            "score": round(100 * shifted / len(beats)) if beats else 0,
+            "violations": [
+                f"scene {b.scene_number} beat has no emotional shift"
+                for b in beats
+                if not str(b.emotional_state_after or "").strip()
+                or b.emotional_state_before.strip().lower() == b.emotional_state_after.strip().lower()
+            ][:15],
+        }
+    checks["scene_purpose"] = (
+        {"status": "skipped", "score": None, "violations": ["no beat sheet supplied; scene purpose unscored"]}
+        if not beats
+        else {
+            "status": "pass" if _beat_coverage(beats, "dramatic_objective") >= 0.95 else "warn",
+            "score": round(100 * _beat_coverage(beats, "dramatic_objective")),
+            "violations": [
+                f"scene {b.scene_number} beat has no dramatic objective"
+                for b in beats
+                if not str(b.dramatic_objective or "").strip()
+            ][:15],
+        }
+    )
+    checks["setup_payoff"] = _check_setup_payoff(scene_list, treatment)
+    checks["dialogue_similarity"] = _check_dialogue_similarity(scene_list)
+    checks["narrative_continuity"] = _check_continuity(scene_list)
+    checks["act_structure"] = _check_act_structure(scene_list, treatment)
+
+    scored = [c["score"] for c in checks.values() if isinstance(c.get("score"), (int, float))]
+    overall = round(sum(scored) / len(scored)) if scored else 0
+    critical: list[str] = []
+    if checks["semantic_repetition"].get("severe_count", 0) >= 3:
+        critical.append("severe semantic repetition across scenes")
+    critical.extend(
+        v for v in checks["setup_payoff"].get("violations") or [] if "targets scene" in v
+    )
+    critical.extend(
+        v for v in checks["act_structure"].get("violations") or [] if "no generated scenes" in v
+    )
+    return {
+        "checks": checks,
+        "overall_score": overall,
+        "critical_violations": critical,
+        "scored_checks": len(scored),
+        "unscored_checks": [name for name, c in checks.items() if c.get("score") is None],
+    }
+
+
+def evaluate_screenplay_completeness(
+    treatment: dict[str, Any] | None,
+    scenes: list[dict[str, Any]] | None,
+    *,
+    beats: list[SceneBeat] | None = None,
+) -> dict[str, Any]:
+    """Completeness gate: a partial draft can never masquerade as complete.
+
+    Score cap 59 applies to incomplete screenplays at the evaluation layer;
+    the cap is a labeling rule, not a quality score.
+    """
+    scene_list = [s for s in (scenes or []) if isinstance(s, dict)]
+    acts = [a for a in ((treatment or {}).get("acts") or []) if isinstance(a, dict)]
+    total = int((treatment or {}).get("total_scenes") or 0)
+    if not total and acts:
+        try:
+            total = max(int(a.get("end_scene") or 0) for a in acts)
+        except (TypeError, ValueError):
+            total = 0
+    present_numbers = sorted({int(s.get("scene_number") or 0) for s in scene_list if int(s.get("scene_number") or 0) > 0})
+    missing_scenes = [n for n in range(1, total + 1) if n not in set(present_numbers)] if total else []
+    present_acts: set[int] = set()
+    for sc in scene_list:
+        if sc.get("act_number"):
+            present_acts.add(int(sc["act_number"]))
+    if acts:
+        for sc in scene_list:
+            number = int(sc.get("scene_number") or 0)
+            for act in acts:
+                try:
+                    if int(act.get("start_scene") or 0) <= number <= int(act.get("end_scene") or 0):
+                        present_acts.add(int(act.get("act_number") or 0))
+                except (TypeError, ValueError):
+                    continue
+    required_acts = [int(a.get("act_number") or 0) for a in acts if int(a.get("act_number") or 0) > 0]
+    missing_acts = [a for a in required_acts if a not in present_acts]
+    payoff_violations: list[str] = []
+    for entry in (treatment or {}).get("plant_and_payoff_map") or []:
+        if not isinstance(entry, dict):
+            continue
+        try:
+            target = int(entry.get("payoff_scene") or 0)
+        except (TypeError, ValueError):
+            target = 0
+        if target > (present_numbers[-1] if present_numbers else 0):
+            payoff_violations.append(
+                f"plant '{str(entry.get('plant') or '')[:50]}' payoff scene {target} outside generated range"
+            )
+    beat_numbers = {b.scene_number for b in beats} if beats else set()
+    missing_beats = [n for n in present_numbers if beats and n not in beat_numbers]
+    gaps = [i for i in range(1, (present_numbers[-1] + 1) if present_numbers else 1) if i not in set(present_numbers)]
+    complete = bool(total) and not missing_scenes and not missing_acts and not payoff_violations and not gaps
+    return {
+        "complete": complete,
+        "status": "COMPLETE" if complete else "PARTIAL_DRAFT",
+        "required_scenes": total,
+        "present_scenes": len(present_numbers),
+        "missing_acts": missing_acts,
+        "missing_scenes": missing_scenes[:50],
+        "missing_scenes_count": len(missing_scenes),
+        "numbering_gaps": gaps[:50],
+        "payoff_violations": payoff_violations,
+        "missing_beats": missing_beats[:50],
+        "final_act_present": (max(required_acts) in present_acts) if required_acts else False,
+        "score_cap": 100 if complete else 59,
+    }
+
+
+def build_continuity_ledger(
+    scenes: list[dict[str, Any]] | None,
+    *,
+    treatment: dict[str, Any] | None = None,
+    beats: list[SceneBeat] | None = None,
+) -> dict[str, Any]:
+    """Persistent narrative state accumulated from generated scenes."""
+    scene_list = sorted(
+        [s for s in (scenes or []) if isinstance(s, dict)],
+        key=lambda s: int(s.get("scene_number") or 0),
+    )
+    locations: dict[str, list[int]] = {}
+    plants: dict[str, list[int]] = {}
+    characters_last_scene: dict[str, int] = {}
+    for sc in scene_list:
+        number = int(sc.get("scene_number") or 0)
+        slug = str(sc.get("slugline") or "").upper()
+        match = re.search(r"(INT\.|EXT\.)\s*(.*?)\s*-", slug)
+        location = match.group(2).strip() if match else slug.strip()
+        if location:
+            locations.setdefault(location, []).append(number)
+        speaker = str(sc.get("speaking_character") or "").strip()
+        if speaker and speaker.lower() != "none":
+            characters_last_scene[speaker] = number
+        meta = sc.get("scene_metadata") if isinstance(sc.get("scene_metadata"), dict) else {}
+        for phrase in (meta or {}).get("plant_phrases") or []:
+            plants.setdefault(str(phrase), []).append(number)
+    beats_by_number = {b.scene_number: b for b in beats} if beats else {}
+    integrity = _check_setup_payoff(scene_list, treatment)
+    return {
+        "scenes_generated": len(scene_list),
+        "last_scene": max([int(s.get("scene_number") or 0) for s in scene_list], default=0),
+        "locations": locations,
+        "characters_last_seen": characters_last_scene,
+        "plants_referenced": plants,
+        "decisions": [
+            {"scene": b.scene_number, "decision": b.decision_or_reversal}
+            for b in (beats or [])
+            if str(b.decision_or_reversal or "").strip()
+        ],
+        "emotional_after": {
+            b.scene_number: b.emotional_state_after for b in (beats or []) if b.emotional_state_after
+        },
+        "unresolved_payoffs": integrity.get("unresolved") or [],
+        "beats_available": sorted(beats_by_number),
+    }
+
+
+def render_continuity_ledger(ledger: dict[str, Any], *, max_chars: int = 1800) -> str:
+    """Compact ledger rendering for chunk prompts (most recent state last)."""
+    if not ledger or not ledger.get("scenes_generated"):
+        return ""
+    lines = ["[CONTINUITY LEDGER — ESTABLISHED STATE, DO NOT CONTRADICT]"]
+    lines.append(f"Scenes generated so far: {ledger.get('scenes_generated')} (last: Scene {ledger.get('last_scene')})")
+    chars = ledger.get("characters_last_seen") or {}
+    if chars:
+        lines.append("Characters last seen: " + ", ".join(f"{k} (Sc{v})" for k, v in list(chars.items())[-8:]))
+    plants = ledger.get("plants_referenced") or {}
+    if plants:
+        lines.append("Plants referenced: " + "; ".join(f"'{k}' in Scenes {v[:4]}" for k, v in list(plants.items())[:6]))
+    decisions = ledger.get("decisions") or []
+    if decisions:
+        lines.append("Decisions made: " + "; ".join(f"Sc{d['scene']}: {str(d['decision'])[:80]}" for d in decisions[-4:]))
+    unresolved = ledger.get("unresolved_payoffs") or []
+    if unresolved:
+        lines.append(f"Unresolved payoffs pending: {len(unresolved)} (see ledger lock below)")
+    text = "\n".join(lines)
+    return text[:max_chars]

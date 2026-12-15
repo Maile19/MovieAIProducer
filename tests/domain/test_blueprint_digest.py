@@ -122,13 +122,18 @@ def test_manifest_helper_default_returns_verbatim_long_block():
     assert blueprint_prompt_block_from_manifest({"prompt_block": long_block}) == long_block
 
 
-def test_craft_block_default_returns_verbatim_long_block():
+def test_craft_block_default_uses_phase_profile_within_budget():
+    # Recovery Phase 3 contract: the default production path sends the
+    # budgeted phase profile, not the verbatim block. Explicit full=True
+    # (test above) remains the verbatim path.
     long_block = "HDR UNIQUE\n" + "".join(
         f"{i}. Section {i} heading\nBody sentence {i} explains the rule in detail.\n"
-        for i in range(1, 60)
+        for i in range(1, 300)
     )
     block = build_blueprint_craft_block(_contract({"prompt_block": long_block}))
-    assert long_block.strip() in block
+    assert "HDR UNIQUE" in block
+    assert long_block.strip() not in block
+    assert len(block) < len(long_block)
 
 
 def test_manifest_helper_refuses_selected_manifest_without_block():

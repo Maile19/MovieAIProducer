@@ -379,8 +379,38 @@ def test_flexible_blueprint_generation_scales_and_durations(client: TestClient, 
 def test_staged_llm_writer_phase_a_and_phase_b(client: TestClient, auth_headers: dict[str, str]):
     import re
 
-    async def fake_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True) -> dict:
+    async def fake_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True, **kwargs) -> dict:
         user_content = messages[-1]["content"] if messages else ""
+        if "Plan the scene beat sheet for Act" in user_content:
+            # Recovery Phase 2: per-act beat fill for large films (>60 scenes).
+            range_match = re.search(r"Scenes (\d+)-(\d+)", user_content)
+            act_match = re.search(r"Act (\d+)", user_content)
+            b_start, b_end = (int(range_match.group(1)), int(range_match.group(2))) if range_match else (1, 12)
+            b_act = int(act_match.group(1)) if act_match else 1
+            return {
+                "scene_beat_sheet": [
+                    {
+                        "scene_number": i,
+                        "act_number": b_act,
+                        "slugline": f"EXT. SECTOR {i} - NIGHT",
+                        "narrative_goal": f"Arya advances beat {i} at sector {i}",
+                        "dramatic_objective": f"Change state {i}",
+                        "character_objective": "Liberate the synthetic mind",
+                        "conflict": f"Syndicate opposition at sector {i}",
+                        "obstacle": f"Concrete obstacle {i}",
+                        "emotional_state_before": "Covert calm",
+                        "emotional_state_after": "Exposed resolve",
+                        "information_revealed": f"Fresh intelligence {i}",
+                        "decision_or_reversal": f"Decision {i} commits Arya",
+                        "setup_references": [],
+                        "payoff_references": [],
+                        "continuity_requirements": [],
+                        "transition_to_next_scene": "Carries into next scene",
+                        "estimated_duration_seconds": 10.0,
+                    }
+                    for i in range(b_start, b_end + 1)
+                ]
+            }
         if "Treatment" in user_content:
             total = 50 if "Total Scenes Target: 50" in user_content else 100
             b1 = 12 if total == 50 else 25
@@ -408,6 +438,16 @@ def test_staged_llm_writer_phase_a_and_phase_b(client: TestClient, auth_headers:
         else:
             s_start, s_end = 1, 12
 
+        _turns = [
+            "bribing harbor clerks beside drowned customs ledgers",
+            "decoding harbor signals hidden in buoy light patterns",
+            "confronting syndicate auditors inside flooded archives",
+            "sabotaging crane motors above container stacks silently",
+            "trading forged manifests with reluctant dock foreman",
+            "escaping patrol boats through fog-choked shipping channels",
+            "planting counterfeit identifiers in harbor control servers",
+            "negotiating fuel rations with smugglers at midnight pier",
+        ]
         return {
             "act_number": 1,
             "act_title": "Dynamic Act",
@@ -416,7 +456,7 @@ def test_staged_llm_writer_phase_a_and_phase_b(client: TestClient, auth_headers:
                 {
                     "scene_number": i,
                     "slugline": f"EXT. SECTOR {i} - NIGHT",
-                    "narrative_goal": f"Arya advances beat {i}; cold open plant anchor motif payoff echo, want need subtext theme, fair twist clue revelation, comic irony intimacy complication release, active choice sacrifice converges",
+                    "narrative_goal": f"Arya {_turns[(i - 1) % len(_turns)]}; cold open plant anchor motif payoff echo, want need subtext theme, fair twist clue revelation, comic irony intimacy complication release, active choice sacrifice converges",
                     "primary_character": "Arya",
                     "dialogue": f"Dialogue line for scene {i}.",
                     "duration_seconds": 15.0,
@@ -657,7 +697,7 @@ def test_wave1_act5_filter_unified_pacing_zero_slapstick_and_voice_continuity(cl
         assert mock_pol.call_args.kwargs["active_state"]["state_code"] == "#State 05"
 
     # 5. Cold open with enable_cold_open=True on anime project emits zero slapstick SFX & zero "Environmental cue:"
-    async def fake_cold_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True) -> dict:
+    async def fake_cold_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True, **kwargs) -> dict:
         prompt_text = messages[-1]["content"] if messages else ""
         if "Treatment" in prompt_text:
             return {

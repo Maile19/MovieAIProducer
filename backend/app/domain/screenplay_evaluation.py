@@ -1,0 +1,264 @@
+"""Independent six-dimension screenplay evaluation (Phase 7).
+
+The judge is a separate model call (phase="judge", low temperature) fed an
+evidence packet built from the actual treatment, beat sheet, and scenes —
+never the generator's self-assessment. Each of the six dimensions must
+return a score with scene evidence, weaknesses, revision instructions, and
+a confidence value; the final score is the weighted mean of independently
+scored dimensions. A dimension without evidence is unscored, and an
+incomplete screenplay is capped and labeled PARTIAL_DRAFT regardless of
+judge generosity. When the judge is unavailable the report says so
+explicitly (status="judge_unavailable", final_score=None) — no fabricated
+numbers, no silent fallback.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Callable
+
+from backend.app.domain.blueprint_domains import phase_blueprint_block
+from backend.app.domain.dramatic_integrity import (
+    evaluate_dramatic_integrity,
+    evaluate_screenplay_completeness,
+)
+from backend.app.domain.scene_beat_sheet import SceneBeat
+
+DIMENSIONS: dict[str, dict[str, Any]] = {
+    "story_structure": {
+        "weight": 0.20,
+        "label": "Story Structure",
+        "criteria": "premise clarity, narrative architecture, inciting incident, progressive complications, act transitions, midpoint, crisis, climax, resolution, causal continuity",
+    },
+    "character_psychology": {
+        "weight": 0.20,
+        "label": "Character Psychology",
+        "criteria": "motivation, internal contradictions, want versus need, emotional vulnerability, moral dilemmas, agency, transformation, relationship development, distinct voices",
+    },
+    "dramatic_conflict": {
+        "weight": 0.20,
+        "label": "Dramatic Conflict",
+        "criteria": "central dramatic question, scene-level conflict, escalation, stakes, opposition, power shifts, irreversible decisions, consequences; every major scene changes the dramatic situation",
+    },
+    "dialogue_quality": {
+        "weight": 0.15,
+        "label": "Dialogue Quality",
+        "criteria": "character-specific voice, subtext, natural rhythm, exposition control, emotional authenticity, information efficiency, verbal conflict; penalise repeated lines and generic phrasing",
+    },
+    "cinematic_storytelling": {
+        "weight": 0.15,
+        "label": "Cinematic Storytelling",
+        "criteria": "visual storytelling, show versus tell, scene imagery, spatial clarity, visual motifs, action readability, sound and silence, cinematic transitions",
+    },
+    "originality_emotional_impact": {
+        "weight": 0.10,
+        "label": "Originality and Emotional Impact",
+        "criteria": "conceptual originality, thematic coherence, symbolism, emotional resonance, surprise, foreshadowing, setup-payoff closure, ending effectiveness, memorability",
+    },
+}
+
+JUDGE_SYSTEM_PROMPT = """You are an independent senior screenplay evaluator. You did not write this screenplay and you owe it no loyalty.
+Score only what the evidence packet proves. Every dimension score MUST cite concrete scene evidence (scene numbers and what happens there). If evidence is missing or a dimension cannot be judged, score it below 50 and say what is missing. Never inflate scores to satisfy anyone. Output STRICT valid JSON matching the requested schema exactly, with no commentary outside the JSON."""
+
+
+def build_evidence_packet(
+    treatment: dict[str, Any] | None,
+    scenes: list[dict[str, Any]] | None,
+    *,
+    beats: list[SceneBeat] | None = None,
+    max_chars: int = 26000,
+) -> str:
+    """Deterministic evidence packet: plans first, then every scene goal,
+    with dialogue sampled systematically when the film is long."""
+    t = treatment or {}
+    scene_list = sorted(
+        [s for s in (scenes or []) if isinstance(s, dict)],
+        key=lambda s: int(s.get("scene_number") or 0),
+    )
+    lines: list[str] = ["=== SCREENPLAY EVIDENCE PACKET ==="]
+    lines.append(f"Title: {t.get('title') or 'Untitled'}")
+    lines.append(f"Logline: {t.get('logline') or ''}")
+    lines.append(f"Theme: {t.get('theme') or ''}")
+    lines.append(f"Dramatic premise: {t.get('dramatic_premise') or ''}")
+    lines.append(f"Want vs need: {t.get('want_vs_need') or ''}")
+    lines.append(f"Fair-play twist plan: {t.get('fair_play_twist_plan') or ''}")
+    lines.append(f"Micro-fluctuation plan: {t.get('micro_fluctuation_plan') or ''}")
+    lines.append(f"Plant/payoff map: {t.get('plant_and_payoff_map') or []}")
+    for act in t.get("acts") or []:
+        if isinstance(act, dict):
+            lines.append(
+                f"Act {act.get('act_number')} (Scenes {act.get('start_scene')}-{act.get('end_scene')}): "
+                f"{act.get('act_title')} | goal: {act.get('dramatic_goal')} | beat: {act.get('key_beat')}"
+            )
+    if beats:
+        lines.append(f"Beat sheet: {len(beats)} planned scenes")
+        for beat in beats:
+            lines.append(
+                f"Beat Sc{beat.scene_number} A{beat.act_number}: {beat.narrative_goal} "
+                f"[{beat.emotional_state_before} -> {beat.emotional_state_after}; decision: {beat.decision_or_reversal}]"
+            )
+    lines.append(f"Generated scenes: {len(scene_list)}")
+    # Dialogue sampling: all scenes when short, a systematic spread when long.
+    dialogue_numbers: set[int]
+    if len(scene_list) <= 40:
+        dialogue_numbers = {int(s.get('scene_number') or 0) for s in scene_list}
+    else:
+        stride = max(1, len(scene_list) // 40)
+        dialogue_numbers = {int(s.get('scene_number') or 0) for s in scene_list[::stride]}
+        dialogue_numbers.add(int(scene_list[-1].get('scene_number') or 0))
+    for sc in scene_list:
+        number = int(sc.get("scene_number") or 0)
+        line = (
+            f"Sc{number} A{sc.get('act_number')}: {sc.get('slugline')} | "
+            f"{sc.get('speaking_character') or ''}: {sc.get('narrative_goal') or ''}"
+        )
+        if number in dialogue_numbers and str(sc.get("dialogue") or "").strip():
+            line += f" | DIALOGUE: {str(sc.get('dialogue'))[:220]}"
+        lines.append(line)
+    text = "\n".join(lines)
+    if len(text) > max_chars:
+        text = text[:max_chars] + "\n[evidence truncated for judge context]"
+    return text
+
+
+def _judge_schema_example() -> str:
+    dims = []
+    for name, meta in DIMENSIONS.items():
+        dims.append(
+            f'    "{name}": {{"score": 0, "evidence": ["Scene 1: concrete cited evidence"], '
+            f'"weaknesses": ["specific weakness"], "revision_instructions": ["specific fix"], "confidence": 0.0}}'
+        )
+    return "{\n  \"dimensions\": {\n" + ",\n".join(dims) + "\n  },\n  \"summary\": \"two-sentence independent assessment\"\n}"
+
+
+def validate_judge_payload(payload: Any) -> dict[str, Any]:
+    """Schema-validate one judge response. Errors listed, never repaired silently."""
+    errors: list[str] = []
+    dimensions: dict[str, Any] = {}
+    raw = payload.get("dimensions") if isinstance(payload, dict) else None
+    if not isinstance(raw, dict):
+        return {"valid": False, "errors": ["judge payload missing dimensions object"], "dimensions": {}}
+    for name in DIMENSIONS:
+        entry = raw.get(name)
+        if not isinstance(entry, dict):
+            errors.append(f"dimension {name} missing")
+            continue
+        score = entry.get("score")
+        evidence = [str(e) for e in (entry.get("evidence") or []) if str(e).strip()]
+        weaknesses = [str(e) for e in (entry.get("weaknesses") or []) if str(e).strip()]
+        revisions = [str(e) for e in (entry.get("revision_instructions") or []) if str(e).strip()]
+        confidence = entry.get("confidence")
+        dim_errors: list[str] = []
+        if not isinstance(score, (int, float)) or not (0 <= float(score) <= 100):
+            dim_errors.append("score must be 0-100")
+        if not evidence:
+            dim_errors.append("evidence is required")
+        if not isinstance(confidence, (int, float)) or not (0.0 <= float(confidence) <= 1.0):
+            dim_errors.append("confidence must be 0.0-1.0")
+        if dim_errors:
+            errors.append(f"dimension {name}: {'; '.join(dim_errors)}")
+            continue
+        dimensions[name] = {
+            "score": int(round(float(score))),
+            "evidence": evidence,
+            "weaknesses": weaknesses,
+            "revision_instructions": revisions,
+            "confidence": round(float(confidence), 3),
+            "weight": DIMENSIONS[name]["weight"],
+        }
+    return {"valid": not errors, "errors": errors, "dimensions": dimensions}
+
+
+async def evaluate_screenplay_independent(
+    call_llm: Callable[..., Any],
+    treatment: dict[str, Any] | None,
+    scenes: list[dict[str, Any]] | None,
+    *,
+    beats: list[SceneBeat] | None = None,
+    contract: Any = None,
+    cast_names: list[str] | None = None,
+) -> dict[str, Any]:
+    """Judge the screenplay with an independent low-temperature model call.
+
+    ``call_llm`` is PolyaScreenwriterEngine._call_llm (phase="judge").
+    Returns the full report; on judge failure returns an explicit
+    judge_unavailable report carrying deterministic integrity + completeness.
+    """
+    integrity = evaluate_dramatic_integrity(
+        scenes, treatment=treatment, beats=beats, cast_names=cast_names
+    )
+    completeness = evaluate_screenplay_completeness(treatment, scenes, beats=beats)
+    manifest = getattr(contract, "blueprint_manifest", None) if contract is not None else None
+    try:
+        rubric_block = phase_blueprint_block(
+            manifest if isinstance(manifest, dict) else None, phase="judge"
+        )
+    except ValueError:
+        rubric_block = ""
+    criteria_lines = "\n".join(
+        f"- {name} ({meta['label']}, weight {meta['weight']}): {meta['criteria']}"
+        for name, meta in DIMENSIONS.items()
+    )
+    prompt = (
+        "Evaluate this screenplay independently on six dimensions. Score only from the evidence.\n\n"
+        f"[EVALUATION RUBRIC]\n{criteria_lines}\n"
+        + (f"{rubric_block}\n" if rubric_block else "")
+        + f"[DETERMINISTIC INTEGRITY FINDINGS]\n{integrity}\n\n"
+        + build_evidence_packet(treatment, scenes, beats=beats)
+        + "\n\nReturn STRICT JSON matching this schema exactly:\n"
+        + _judge_schema_example()
+    )
+    report: dict[str, Any] = {
+        "integrity": integrity,
+        "completeness": completeness,
+    }
+    try:
+        payload = await call_llm(
+            [
+                {"role": "system", "content": JUDGE_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            phase="judge",
+        )
+    except Exception as exc:  # judge unavailable: report honestly, fabricate nothing
+        report.update(
+            {
+                "status": "judge_unavailable",
+                "error": f"{type(exc).__name__}: {exc}",
+                "dimensions": {},
+                "final_score": None,
+                "weighted_score_uncapped": None,
+                "score_cap": completeness["score_cap"],
+                "effective_score": None,
+            }
+        )
+        return report
+    validated = validate_judge_payload(payload)
+    dimensions = validated["dimensions"]
+    report["dimensions"] = dimensions
+    report["judge_errors"] = validated["errors"]
+    if len(dimensions) == len(DIMENSIONS):
+        uncapped = round(
+            sum(d["score"] * d["weight"] for d in dimensions.values())
+        )
+        report.update(
+            {
+                "status": "evaluated",
+                "weighted_score_uncapped": uncapped,
+                "final_score": uncapped,
+                "score_cap": completeness["score_cap"],
+                "effective_score": min(uncapped, completeness["score_cap"]),
+                "summary": str((payload or {}).get("summary") or ""),
+            }
+        )
+    else:
+        report.update(
+            {
+                "status": "partial_evaluation",
+                "weighted_score_uncapped": None,
+                "final_score": None,
+                "score_cap": completeness["score_cap"],
+                "effective_score": None,
+                "summary": str((payload or {}).get("summary") or ""),
+            }
+        )
+    return report

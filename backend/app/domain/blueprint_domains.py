@@ -143,12 +143,23 @@ def domain_context_block(
     """
     if not isinstance(manifest, dict) or not str(manifest.get("prompt_block") or "").strip():
         raise ValueError(
-            "domain_context_block requires a selected-blueprint manifest with "
-            "prompt_block; static fallback has been removed."
+            "No selected screenwriter blueprint manifest supplied; "
+            "selected-blueprint manifest has no prompt_block; "
+            "refusing static fallback."
         )
     budget = int(max_chars or PHASE_BUDGETS.get(phase, 2400))
     if domain is BlueprintDomain.SRT_ANALYSIS:
         return str(manifest["prompt_block"])
+    if not domain_parts(str(manifest.get("prompt_block") or ""), domain):
+        # Legacy/custom blocks without PART structure: compact digest within
+        # the same phase budget instead of silently dropping the blueprint.
+        from backend.app.domain.master_screenwriter_blueprint import compact_blueprint_digest
+
+        pillars = manifest.get("pillars") if isinstance(manifest.get("pillars"), dict) else None
+        aspects = manifest.get("quality_aspects") if isinstance(manifest.get("quality_aspects"), list) else None
+        return compact_blueprint_digest(
+            str(manifest["prompt_block"]), pillars, aspects, max_chars=budget
+        )
     header = f"[BLUEPRINT DOMAIN: {domain.value} | PHASE: {phase}]"
     out: list[str] = [header]
     used = len(header) + 1
