@@ -130,7 +130,10 @@ After (live regeneration, scripts/benchmark_screenwriter_recovery.py):
   dialogue 43, cinematic 50, originality 41). Effective score 49 (no cap).
 - Elapsed: 106.8s for treatment + 4 acts + judging.
 - A second live run on the `muse` channel with a 600s timeout was also
-  attempted; see benchmark-report-muse.json if present.
+  attempted and failed at the treatment call with httpx ReadTimeout
+  (no report file produced; the channel does not sustain the large
+  treatment+50-beats response). The geminis-channel run above is the
+  completed live evidence.
 
 ## 12. Wandering regression results
 
