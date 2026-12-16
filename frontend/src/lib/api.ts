@@ -3,6 +3,8 @@
  * Configured for Hollywood Non-Linear AI Studio backend
  */
 
+import type { LlmConfig } from "./llmConfig";
+
 export interface User {
   id: string;
   email: string;
@@ -1425,6 +1427,72 @@ export interface ScreenwriterBlueprintUpdateInput {
   expected_updated_at?: string | null;
 }
 
+export interface LlmCheckConnectionResult {
+  ok: boolean;
+  status: string;
+  latency_ms: number;
+  base_url: string;
+  model: string;
+  provider_name: string;
+  message: string;
+  probe?: string | null;
+  upstream_status?: number | null;
+}
+
+export interface BlueprintGenerateRangePayload {
+  start_scene: number;
+  end_scene: number;
+  total_scenes: number;
+  structure_type?: string;
+  duration_mode?: string;
+  auto_split_shots?: boolean;
+  enable_cold_open?: boolean;
+  preset_id?: string;
+  user_overrides?: Record<string, any>;
+  llm_config?: LlmConfig;
+  batch_size?: number;
+}
+
+export interface BlueprintGenerateRangeResult {
+  data: {
+    start_scene: number;
+    end_scene: number;
+    total_scenes: number;
+    scenes_generated: number;
+    shots_generated: number;
+    act_numbers?: number[];
+    scenes?: Array<{
+      id: string;
+      scene_number: number;
+      act_number: number;
+      slugline?: string;
+      narrative_goal?: string;
+      status?: string;
+      shots_count?: number;
+    }>;
+    act_summary?: string;
+    used_fallback?: boolean;
+    generator_type?: string;
+    rag_telemetry?: Array<Record<string, any>>;
+    linter_summary?: {
+      batches_executed?: number;
+      repaired_scenes?: number[];
+      soft_warnings?: string[];
+      context_warning?: string | null;
+    };
+  };
+}
+
+export interface StorylineImportResult {
+  data: {
+    imported: boolean;
+    total_scenes: number;
+    characters_matched: string[];
+    warnings: string[];
+    treatment_updated?: boolean;
+  };
+}
+
 /* =====================================================================
  * API SDK Methods
  * ===================================================================== */
@@ -2591,6 +2659,7 @@ export const api = {
         selected_treatment?: any;
         preset_id?: string;
         user_overrides?: Record<string, any>;
+        llm_config?: LlmConfig;
       }
     ): Promise<{
       data: any;
@@ -2613,6 +2682,7 @@ export const api = {
         enable_cold_open?: boolean;
         preset_id?: string;
         user_overrides?: Record<string, any>;
+        llm_config?: LlmConfig;
       }
     ): Promise<{
       data: {
@@ -2638,6 +2708,7 @@ export const api = {
         enable_cold_open?: boolean;
         preset_id?: string;
         user_overrides?: Record<string, any>;
+        llm_config?: LlmConfig;
       }
     ): Promise<{
       data: {
@@ -2694,12 +2765,61 @@ export const api = {
         enable_cold_open?: boolean;
         preset_id?: string;
         user_overrides?: Record<string, any>;
+        llm_config?: LlmConfig;
       }
     ): Promise<{ data: any }> => {
       return apiRequest<{ data: any }>(`/projects/${projectId}/blueprint/batch-write`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
+    },
+    checkLlmConnection: async (
+      projectId: string,
+      config: LlmConfig
+    ): Promise<LlmCheckConnectionResult> => {
+      return apiRequest<LlmCheckConnectionResult>(
+        `/projects/${projectId}/blueprint/check-llm-connection`,
+        {
+          method: "POST",
+          body: JSON.stringify(config),
+        }
+      );
+    },
+    generateRange: async (
+      projectId: string,
+      payload: BlueprintGenerateRangePayload
+    ): Promise<BlueprintGenerateRangeResult> => {
+      return apiRequest<BlueprintGenerateRangeResult>(
+        `/projects/${projectId}/blueprint/generate-range`,
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        }
+      );
+    },
+    getStorylineTemplate: async (
+      projectId: string,
+      totalScenes?: number
+    ): Promise<Record<string, any>> => {
+      const suffix =
+        typeof totalScenes === "number" && Number.isFinite(totalScenes)
+          ? `?total_scenes=${encodeURIComponent(String(totalScenes))}`
+          : "";
+      return apiRequest<Record<string, any>>(
+        `/projects/${projectId}/blueprint/storyline-template${suffix}`
+      );
+    },
+    importStoryline: async (
+      projectId: string,
+      storyline: unknown
+    ): Promise<StorylineImportResult> => {
+      return apiRequest<StorylineImportResult>(
+        `/projects/${projectId}/blueprint/import-storyline`,
+        {
+          method: "POST",
+          body: JSON.stringify({ storyline }),
+        }
+      );
     },
   },
 

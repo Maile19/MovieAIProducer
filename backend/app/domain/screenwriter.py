@@ -1344,9 +1344,14 @@ class PolyaScreenwriterEngine:
         timeout: float | None = None,
     ):
         settings = get_settings()
-        self.base_url = base_url or settings.effective_llm_base_url
-        self.api_key = api_key or settings.effective_llm_api_key
-        self.model = model or getattr(settings, "screenwriter_llm_model", None) or settings.llm_model
+        # Per-request overrides: empty/blank strings mean "use .env defaults".
+        self.base_url = (base_url or "").strip() or settings.effective_llm_base_url
+        self.api_key = (api_key or "").strip() or settings.effective_llm_api_key
+        _override_model = (model or "").strip()
+        self.model = _override_model or getattr(settings, "screenwriter_llm_model", None) or settings.llm_model
+        # An explicit per-request model overrides phase routing for this
+        # request (see _phase_model); provenance still records the phase.
+        self._explicit_model_override = bool(_override_model)
         env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS")
         if timeout is not None:
             self.timeout = timeout
@@ -1381,6 +1386,10 @@ class PolyaScreenwriterEngine:
     }
 
     def _phase_model(self, phase: str) -> str:
+        # Explicit per-request llm_config.model wins over phase routing for
+        # every phase of this request; otherwise route per phase as before.
+        if getattr(self, "_explicit_model_override", False):
+            return self.model
         settings = get_settings()
         field = {
             "treatment": "screenwriter_model_treatment",
@@ -4420,6 +4429,457 @@ Return valid JSON in this exact structure:
                 beats=_act_beats,
                 cast_names=char_names,
             ),
+        }
+
+    async def generate_scene_range(
+        self,
+        start_scene: int,
+        end_scene: int,
+        total_scenes: int,
+        treatment: dict[str, Any] | None = None,
+        project_context: ProjectNarrativeContext | dict[str, Any] | None = None,
+        characters: list[dict[str, Any]] | None = None,
+        duration_mode: str = "flat_10s",
+        structure_type: str = "4_act",
+        blueprint_contract: Any = None,
+        previous_scenes_tail: str = "",
+        prior_scene_mechanics: dict[int, list[str]] | None = None,
+        prior_scene_locations: dict[int, str] | None = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Generate an arbitrary scene range via the same chunked LLM path as acts.
+
+        Sub-chunks at <=6 scenes per LLM call (mirroring generate_act_scenes:
+        ledger lock, anti-repetition, cold-open mandate only on overlap,
+        dialogue contract, phase blueprint block, beat sheet). A chunk that
+        returns the wrong scene count gets one repair retry, then raises.
+        Cross-batch continuity comes from previous_scenes_tail plus
+        prior_scene_mechanics / prior_scene_locations of stored scenes.
+        """
+        from backend.app.domain.blueprint_presets import BlueprintRuntimeContract
+        from backend.app.domain.scene_beat_sheet import (
+            beats_for_range,
+            beats_from_payload,
+            derive_beat_scaffold,
+            render_beats_for_chunk,
+        )
+
+        start_scene = int(start_scene)
+        end_scene = int(end_scene)
+        total_scenes = int(total_scenes)
+        if not (1 <= start_scene <= end_scene <= total_scenes):
+            raise ValueError(
+                f"Invalid scene range {start_scene}-{end_scene} for total_scenes={total_scenes}. "
+                "Expected 1 <= start_scene <= end_scene <= total_scenes."
+            )
+        if treatment is None:
+            treatment = {}
+        previous_scenes_tail = previous_scenes_tail or kwargs.get("previous_scenes_tail") or ""
+        if prior_scene_mechanics is None:
+            prior_scene_mechanics = kwargs.get("prior_scene_mechanics")
+        if prior_scene_locations is None:
+            prior_scene_locations = kwargs.get("prior_scene_locations")
+        _cold_open_kw = kwargs.get("cold_open_30s")
+
+        contract: BlueprintRuntimeContract | None = None
+        if isinstance(blueprint_contract, BlueprintRuntimeContract):
+            contract = blueprint_contract
+        elif isinstance(blueprint_contract, dict) and blueprint_contract.get("preset_id"):
+            contract = BlueprintRuntimeContract(**blueprint_contract)
+
+        cold_open_range: tuple[int, int] | None = None
+        if contract is not None:
+            bounds = [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
+            st_type = contract.screenwriter_config.structure_type
+            _co_obj = contract.screenwriter_config.cold_open
+            if _co_obj.enabled:
+                cold_open_range = (int(_co_obj.scene_range[0]), int(_co_obj.scene_range[1]))
+        else:
+            st_type = treatment.get("structure_type") or structure_type or "4_act"
+            bounds = get_act_bounds(total_scenes, structure_type=st_type)
+            _co_cfg = _cold_open_kw or treatment.get("cold_open_30s") or {}
+            if isinstance(_co_cfg, dict) and _co_cfg.get("enabled"):
+                _co_range = _co_cfg.get("scene_range") or [1, 3]
+                try:
+                    cold_open_range = (int(_co_range[0]), int(_co_range[1]))
+                except (TypeError, ValueError, IndexError):
+                    cold_open_range = (1, 3)
+        if not bounds:
+            raise ValueError(f"Invalid scene range {start_scene}-{end_scene}: no act bounds for total_scenes={total_scenes}.")
+        num_acts = len(bounds)
+
+        def _act_for(scene_number: int) -> int:
+            for _idx, (_bs, _be) in enumerate(bounds, start=1):
+                if _bs <= scene_number <= _be:
+                    return _idx
+            return num_acts
+
+        act_numbers = sorted(
+            _idx for _idx, (_bs, _be) in enumerate(bounds, start=1) if _bs <= end_scene and start_scene <= _be
+        )
+
+        _all_beats = beats_from_payload(treatment)
+        _beat_sheet_source = "llm_treatment" if _all_beats else "derived_scaffold"
+        if not _all_beats:
+            _all_beats = derive_beat_scaffold(
+                treatment or {},
+                total_scenes=int(total_scenes),
+                act_bounds=bounds,
+                retention_blocks=list(contract.retention_blocks) if contract is not None else None,
+                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+            )
+            logger.warning("range_beats_derived_scaffold scenes=%s-%s", start_scene, end_scene)
+        _range_beats = beats_for_range(_all_beats, start_scene, end_scene)
+        _beats_by_number = {b.scene_number: b for b in _range_beats}
+
+        scene_duration = _determine_scene_duration(_act_for(start_scene), duration_mode)
+        blueprint_block = ""
+        transition_contract_block = ""
+        dialogue_contract_block = ""
+        act_retention_lines = ""
+        if contract is not None:
+            dlg_cfg = contract.screenwriter_config.dialogue_calibration
+            spoken_allowed = dlg_cfg.spoken_dialogue_allowed
+            wps_min = dlg_cfg.wps_min
+            wps_max = dlg_cfg.wps_max
+            subtext_ratio = dlg_cfg.subtext_ratio
+            max_words = 0 if not spoken_allowed else max(4, int(round(scene_duration * wps_max)))
+            from backend.app.domain.blueprint_domains import phase_blueprint_block
+
+            _manifest = getattr(contract, "blueprint_manifest", None)
+            _manifest = _manifest if isinstance(_manifest, dict) else {}
+            _db_block = str(_manifest.get("prompt_block") or "").strip()
+            if _manifest and not _db_block:
+                raise RuntimeError(
+                    "Selected screenwriter blueprint has no prompt_block; "
+                    "refusing to generate scenes without the selected blueprint."
+                )
+            if _db_block:
+                blueprint_block = f"\n[MASTER BLUEPRINT (ACTIVE DB)]\n{phase_blueprint_block(_manifest, phase='act')}\n"
+            _range_blocks = [
+                b for b in contract.retention_blocks
+                if b.enabled and (b.act_number in act_numbers or start_scene <= b.scene_anchor <= end_scene)
+            ]
+            if _range_blocks:
+                act_retention_lines = "\n[CREATOR RETENTION SEQUENCER TARGETS FOR THIS RANGE]\n" + "\n".join(
+                    f"- Scene {b.scene_anchor} (order #{b.order_index + 1}, {b.hook_type}): {b.mechanic}"
+                    for b in _range_blocks
+                )
+            tr = contract.transition_rules
+            transition_contract_block = (
+                f"\n[INTER-SCENE TRANSITION GRAMMAR]\n"
+                f"Primary: {tr.primary_transition} (J-Cut lead {tr.j_cut_offset_sec}s) | "
+                f"Secondary: {tr.secondary_transition} (L-Cut carry {tr.l_cut_offset_sec}s)\n"
+                f"Match Cut Policy: {tr.match_cut_policy}\n"
+                f"Dialogue Carry-Over: {tr.dialogue_carry_over} | Recurring Motif: {tr.recurring_motif_mandate}\n"
+            )
+            directives_str = " | ".join(dlg_cfg.directives)
+            if not dlg_cfg.spoken_dialogue_allowed:
+                dialogue_contract_block = (
+                    "\n[NON-VERBAL PANTOMIME MANDATE]\n"
+                    "spoken_dialogue_allowed=FALSE (0.0 WPS). Emit ZERO spoken words; write expressive [SFX: ...] or [VOCALIZATION: ...] cues only.\n"
+                    f"Directives: {directives_str}\n"
+                )
+            else:
+                dialogue_contract_block = (
+                    f"\n[DIALOGUE & SUBTEXT ENVELOPE]\n"
+                    f"Target WPS: {wps_min:.1f}-{wps_max:.1f} | Max Spoken Words per Scene: {max_words}w | "
+                    f"Subtext Ratio: {subtext_ratio:.0%} | Tone Shift: {contract.user_overrides.tone_shift:+.2f}\n"
+                    f"Directives: {directives_str}\n"
+                )
+        else:
+            spoken_allowed = True
+            wps_min = 2.0
+            wps_max = 2.8
+            subtext_ratio = 0.70
+            max_words = 14 if scene_duration <= 5.0 else 28
+
+        if isinstance(project_context, dict):
+            rag_style_code = (
+                project_context.get("master_style_code")
+                or project_context.get("target_style_code")
+                or project_context.get("style_code")
+                or ""
+            )
+        elif project_context:
+            rag_style_code = getattr(project_context, "master_style_code", "") or ""
+        else:
+            rag_style_code = treatment.get("style_code") or ""
+        if contract is not None:
+            rag_style_code = contract.director_matrix_defaults.default_style_code or rag_style_code
+        CHUNK_SIZE = 6
+        chunks: list[tuple[int, int]] = []
+        _curr = start_scene
+        while _curr <= end_scene:
+            _next = min(_curr + CHUNK_SIZE - 1, end_scene)
+            chunks.append((_curr, _next))
+            _curr = _next + 1
+
+        _initial_prior_mech: dict[int, list[str]] = {
+            int(k): [str(x) for x in (v or [])]
+            for k, v in (prior_scene_mechanics or {}).items()
+        }
+        _initial_prior_loc: dict[int, str] = {
+            int(k): str(v or "")
+            for k, v in (prior_scene_locations or {}).items()
+            if str(v or "").strip()
+        }
+        all_generated_scenes: list[dict[str, Any]] = []
+        _chunk_diagnostics: list[dict[str, Any]] = []
+        _chunk_summaries: list[str] = []
+        recent_scenes_handover: list[dict[str, Any]] = []
+
+        for chunk_idx, (c_start, c_end) in enumerate(chunks):
+            chunk_act = _act_for(c_start)
+            chunk_duration = _determine_scene_duration(chunk_act, duration_mode)
+            chunk_max_words = max_words
+            if contract is not None and spoken_allowed:
+                chunk_max_words = max(4, int(round(chunk_duration * wps_max)))
+            cast_str, char_names = self._format_cast_continuity_context(
+                project_context=project_context,
+                characters=characters,
+                act_number=chunk_act,
+                total_acts=num_acts,
+            )
+            fallback_character = char_names[0] if char_names else "Protagonist"
+
+            cold_open_instruction = ""
+            if cold_open_range is not None and not (cold_open_range[1] < c_start or cold_open_range[0] > c_end):
+                if contract is not None:
+                    co = contract.screenwriter_config.cold_open
+                    co_start, co_end = int(co.scene_range[0]), int(co.scene_range[1])
+                    if co.mode == "extended_spectacle_180s":
+                        cold_open_instruction = f"""
+EXTENDED VISUAL SPECTACLE COLD OPEN ({co.duration_seconds:.0f}s | Scenes {co_start} to {co_end}):
+- Scenes {max(co_start, c_start)} through {min(co_end, c_end)} MUST focus exclusively on high-impact visual spectacle, environmental scale, and sensory awe.
+- STRICT SEPARATION RULE: {co.separation_rule}
+- Linear dramatic escalation begins AFTER Scene {co_end}.
+"""
+                    else:
+                        cold_open_instruction = f"""
+COLD OPEN ARCHITECTURE ({co.mode} | {co.duration_seconds:.0f}s | Scenes {co_start} to {co_end}):
+- STRICT SEPARATION RULE: {co.separation_rule}
+- Scene {co_end + 1} onwards initiates/resumes linear Act progression.
+"""
+                else:
+                    cold_open_instruction = """
+COLD OPEN (30-SECOND VISUAL HOOK MONTAGE) MANDATE:
+Scenes in the cold-open range MUST serve as a high-velocity 30-second Cold Open hook montage teasing peak conflict before transitioning to the linear timeline:
+- Scene 1 (0-10s): In-Media-Res Shock Hook + Hero Prop Reveal
+- Scene 2 (10-20s): Escalating Kinetic Obstacle + Main Threat/Rival
+- Scene 3 (20-30s): Peak Climax Preview + Time-Cut Transition to Scene 04
+- Scene 4 onwards: Linear narrative starts (Ordinary World Setup).
+"""
+
+            ledger_block = _build_ledger_prompt_block(
+                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+                act_number=chunk_act,
+                chunk_start=c_start,
+                chunk_end=c_end,
+                num_acts=num_acts,
+            )
+            _prior_mech = dict(_initial_prior_mech)
+            for _prev_sc in all_generated_scenes:
+                _m = _prev_sc.get("scene_metadata") or {}
+                _labs = _m.get("retention_mechanisms") if isinstance(_m, dict) else None
+                if _labs:
+                    _prior_mech[int(_prev_sc.get("scene_number") or 0)] = [str(x) for x in _labs]
+            _prior_loc = dict(_initial_prior_loc)
+            for _prev_sc2 in all_generated_scenes:
+                _loc2 = _slugline_location(str(_prev_sc2.get("slugline") or ""))
+                if _loc2:
+                    _prior_loc[int(_prev_sc2.get("scene_number") or 0)] = _loc2
+            anti_rep_block = _build_anti_repetition_block(
+                prior_mechanics=_prior_mech, prior_locations=_prior_loc, chunk_start=c_start,
+            )
+
+            handover_str = ""
+            if recent_scenes_handover:
+                _hand = recent_scenes_handover[-3:]
+                handover_lines = [f"Direct Narrative Handover from previous scenes (Scenes {c_start - len(_hand)} to {c_start - 1}):"]
+                for h_sc in _hand:
+                    handover_lines.append(
+                        f"- Scene {h_sc.get('scene_number')}: {h_sc.get('slugline')} | Goal: {h_sc.get('narrative_goal')} | Dialogue: '{h_sc.get('dialogue', '')}'"
+                    )
+                handover_str = "\n".join(handover_lines)
+
+            from backend.app.domain.dramatic_integrity import build_continuity_ledger, render_continuity_ledger
+
+            _chunk_beats = beats_for_range(_range_beats, c_start, c_end)
+            _beats_block = render_beats_for_chunk(_chunk_beats)
+            _ledger_render = render_continuity_ledger(
+                build_continuity_ledger(all_generated_scenes, treatment=treatment, beats=_range_beats)
+            )
+            _locks_block = _build_state_lock_block(
+                prior_beats=[b for b in _all_beats if b.scene_number < c_start],
+                prior_scenes=list(all_generated_scenes),
+                chunk_beats=_chunk_beats,
+                chunk_start=c_start,
+            )
+            _beat_lines = "\n".join(
+                f"- Scene {b.scene_number} beat: {b.narrative_goal} | Objective: {b.dramatic_objective} | Conflict: {b.conflict}"
+                for b in _chunk_beats
+            )
+            dialogue_rule_line = (
+                "- NON-VERBAL MODE: Emit ZERO spoken words. Provide vivid [SFX: ...] or [VOCALIZATION: ...] physical/audio cues only."
+                if not spoken_allowed
+                else f"- Spoken dialogue line MUST be strictly between 1 and {chunk_max_words} words ({wps_min:.1f}-{wps_max:.1f} WPS)."
+            )
+            _second_char = char_names[1] if len(char_names) > 1 else "Second Character"
+            prompt = f"""You are Polya AI — Master Hollywood Screenwriter.
+Write scenes for Scene {start_scene} to Scene {end_scene} of {total_scenes} total scenes in an ongoing cinematic feature film (Acts overlapped: {act_numbers}).
+
+Title: {treatment.get('title', 'Cinema Feature')}
+Logline: {treatment.get('logline', '')}
+Theme: {treatment.get('theme', '')}
+Visual Style: {rag_style_code or 'Default'}
+Structure: {st_type}
+Scene Range: Scene {c_start} to Scene {c_end} of {total_scenes} total scenes.
+Target Scene Duration: {chunk_duration} seconds per scene.
+
+Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence and active #State wear/wardrobe):
+{cast_str}
+{cold_open_instruction}{blueprint_block}{_beats_block}
+Scene beats for this chunk (follow each beat exactly):
+{_beat_lines}
+{_ledger_render}
+{_locks_block}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
+PERSISTENT CONTEXT FROM PREVIOUS SCENES:
+{previous_scenes_tail}
+
+{handover_str}
+"""
+            prompt += f"""
+ASSIGNMENT:
+Write exactly {c_end - c_start + 1} scenes: Scene {c_start} to Scene {c_end} of {total_scenes} total scenes.
+For each scene provide:
+- scene_number (integer from {c_start} to {c_end})
+- slugline (standard uppercase screenplay slugline, e.g. 'EXT. LOCATION - TIME')
+- narrative_goal (STAGED present-tense action in one sentence: a named character ATTEMPTS a concrete action against a concrete obstacle and the situation CHANGES by scene end; follow the SCENE BEAT SHEET / scene beats above for this scene; NEVER describe wardrobe, costume, or appearance)
+- action_lines (2-4 short present-tense staged action beats)
+- retention_mechanisms (list of mechanic ids; NEVER repeat the same mechanic in scenes within 3 scenes of each other)
+- plant_phrases (literal object phrases copied VERBATIM from the ACTIVE PLANT-AND-PAYOFF LEDGER block above)
+- payoff_action (literal payoff action in the payoff window, else "")
+- speaking_character (name from active cast, or 'None')
+- dialogue (pacing-calibrated spoken line, or [SFX: ...] cue)
+- dialogue_lines (REQUIRED when two or more characters speak: list of {{"speaker": name, "line": spoken line}} exchanges, MINIMUM 3 lines alternating speakers)
+- transition_intent (J_CUT / L_CUT / MATCH_CUT / HARD_CUT + bridge)
+- visual_motif_cue (recurring prop/sensory motif anchor if applicable)
+
+BLUEPRINT FIDELITY: Follow the [MASTER BLUEPRINT (ACTIVE DB)] block above in full — it is the sole dramaturgy source for this generation.
+- Scene target duration: {chunk_duration}s.
+{dialogue_rule_line}
+
+Return valid JSON in this exact structure:
+{{
+  "act_summary": "2-3 sentences summarizing the major events and ending situation of this chunk",
+  "scenes": [
+    {{
+      "scene_number": {c_start},
+      "slugline": "EXT. LOCATION - TIME",
+      "narrative_goal": "Dramatic goal featuring character action",
+      "retention_mechanisms": ["pattern_interrupt"],
+      "plant_phrases": ["literal plant object phrase"],
+      "payoff_action": "",
+      "speaking_character": "{fallback_character}",
+      "dialogue": "{'[SFX: Physical pantomime foley]' if not spoken_allowed else 'First exchange line'}",
+      "dialogue_lines": [{{"speaker": "{fallback_character}", "line": "opening line with subtext"}}, {{"speaker": "{_second_char}", "line": "reacting line that changes power or knowledge"}}],
+      "action_lines": ["staged action beat one", "obstacle intervenes", "counter-move changes the scene"],
+      "transition_intent": "J_CUT -1.2s ambient pre-lap",
+      "visual_motif_cue": "Recurring prop/motif cue"
+    }}
+  ]
+}}"""
+            messages = [
+                {"role": "system", "content": SCREENWRITER_BLUEPRINT_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ]
+            scenes_dict: dict[int, dict[str, Any]] = {}
+            missing_scenes = list(range(c_start, c_end + 1))
+            for attempt in range(2):
+                try:
+                    chunk_res = await self._call_llm(messages, retry_on_parse_error=True, phase="scene")
+                except Exception as exc:
+                    raise RuntimeError(
+                        f"Polya AI Screenwriter: Generation failed for scene range chunk (Scenes {c_start}-{c_end} of {total_scenes} total scenes) "
+                        f"due to LLM error: {exc}. Strict LLM Mode prevented mock data fallback."
+                    ) from exc
+                if isinstance(chunk_res, dict) and isinstance(chunk_res.get("scenes"), list):
+                    if chunk_res.get("act_summary"):
+                        _cs = str(chunk_res["act_summary"]).strip()
+                        if _cs and _cs not in _chunk_summaries:
+                            _chunk_summaries.append(_cs)
+                    scenes_dict.update(
+                        _parse_chunk_scenes(
+                            chunk_res.get("scenes"),
+                            chunk_start=c_start,
+                            chunk_end=c_end,
+                            act_number=chunk_act,
+                            fallback_character=fallback_character,
+                        )
+                    )
+                missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
+                if not missing_scenes:
+                    break
+                if attempt == 0:
+                    logger.warning(
+                        "range_chunk_repair_retry scenes=%d-%d missing=%s", c_start, c_end, missing_scenes,
+                    )
+                    retry_prompt = prompt + (
+                        f"\n\nREPAIR RETRY: the previous response was missing scene(s) {missing_scenes} "
+                        f"for Scene {c_start} to Scene {c_end} of {total_scenes} total scenes. "
+                        "Return valid JSON in the exact same structure as above, with a \"scenes\" list "
+                        f"containing ONLY the missing scene(s) {missing_scenes}. "
+                        f"scene_number values must be exactly {missing_scenes}. "
+                        "Do not repeat scenes that were already returned."
+                    )
+                    messages = [messages[0], {"role": "user", "content": retry_prompt}]
+            if missing_scenes:
+                raise RuntimeError(
+                    f"Polya AI Screenwriter: scene range chunk (Scenes {c_start}-{c_end} of {total_scenes} total scenes) "
+                    f"returned {len(scenes_dict)} of {c_end - c_start + 1} scenes after repair retry (missing {missing_scenes}). "
+                    "Strict LLM Mode blocked incomplete output. Please retry this range."
+                )
+            chunk_scenes_output = [scenes_dict[num] for num in range(c_start, c_end + 1)]
+            for _sc in chunk_scenes_output:
+                _num = int(_sc.get("scene_number") or 0)
+                _sc["act_number"] = _act_for(_num)
+                _beat = _beats_by_number.get(_num)
+                if _beat is not None:
+                    _sc["scene_beat"] = _beat.model_dump(mode="json")
+            _chunk_diagnostics.append(self._prompt_diagnostics("scene", prompt, contract, retry_count=chunk_idx))
+            all_generated_scenes.extend(chunk_scenes_output)
+            recent_scenes_handover = list(chunk_scenes_output)
+            all_generated_scenes = _apply_deterministic_anti_repetition(
+                all_generated_scenes, prior_mechanics=_initial_prior_mech
+            )
+
+        act_summary = " ".join(_chunk_summaries).strip()
+        if not act_summary:
+            act_summary = (
+                f"Scenes {start_scene}-{end_scene} of {total_scenes} total scenes advance the narrative "
+                f"through acts {act_numbers}."
+            )
+        return {
+            "scenes": all_generated_scenes,
+            "start_scene": start_scene,
+            "end_scene": end_scene,
+            "total_scenes": total_scenes,
+            "scenes_count": len(all_generated_scenes),
+            "act_numbers": act_numbers,
+            "act_summary": act_summary,
+            "used_fallback": False,
+            "beat_sheet_source": _beat_sheet_source,
+            "scene_beat_sheet": [b.model_dump(mode="json") for b in _range_beats],
+            "prompt_diagnostics": _chunk_diagnostics,
+            "model_provenance": dict(self.last_call_provenance),
+            "diagnostics": {
+                "chunks": [{"start_scene": s, "end_scene": e} for s, e in chunks],
+                "prompt_diagnostics": _chunk_diagnostics,
+                "model_provenance": dict(self.last_call_provenance),
+                "beat_sheet_source": _beat_sheet_source,
+                "act_numbers": act_numbers,
+            },
         }
 
     async def run_full_production(

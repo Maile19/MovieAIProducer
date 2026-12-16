@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -16,6 +16,8 @@ import {
   Image as ImageIcon,
   Layers,
   Lock,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   ShieldCheck,
@@ -28,6 +30,13 @@ import {
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { DEFAULT_STYLES } from "@/lib/studio-constants";
+import {
+  loadLlmConfig,
+  toRequestPayload,
+  type LlmConfig,
+} from "@/lib/llmConfig";
+import LlmConfigCard from "@/components/scenes/LlmConfigCard";
+import StorylineImportPanel from "@/components/scenes/StorylineImportPanel";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
 
 export type DurationMode = "dynamic" | "flat_10s" | "flat_15s" | "flat_5s";
@@ -302,6 +311,53 @@ export default function BlueprintModal({
   const [isLoadingVariants, setIsLoadingVariants] = useState<boolean>(false);
   const [variantsError, setVariantsError] = useState<string | null>(null);
 
+  // Per-request LLM overrides (empty fields = backend .env defaults)
+  const [llmConfig, setLlmConfig] = useState<LlmConfig>(() =>
+    toRequestPayload(null)
+  );
+  const [rosterNames, setRosterNames] = useState<string[]>([]);
+
+  // Incremental batch controller (generate-range, max 15 scenes per call)
+  const [batchSize, setBatchSize] = useState<5 | 10 | 15>(10);
+  const [batchProgress, setBatchProgress] = useState<{
+    nextStart: number;
+    totalScenes: number;
+    batchSize: number;
+    running: boolean;
+    paused: boolean;
+    doneCount: number;
+  }>({
+    nextStart: 1,
+    totalScenes: selectedScenes,
+    batchSize: 10,
+    running: false,
+    paused: false,
+    doneCount: 0,
+  });
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchLabel, setBatchLabel] = useState<string | null>(null);
+  const batchNextStartRef = useRef<number>(1);
+  const batchPausedRef = useRef<boolean>(false);
+  const batchRunningRef = useRef<boolean>(false);
+  const treatmentLockedRef = useRef<boolean>(false);
+
+  const resetBatchProgress = (startScene: number, total?: number) => {
+    batchNextStartRef.current = startScene;
+    batchPausedRef.current = false;
+    batchRunningRef.current = false;
+    treatmentLockedRef.current = false;
+    setBatchProgress({
+      nextStart: startScene,
+      totalScenes: total ?? selectedScenes,
+      batchSize,
+      running: false,
+      paused: false,
+      doneCount: 0,
+    });
+    setBatchError(null);
+    setBatchLabel(null);
+  };
+
   // Step 3 Live Dual-Agent Execution + RAG Provenance Telemetry
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [stageProgress, setStageProgress] = useState<StageProgress | null>(null);
@@ -408,8 +464,23 @@ export default function BlueprintModal({
     if (!isOpen || !projectId) return;
     setWizardStep(1);
     setClearExisting(existingScenesCount > 0);
+    setLlmConfig(toRequestPayload(loadLlmConfig()));
+    // clearExisting defaults to true when scenes exist, so batches start at 1;
+    // unchecking "Replace existing" moves the start past the current scenes.
+    resetBatchProgress(1);
     setIsLoadingPresets(true);
     setPresetsError(null);
+
+    api.bible
+      .listCharacters(projectId)
+      .then((res) => {
+        setRosterNames(
+          (res?.data || [])
+            .map((c) => c?.name)
+            .filter((n): n is string => Boolean(n && String(n).trim()))
+        );
+      })
+      .catch(() => setRosterNames([]));
 
     api.blueprint
       .getPresets(projectId)
@@ -627,6 +698,7 @@ export default function BlueprintModal({
         enable_cold_open: coldOpenEnabled,
         preset_id: selectedPresetId,
         user_overrides: buildUserOverridesPayload(),
+        llm_config: llmConfig,
       });
       if (res?.data?.variants && Array.isArray(res.data.variants)) {
         setTreatmentVariants(res.data.variants);
@@ -664,6 +736,7 @@ export default function BlueprintModal({
       enable_cold_open: coldOpenEnabled,
       preset_id: selectedPresetId,
       user_overrides: buildUserOverridesPayload(),
+      llm_config: llmConfig,
     });
 
     if (Array.isArray(actRes?.data?.rag_telemetry)) {
@@ -720,118 +793,182 @@ export default function BlueprintModal({
     }
   };
 
-  const handleStartLiveDualAgent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (isGenerating) return;
-
-    setWizardStep(3);
-    setIsGenerating(true);
-    setRagTelemetry([]);
-
-    const initialStatuses: Record<number, "pending" | "writing" | "saved" | "error"> =
-      Object.fromEntries(
-        Array.from({ length: totalActs }, (_, i) => [i + 1, "pending"])
-      );
-
-    setStageProgress({
-      phase:
-        `Phase A: Locking Master Blueprint Contract & Synthesizing ${totalActs}-Act Freytag Treatment (Port 8766)...`,
-      treatmentGenerated: false,
-      totalActs,
-      actStatuses: initialStatuses,
-      actFallbacks: {},
-      actDetails: {},
-    });
-
-    const userOverrides = buildUserOverridesPayload();
+  const ensureTreatmentLocked = async () => {
+    if (treatmentLockedRef.current) return;
     const chosenVariant =
       treatmentVariants.length > 0 && treatmentVariants[selectedVariantIdx]
         ? treatmentVariants[selectedVariantIdx]
         : undefined;
+    const treatRes = await api.blueprint.generateTreatment(projectId, {
+      total_scenes: selectedScenes,
+      duration_mode: selectedMode,
+      premise: premise.trim() || undefined,
+      clear_existing: clearExisting,
+      structure_type: structureType,
+      enable_cold_open: coldOpenEnabled,
+      selected_treatment: chosenVariant,
+      preset_id: selectedPresetId,
+      user_overrides: buildUserOverridesPayload(),
+      llm_config: llmConfig,
+    });
+    const treatTelemetry = treatRes?.rag_telemetry;
+    if (Array.isArray(treatTelemetry)) {
+      setRagTelemetry((prev) => [...prev, ...treatTelemetry]);
+    }
+    if (treatRes?.blueprint_contract) {
+      setActiveContractSnapshot(treatRes.blueprint_contract);
+    }
+    treatmentLockedRef.current = true;
+    const treatment = treatRes?.data || {};
+    setStageProgress((prev) =>
+      prev
+        ? {
+            ...prev,
+            treatmentGenerated: true,
+            logline: treatment.logline,
+            theme: treatment.theme,
+          }
+        : prev
+    );
+  };
+
+  const runRangeBatch = async (size: number): Promise<boolean> => {
+    const total = selectedScenes;
+    const start = batchNextStartRef.current;
+    if (start > total) return false;
+    const end = Math.min(start + size - 1, total);
+    const label = `Generating Scene ${start} to Scene ${end} of ${total}`;
+    setBatchLabel(label);
+    setBatchError(null);
+    setWizardStep(3);
+    setStageProgress((prev) =>
+      prev
+        ? { ...prev, phase: label, errorMsg: undefined }
+        : {
+            phase: label,
+            treatmentGenerated: false,
+            totalActs,
+            actStatuses: Object.fromEntries(
+              Array.from({ length: totalActs }, (_, i) => [i + 1, "pending"])
+            ),
+            actFallbacks: {},
+            actDetails: {},
+          }
+    );
 
     try {
-      const treatRes = await api.blueprint.generateTreatment(projectId, {
-        total_scenes: selectedScenes,
-        duration_mode: selectedMode,
-        premise: premise.trim() || undefined,
-        clear_existing: clearExisting,
+      if (start === 1 && !treatmentLockedRef.current) {
+        await ensureTreatmentLocked();
+      }
+      const res = await api.blueprint.generateRange(projectId, {
+        start_scene: start,
+        end_scene: end,
+        total_scenes: total,
         structure_type: structureType,
+        duration_mode: selectedMode,
+        auto_split_shots: autoSplitShots,
         enable_cold_open: coldOpenEnabled,
-        selected_treatment: chosenVariant,
         preset_id: selectedPresetId,
-        user_overrides: userOverrides,
+        user_overrides: buildUserOverridesPayload(),
+        llm_config: llmConfig,
+        batch_size: size,
       });
-
-      if (Array.isArray(treatRes?.rag_telemetry)) {
-        setRagTelemetry(treatRes.rag_telemetry);
+      const generated =
+        typeof res?.data?.scenes_generated === "number"
+          ? res.data.scenes_generated
+          : end - start + 1;
+      const next = start + Math.max(0, generated);
+      batchNextStartRef.current = next;
+      const rangeTelemetry = res?.data?.rag_telemetry;
+      if (Array.isArray(rangeTelemetry)) {
+        setRagTelemetry((prev) => [...prev, ...rangeTelemetry]);
       }
-      if (treatRes?.blueprint_contract) {
-        setActiveContractSnapshot(treatRes.blueprint_contract);
-      }
-
-      const treatment = treatRes?.data || {};
+      setBatchProgress((prev) => ({
+        ...prev,
+        nextStart: next,
+        totalScenes: total,
+        batchSize: size,
+        doneCount: prev.doneCount + generated,
+      }));
       setStageProgress((prev) =>
         prev
           ? {
               ...prev,
-              treatmentGenerated: true,
-              logline: treatment.logline,
-              theme: treatment.theme,
               phase:
-                "Treatment locked. Engaging Batch Dual-Agent Act Generation (8766 Screenwriter × 8765 Director)...",
+                next > total
+                  ? `Complete: All ${total} scenes generated and saved.`
+                  : label,
             }
           : prev
       );
-
-      // Re-derive act count from the just-locked treatment contract/acts —
-      // the plan of record — before driving the per-act loop.
-      const resolvedTotalActs =
-        treatRes?.blueprint_contract?.screenwriter_config?.freytag_act_distribution?.length ||
-        (Array.isArray(treatment.acts) && treatment.acts.length) ||
-        totalActs;
-
-      for (let actNum = 1; actNum <= resolvedTotalActs; actNum++) {
-        try {
-          await executeSingleAct(actNum);
-        } catch (actErr: any) {
-          setStageProgress((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  phase: `Act ${actNum} failed: ${actErr?.message || "Dual-Agent error"}`,
-                  actStatuses: { ...prev.actStatuses, [actNum]: "error" },
-                  errorMsg: actErr?.message || `Act ${actNum} generation failed.`,
-                }
-              : prev
-          );
-          setIsGenerating(false);
-          return;
-        }
-      }
-
-      setStageProgress((prev) =>
-        prev
-          ? {
-              ...prev,
-              phase: `Complete: All ${resolvedTotalActs} Acts (${selectedScenes} Scenes) verified & saved to SQLite.`,
-            }
-          : prev
-      );
-
       await onRefreshScenes();
-      setIsGenerating(false);
+      return true;
     } catch (err: any) {
+      const message = err?.message || `Batch generation failed at Scene ${start}.`;
+      setBatchError(message);
       setStageProgress((prev) =>
-        prev
-          ? {
-              ...prev,
-              phase: "Master Blueprint Contract generation failed.",
-              errorMsg: err?.message || "Unknown server error.",
-            }
-          : prev
+        prev ? { ...prev, phase: `Batch failed: ${message}`, errorMsg: message } : prev
       );
+      return false;
+    }
+  };
+
+  const handleGenerateNextBatch = async () => {
+    if (isGenerating || batchRunningRef.current) return;
+    setIsGenerating(true);
+    try {
+      await runRangeBatch(batchSize);
+    } finally {
       setIsGenerating(false);
     }
+  };
+
+  const handleGenerateSingleScene = async () => {
+    if (isGenerating || batchRunningRef.current) return;
+    setIsGenerating(true);
+    try {
+      await runRangeBatch(1);
+    } finally {
+      setIsGenerating(false);
+    }
+  };
+
+  const handleAutoRunAllBatches = async () => {
+    if (batchRunningRef.current) return;
+    batchRunningRef.current = true;
+    batchPausedRef.current = false;
+    setIsGenerating(true);
+    setBatchProgress((prev) => ({
+      ...prev,
+      running: true,
+      paused: false,
+      totalScenes: selectedScenes,
+      batchSize,
+    }));
+    try {
+      while (batchNextStartRef.current <= selectedScenes) {
+        if (batchPausedRef.current) break;
+        const ok = await runRangeBatch(batchSize);
+        if (!ok) break;
+      }
+    } finally {
+      batchRunningRef.current = false;
+      setIsGenerating(false);
+      setBatchProgress((prev) => ({
+        ...prev,
+        running: false,
+        paused: batchPausedRef.current,
+      }));
+    }
+  };
+
+  const handlePauseAutoRun = () => {
+    batchPausedRef.current = true;
+    setBatchProgress((prev) => ({ ...prev, paused: true }));
+  };
+
+  const handleResumeAutoRun = () => {
+    void handleAutoRunAllBatches();
   };
 
   if (!isOpen) return null;
@@ -950,7 +1087,7 @@ export default function BlueprintModal({
 
         {/* Scrollable Body */}
         <form
-          onSubmit={handleStartLiveDualAgent}
+          onSubmit={(e) => e.preventDefault()}
           className="p-6 space-y-5 overflow-y-auto flex-1 custom-scrollbar"
         >
           {/* ================================================================= */}
@@ -1032,6 +1169,17 @@ export default function BlueprintModal({
                   </div>
                 )}
               </div>
+
+              <LlmConfigCard
+                projectId={projectId}
+                onConfigChange={setLlmConfig}
+              />
+              <StorylineImportPanel
+                projectId={projectId}
+                totalScenes={selectedScenes}
+                rosterNames={rosterNames}
+                onImported={onRefreshScenes}
+              />
 
               {/* Active Preset Psychological Contract, Freytag Bar (data-driven act count), 7-Layer Matrix & QC */}
               {activePreset && (
@@ -1209,7 +1357,15 @@ export default function BlueprintModal({
                       <button
                         key={opt.count}
                         type="button"
-                        onClick={() => setSelectedScenes(opt.count)}
+                        onClick={() => {
+                          setSelectedScenes(opt.count);
+                          if (batchProgress.doneCount === 0) {
+                            resetBatchProgress(
+                              clearExisting ? 1 : existingScenesCount + 1,
+                              opt.count
+                            );
+                          }
+                        }}
                         className={cn(
                           "p-2.5 rounded-xl border text-left transition-all",
                           selectedScenes === opt.count
@@ -1809,7 +1965,15 @@ export default function BlueprintModal({
                       <input
                         type="checkbox"
                         checked={clearExisting}
-                        onChange={(e) => setClearExisting(e.target.checked)}
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setClearExisting(checked);
+                          if (batchProgress.doneCount === 0) {
+                            resetBatchProgress(
+                              checked ? 1 : existingScenesCount + 1
+                            );
+                          }
+                        }}
                         className="rounded border-border bg-panel text-rose-500"
                       />
                       <span>Replace existing {existingScenesCount} scenes</span>
@@ -1837,6 +2001,105 @@ export default function BlueprintModal({
                 </div>
               </div>
 
+              {/* Incremental Batch Generation (generate-range, max 15 scenes per call) */}
+              <div className="p-3.5 rounded-xl bg-elevated/70 border border-border/80 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <span className="text-xs font-bold text-obsidian-primary flex items-center gap-1.5">
+                    <Layers className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Incremental Batch Generation</span>
+                  </span>
+                  <div className="flex items-center gap-1.5" role="group" aria-label="Batch size">
+                    <span className="text-[11px] text-obsidian-muted mr-1">Batch size</span>
+                    {([5, 10, 15] as const).map((size) => (
+                      <button
+                        key={size}
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() => setBatchSize(size)}
+                        className={cn(
+                          "px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors disabled:opacity-50",
+                          batchSize === size
+                            ? "bg-amber-500/15 border-amber-500 text-amber-300"
+                            : "bg-canvas border-border text-obsidian-secondary hover:border-amber-500/40"
+                        )}
+                      >
+                        {size}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <p className="text-[11px] text-obsidian-muted">
+                  {batchProgress.nextStart > selectedScenes
+                    ? `All ${selectedScenes} scenes generated.`
+                    : `Next Batch: Scene ${batchProgress.nextStart} to Scene ${Math.min(
+                        batchProgress.nextStart + batchSize - 1,
+                        selectedScenes
+                      )}`}
+                  {batchProgress.doneCount > 0
+                    ? ` · ${batchProgress.doneCount} of ${selectedScenes} scenes done`
+                    : ""}
+                  {batchLabel ? ` · ${batchLabel}` : ""}
+                </p>
+
+                {batchError && (
+                  <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <span>{batchError}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={isGenerating || batchProgress.nextStart > selectedScenes}
+                    onClick={handleGenerateSingleScene}
+                    className="px-3.5 py-2 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary text-xs font-bold transition-colors disabled:opacity-50"
+                  >
+                    Generate Single Scene
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isGenerating || batchProgress.nextStart > selectedScenes}
+                    onClick={handleGenerateNextBatch}
+                    className="flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas text-xs font-bold shadow-glow transition-colors disabled:opacity-50"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Generate Next Batch</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isGenerating || batchProgress.nextStart > selectedScenes}
+                    onClick={handleAutoRunAllBatches}
+                    className="flex items-center gap-2 px-4 py-2 rounded-lg bg-canvas hover:bg-elevated border border-amber-500/40 text-amber-300 text-xs font-bold transition-colors disabled:opacity-50"
+                  >
+                    <Play className="w-3.5 h-3.5" />
+                    <span>Auto-Run All Batches</span>
+                  </button>
+                  {batchProgress.running && !batchProgress.paused && (
+                    <button
+                      type="button"
+                      onClick={handlePauseAutoRun}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary text-xs font-bold transition-colors"
+                    >
+                      <Pause className="w-3.5 h-3.5" />
+                      <span>Pause</span>
+                    </button>
+                  )}
+                  {batchProgress.paused && !batchProgress.running && (
+                    <button
+                      type="button"
+                      disabled={batchProgress.nextStart > selectedScenes}
+                      onClick={handleResumeAutoRun}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-canvas hover:bg-elevated border border-amber-500/40 text-amber-300 text-xs font-bold transition-colors disabled:opacity-50"
+                    >
+                      <Play className="w-3.5 h-3.5" />
+                      <span>Resume</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
               <div className="flex items-center justify-between pt-2 border-t border-border">
                 <button
                   type="button"
@@ -1845,25 +2108,13 @@ export default function BlueprintModal({
                 >
                   Back to Presets
                 </button>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={onClose}
-                    className="px-4 py-2 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary text-xs font-bold"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isGenerating}
-                    className="flex items-center gap-2 px-5 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas text-xs font-bold shadow-glow disabled:opacity-50"
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>
-                      Run Live Dual-Agent Blueprint ({selectedScenes} Scenes)
-                    </span>
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  className="px-4 py-2 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary text-xs font-bold"
+                >
+                  Cancel
+                </button>
               </div>
             </div>
           )}
@@ -1894,6 +2145,17 @@ export default function BlueprintModal({
                     / {stageProgress.totalActs} Acts Committed
                   </span>
                 </div>
+
+                <p className="text-[11px] text-obsidian-muted">
+                  {batchProgress.doneCount} of {selectedScenes} scenes generated this session
+                  {batchProgress.nextStart <= selectedScenes
+                    ? ` · Next Batch: Scene ${batchProgress.nextStart} to Scene ${Math.min(
+                        batchProgress.nextStart + batchSize - 1,
+                        selectedScenes
+                      )}`
+                    : " · All batches complete"}
+                  {batchProgress.paused ? " · Paused" : ""}
+                </p>
 
                 {stageProgress.logline && (
                   <div className="p-3 rounded-lg bg-panel border border-border text-xs space-y-1">

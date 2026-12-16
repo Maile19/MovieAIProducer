@@ -9,6 +9,7 @@ import SceneCard from "@/components/scenes/SceneCard";
 import SceneDetailDrawer from "@/components/scenes/SceneDetailDrawer";
 import FullMovieExportWidget from "@/components/studio/FullMovieExportWidget";
 import BlueprintModal from "@/components/scenes/BlueprintModal";
+import LlmConfigCard from "@/components/scenes/LlmConfigCard";
 import ContinuityAuditPanel from "@/components/scenes/ContinuityAuditPanel";
 import { ContinuousFlowStudio } from "@/components/studio/ContinuousFlowStudio";
 import AIRenderProviderCard from "@/components/AIRenderProviderCard";
@@ -30,6 +31,9 @@ import {
   Square,
   RotateCcw,
   CheckCircle2,
+  Cpu,
+  FileJson,
+  Upload,
   Wifi,
   WifiOff,
 } from "lucide-react";
@@ -508,6 +512,33 @@ export default function ScenesStoryboardPage() {
           <div className="flex flex-wrap items-center gap-2 pt-1 sm:pt-0">
             <button
               type="button"
+              onClick={handleOpenBlueprintModal}
+              title="AI Provider settings (opens Blueprint studio)"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary hover:text-amber-400 text-xs font-medium transition-colors"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span>AI Provider</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenBlueprintModal}
+              title="Storyline JSON template (opens Blueprint studio)"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary hover:text-amber-400 text-xs font-medium transition-colors"
+            >
+              <FileJson className="w-3.5 h-3.5" />
+              <span>Storyline Template</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenBlueprintModal}
+              title="Import storyline JSON (opens Blueprint studio)"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary hover:text-amber-400 text-xs font-medium transition-colors"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              <span>Import JSON</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setShowContinuityAudit((v) => !v)}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-amber-500/40 text-amber-400 text-xs font-medium transition-colors"
             >
@@ -541,6 +572,10 @@ export default function ScenesStoryboardPage() {
 
         <div className="pt-4">
           <FullMovieExportWidget projectId={projectId} />
+        </div>
+
+        <div className="pt-4">
+          <LlmConfigCard projectId={projectId} compact />
         </div>
 
         {/* =========================================================================
