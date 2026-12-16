@@ -1000,7 +1000,7 @@ export default function ScenesStoryboardPage() {
           isOpen={isBlueprintModalOpen}
           onClose={() => setIsBlueprintModalOpen(false)}
           projectId={projectId}
-          onRefreshScenes={loadScenesData}
+          onRefreshScenes={() => loadScenesData({ silent: true })}
           existingScenesCount={scenes.length}
           presetDefaults={(project?.settings as any)?.preset_data?.storyboard_defaults}
           projectStyleCode={project?.target_style_code}
