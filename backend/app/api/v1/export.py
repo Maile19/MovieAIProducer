@@ -7,7 +7,18 @@ from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from sqlalchemy.orm.attributes import flag_modified
+
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.domain.canon_sanitizer import (
+    active_canon,
+    apply_canon_sanitization,
+    detect_canon_drift,
+    generation_audit,
+    quarantine_unmapped_props,
+    sanitize_settings_for_export,
+    treatment_cast_names,
+)
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.character import (
     CharacterModel,
@@ -46,6 +57,7 @@ async def _resolve_project(project_id: str, session: AsyncSession) -> ProjectMod
 def _export_status(
     treatment: dict[str, Any] | None,
     scenes: list[SceneModel],
+    cast_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Honest export status (Q3): certified only when production-ready.
 
@@ -61,12 +73,26 @@ def _export_status(
         production_readiness,
     )
 
-    scene_dicts = [
-        {"scene_number": int(s.scene_number or 0), "act_number": int(s.act_number or 0)}
-        for s in scenes
-    ]
+    # Payoff-execution checks need scene TEXT, not just numbers: without
+    # narrative_goal/slugline the completeness gate could never reach
+    # COMPLETE via export (every plant reads as unexecuted).
+    def _scene_dict(s: Any) -> dict[str, Any]:
+        _meta = getattr(s, "scene_metadata", None)
+        _meta = _meta if isinstance(_meta, dict) else {}
+        return {
+            "scene_number": int(s.scene_number or 0),
+            "act_number": int(s.act_number or 0),
+            "narrative_goal": getattr(s, "narrative_goal", "") or "",
+            "slugline": getattr(s, "slugline", "") or "",
+            "speaking_character": str(_meta.get("speaking_character") or ""),
+            "unmapped_speakers": list(_meta.get("unmapped_speakers") or []),
+        }
+
+    scene_dicts = [_scene_dict(s) for s in scenes]
     beats = beats_from_payload(treatment or {}) or None
-    completeness = evaluate_screenplay_completeness(treatment or {}, scene_dicts, beats=beats)
+    completeness = evaluate_screenplay_completeness(
+        treatment or {}, scene_dicts, beats=beats, cast_names=cast_names
+    )
     evaluation = (treatment or {}).get("independent_evaluation") if isinstance(treatment, dict) else None
     evaluation = evaluation if isinstance(evaluation, dict) else {}
     calibrated = bool(evaluation.get("calibrated")) or judge_calibrated()
@@ -78,6 +104,12 @@ def _export_status(
         "packet_coverage": {"all_acts_represented": True},
     }
     readiness = production_readiness(report, calibrated=calibrated)
+    # Stage 2 cast lock: unresolved unknown speakers block certification
+    # even if every other gate passes.
+    if completeness.get("unmapped_cast_scenes") and readiness["production_ready"]:
+        readiness = {**readiness, "production_ready": False, "status": "DRAFT_UNVERIFIED",
+                       "reasons": [*readiness["reasons"],
+                                   f"unresolved cast mismatches in scenes {completeness.get('unmapped_cast_scenes')}"]}
     # Judge absent/unavailable can never be certified regardless of scores.
     if evaluation.get("status") != "evaluated" and readiness["production_ready"]:
         readiness = {**readiness, "production_ready": False, "status": "DRAFT_UNVERIFIED",
@@ -87,6 +119,8 @@ def _export_status(
         "certified": bool(readiness["production_ready"]),
         "watermark": None if readiness["production_ready"] else "DRAFT / UNVERIFIED",
         "completeness_status": completeness.get("status"),
+        "unknown_speakers": completeness.get("unknown_speakers") or [],
+        "unmapped_cast_scenes": completeness.get("unmapped_cast_scenes") or [],
         "judge_status": report["status"],
         "effective_score": report["effective_score"],
         "calibrated": calibrated,
@@ -96,6 +130,24 @@ def _export_status(
             + "; ".join(readiness["reasons"])
         ),
     }
+
+
+def _sanitized_world_rules(
+    bible: MasterProductionBibleModel | None,
+    treatment: dict[str, Any] | None,
+    characters: list[CharacterModel],
+) -> dict[str, Any]:
+    """Export copy of bible world_rules with unmapped-owner props quarantined."""
+    import copy as _copy
+
+    wr = _copy.deepcopy(bible.world_rules) if bible and isinstance(bible.world_rules, dict) else {}
+    registry = treatment_cast_names(treatment, [c.name for c in characters])
+    if registry and isinstance(wr.get("props"), list):
+        kept, quarantined = quarantine_unmapped_props(wr["props"], registry)
+        if quarantined:
+            wr["props"] = kept
+            wr["_quarantined_props"] = quarantined
+    return wr
 
 
 def _resolve_scene_speaker(
@@ -146,7 +198,7 @@ def _generate_production_markdown(
     settings = project.settings if isinstance(project.settings, dict) else {}
     treatment = settings.get("treatment") if isinstance(settings.get("treatment"), dict) else {}
 
-    _top_status = _export_status(treatment if isinstance(treatment, dict) else None, scenes)
+    _top_status = _export_status(treatment if isinstance(treatment, dict) else None, scenes, cast_names=[c.name for c in characters if getattr(c, 'name', None)])
     lines: list[str] = [
         f"# {project.title.upper()} - MASTER PRODUCTION PACKAGE",
         "",
@@ -224,7 +276,7 @@ def _generate_production_markdown(
                 "",
                 "### World Continuity Rules:",
                 "```json",
-                f"{bible.world_rules}",
+                f"{_sanitized_world_rules(bible, treatment, characters)}",
                 "```",
             ]
         )
@@ -318,7 +370,7 @@ def _generate_production_markdown(
     # Phase 0 export honesty (Q3): stamp ACTUAL status, never unconditional
     # certification. Technical shot thresholds below are reference specs,
     # not a claim that this package met them.
-    _status = _export_status(treatment if isinstance(treatment, dict) else None, scenes)
+    _status = _export_status(treatment if isinstance(treatment, dict) else None, scenes, cast_names=[c.name for c in characters if getattr(c, 'name', None)])
     lines.extend(
         [
             "---",
@@ -406,7 +458,7 @@ async def export_project_package(
     if fmt in ("markdown", "md"):
         _md_settings = project.settings if isinstance(project.settings, dict) else {}
         _md_treatment = _md_settings.get("treatment") if isinstance(_md_settings.get("treatment"), dict) else None
-        _md_status = _export_status(_md_treatment, scenes)
+        _md_status = _export_status(_md_treatment, scenes, cast_names=[c.name for c in characters if getattr(c, 'name', None)])
         if str(certification).lower().strip() == "certified" and not _md_status.get("certified"):
             raise HTTPException(
                 status_code=409,
@@ -473,13 +525,24 @@ async def export_project_package(
             }
         )
 
+    _canon_registry = treatment_cast_names(treatment, [c.name for c in characters if c.name])
     characters_json = []
     for c in characters:
         states = char_states.get(c.id, [])
+        # Legacy DB rows absent from the active treatment are flagged,
+        # never silently presented as active canon (rows still ship so
+        # downstream consumers keep their contract).
+        if _canon_registry and c.name in _canon_registry:
+            _canon_status = "active"
+        elif treatment and characters:
+            _canon_status = "unmapped"
+        else:
+            _canon_status = "unknown"
         characters_json.append(
             {
                 "id": str(c.id),
                 "name": c.name,
+                "canon_status": _canon_status,
                 "role": c.role,
                 "narrative_summary": c.narrative_summary,
                 "voice_dna_profile": c.voice_dna_profile,
@@ -499,7 +562,23 @@ async def export_project_package(
             }
         )
 
-    _status = _export_status(treatment, scenes)
+    _status = _export_status(treatment, scenes, cast_names=[c.name for c in characters if getattr(c, 'name', None)])
+
+    # Canon isolation (Blueprint v6.1): the export ships ONE canon — the
+    # active treatment. Stored settings are never mutated here; the
+    # sanitized copy + audit trail below are export-view only.
+    _db_names = [c.name for c in characters if c.name]
+    _settings_out, _canon_audit = sanitize_settings_for_export(settings, treatment, _db_names)
+    _canon = active_canon(treatment)
+    _status["canon_drift"] = detect_canon_drift(settings, treatment, _db_names)
+    _status["canon_audit"] = _canon_audit
+    _gen_audit = generation_audit(settings, treatment, scenes, _db_names)
+    _status["beat_audit"] = {
+        "repetitive_beats": _gen_audit["repetitive_beats"],
+        "duration": _gen_audit["duration"],
+        "plant_violations": _gen_audit["plant_violations"],
+        "cast_mismatch": _gen_audit["cast_mismatch"],
+    }
     if str(certification).lower().strip() == "certified" and not _status.get("certified"):
         raise HTTPException(
             status_code=409,
@@ -521,7 +600,10 @@ async def export_project_package(
                 "aspect_ratio": project.aspect_ratio,
                 "target_style_code": project.target_style_code,
                 "operational_stage": project.operational_stage,
-                "settings": project.settings,
+                "structure_type": _canon["structure_type"],
+                "total_scenes_canon": _canon["total_scenes"],
+                "act_bounds": _canon["act_bounds"],
+                "settings": _settings_out,
             },
             "treatment": treatment,
             "bible": {
@@ -529,7 +611,7 @@ async def export_project_package(
                 "is_locked": bible.is_locked if bible else False,
                 "locked_at": bible.locked_at.isoformat() if (bible and bible.locked_at) else None,
                 "style_parameters": bible.style_parameters if bible else {},
-                "world_rules": bible.world_rules if bible else {},
+                "world_rules": _sanitized_world_rules(bible, treatment, characters) if bible else {},
             }
             if bible
             else None,
@@ -538,6 +620,65 @@ async def export_project_package(
             "total_scenes": len(scenes_json),
         }
     }
+
+@router.get("/projects/{project_id}/canon-drift", status_code=status.HTTP_200_OK)
+async def get_canon_drift(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Canon & Preset Drift findings for the UI warning (Blueprint v6.1)."""
+    project = await _resolve_project(project_id, session)
+    settings = project.settings if isinstance(project.settings, dict) else {}
+    treatment = settings.get("treatment") if isinstance(settings.get("treatment"), dict) else None
+    chars = (
+        await session.execute(
+            select(CharacterModel.name).where(CharacterModel.project_id == project.id)
+        )
+    ).scalars().all()
+    findings = detect_canon_drift(settings, treatment, list(chars))
+    return {
+        "project_id": str(project.id),
+        "canon": active_canon(treatment),
+        "findings": findings,
+        "has_conflict": any(f.get("severity") == "conflict" for f in findings),
+    }
+
+
+@router.post("/projects/{project_id}/sanitize-canon", status_code=status.HTTP_200_OK)
+async def sanitize_project_canon(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Persist canon sanitation: strip foreign preset blocks + top-level
+    gate blocks, reconcile storyboard defaults to the active treatment,
+    quarantine unmapped props. Explicit user action (UI button)."""
+    project = await _resolve_project(project_id, session)
+    if not isinstance(project.settings, dict):
+        project.settings = {}
+    treatment = project.settings.get("treatment") if isinstance(project.settings.get("treatment"), dict) else None
+    chars = (
+        await session.execute(
+            select(CharacterModel.name).where(CharacterModel.project_id == project.id)
+        )
+    ).scalars().all()
+    audit = apply_canon_sanitization(
+        project.settings,
+        treatment,
+        list(chars),
+        include_top_level_gates=True,
+    )
+    flag_modified(project, "settings")
+    await session.commit()
+    findings_after = detect_canon_drift(project.settings, treatment, list(chars))
+    return {
+        "project_id": str(project.id),
+        "canon": active_canon(treatment),
+        "audit": audit,
+        "findings_after": findings_after,
+    }
+
 
 @router.get("/projects/{project_id}/export-full-movie/readiness", status_code=status.HTTP_200_OK)
 async def get_full_movie_readiness(project_id: str) -> Dict[str, Any]:

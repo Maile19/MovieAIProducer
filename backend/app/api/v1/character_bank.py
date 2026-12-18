@@ -24,8 +24,10 @@ from backend.app.infrastructure.database.models.project import (
 )
 from backend.app.services.character_bank_sync import (
     backfill_character_bank_async,
+    bank_import_conflicts,
     cleanup_bank_snapshot_files_async,
     clone_bank_character_to_project_async,
+    rehydrate_character_states_async,
     sync_character_to_bank_async,
 )
 
@@ -60,8 +62,16 @@ class CharacterBankSyncRequest(BaseModel):
 class CharacterBankImportRequest(BaseModel):
     bank_character_id: str = Field(description="UUID of the CharacterBank entry to clone into the project")
     include_states: bool = Field(
+        default=True,
+        description="Whether to copy Dynamic State Matrix (#State 01-05) definitions (Stage 3: default on so clones hydrate with states)",
+    )
+    allow_duplicate_name: bool = Field(
         default=False,
-        description="Whether to copy Dynamic State Matrix (#State 01-05) definitions",
+        description="Explicit confirmation to import despite an exact duplicate name in the target project",
+    )
+    confirm_near_duplicate: bool = Field(
+        default=False,
+        description="Explicit confirmation to import despite a near-duplicate name or repeat import of the same bank entry",
     )
     copy_state_images: bool = Field(
         default=False,
@@ -424,6 +434,52 @@ async def import_character_from_bank(
     if not bank_entry:
         raise HTTPException(status_code=404, detail="Character Bank entry not found")
 
+    # Stage 3 duplicate governance: exact duplicates and near-duplicates
+    # (incl. repeat imports of the same bank entry) require explicit
+    # confirmation — distinct siblings are never silently merged/renamed.
+    _final_name = (payload.override_name or bank_entry.name or "Imported Character").strip()
+    _target_rows = (
+        await session.execute(
+            select(CharacterModel.name, CharacterModel.imported_from_bank_id).where(
+                CharacterModel.project_id == project.id
+            )
+        )
+    ).all()
+    _conflicts = bank_import_conflicts(
+        [str(r[0]) for r in _target_rows],
+        _final_name,
+        same_bank_already_imported=any(r[1] == bank_entry.id for r in _target_rows),
+    )
+    if _conflicts["exact_duplicate"] and not payload.allow_duplicate_name:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "DUPLICATE_CHARACTER_NAME",
+                "code": "DUPLICATE_CHARACTER_NAME",
+                "matched": _conflicts["exact_duplicate"],
+                "message": (
+                    f"Project already has a character named '{_conflicts['exact_duplicate']}'. "
+                    "Retry with allow_duplicate_name=true only if this is intentional."
+                ),
+            },
+        )
+    if (_conflicts["near_duplicate"] or _conflicts["same_bank_entry_repeat"]) and not payload.confirm_near_duplicate:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "NEAR_DUPLICATE_CHARACTER",
+                "code": "NEAR_DUPLICATE_CHARACTER",
+                "matched": _conflicts["near_duplicate"],
+                "same_bank_entry_repeat": _conflicts["same_bank_entry_repeat"],
+                "message": (
+                    f"Import looks like a near-duplicate"
+                    + (f" of '{_conflicts['near_duplicate']}'" if _conflicts["near_duplicate"] else "")
+                    + (" (same bank entry already imported)" if _conflicts["same_bank_entry_repeat"] else "")
+                    + ". Retry with confirm_near_duplicate=true if intentional; distinct characters are never auto-merged."
+                ),
+            },
+        )
+
     new_char, created_states = await clone_bank_character_to_project_async(
         session,
         bank_char=bank_entry,
@@ -475,4 +531,61 @@ async def import_character_from_bank(
             ],
             "created_at": new_char.created_at.isoformat(),
         },
+    }
+
+
+@router.post(
+    "/projects/{project_id}/characters/{character_id}/rehydrate-states",
+    status_code=status.HTTP_200_OK,
+)
+async def rehydrate_character_states(
+    project_id: str,
+    character_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Stage 3 repair: copy bank #State 01-05 definitions into an existing
+    0-state bank clone. Idempotent — already-hydrated characters are a
+    no-op; non-bank characters are rejected. Existing projects with
+    0-state clones keep working unchanged until this is called."""
+    project = await verify_project_access(project_id, current_user, session, require_manage=True)
+    try:
+        c_uuid = uuid.UUID(character_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid character_id UUID")
+    char = (
+        await session.execute(
+            select(CharacterModel).where(
+                CharacterModel.id == c_uuid, CharacterModel.project_id == project.id
+            )
+        )
+    ).scalar_one_or_none()
+    if not char:
+        raise HTTPException(status_code=404, detail="Character not found in project")
+    created_states, outcome = await rehydrate_character_states_async(session, char)
+    if outcome == "not_from_bank":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "CHARACTER_NOT_FROM_BANK",
+                "code": "CHARACTER_NOT_FROM_BANK",
+                "message": "Character was not imported from the Global Character Bank; no bank state snapshot exists to rehydrate from.",
+            },
+        )
+    return {
+        "status": "success",
+        "outcome": outcome,
+        "character_id": str(char.id),
+        "states_created": len(created_states),
+        "states": [
+            {
+                "id": str(s.id),
+                "state_code": s.state_code,
+                "state_label": s.state_label or s.state_code,
+                "wardrobe": s.wardrobe,
+                "injuries_and_wear": s.injuries_and_wear,
+                "expression_anchor": s.expression_anchor,
+            }
+            for s in created_states
+        ],
     }

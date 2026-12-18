@@ -10,7 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.domain.canon_sanitizer import (
+    quarantine_unmapped_props,
+    sanitize_preset_data,
+    treatment_cast_names,
+)
 from backend.app.infrastructure.database.models.auth import UserModel
+from backend.app.infrastructure.database.models.character import CharacterModel
 from backend.app.infrastructure.database.models.preset import ProductionPresetModel
 from backend.app.infrastructure.database.models.project import (
     MasterProductionBibleModel,
@@ -295,8 +301,12 @@ async def save_project_as_preset(
     )
     scenes = list((await session.execute(scene_stmt)).scalars().all())
 
-    # Build holistic preset_data
-    preset_data: dict[str, Any] = {
+    # Build holistic preset_data. The source project's ENTIRE settings dict
+    # is copied below; sanitize_preset_data (applied before storing) strips
+    # origin-project treatment/gates/contract/preview state so a saved
+    # preset can never re-seed another project with a stale canon, and
+    # deep-copies so the preset never aliases live project settings.
+    _raw_preset_data: dict[str, Any] = {
         "project_defaults": {
             "aspect_ratio": project.aspect_ratio,
             "target_style_code": project.target_style_code,
@@ -323,6 +333,7 @@ async def save_project_as_preset(
             "temporal_jitter_variance": 0.15,
         },
     }
+    preset_data, _stripped_at_save = sanitize_preset_data(_raw_preset_data)
 
     base_slug = payload.slug or slugify(payload.name)
     final_slug = base_slug
@@ -392,8 +403,12 @@ async def apply_preset_to_project(
             detail="Master Production Bible is locked (DNA Frozen). Create a new revision via POST /projects/{project_id}/bible/new-revision before applying a new preset; locked revisions are immutable (ADR-0004).",
         )
 
-    # 2. Extract preset configurations
-    preset_data = preset.preset_data or {}
+    # 2. Extract preset configurations (canon-sanitized copy: foreign
+    # origin-project treatment/gates/contract never hydrates across).
+    preset_data, _stripped = sanitize_preset_data(
+        preset.preset_data or {},
+        template_clone=bool((project.settings or {}).get("preset_template_clone")),
+    )
     proj_defaults = preset_data.get("project_defaults", {})
     bible_blueprint = preset_data.get("bible_blueprint", {})
 
@@ -441,6 +456,31 @@ async def apply_preset_to_project(
             updated_at=now,
         )
         session.add(new_bible)
+
+    # Canon isolation: if this project already has an active treatment +
+    # cast, preset bible props owned by foreign names are quarantined in
+    # the merged bible instead of silently contaminating its world rules.
+    _active_bible = bible if bible else new_bible
+    _treatment = settings.get("treatment") if isinstance(settings.get("treatment"), dict) else None
+    if _treatment and isinstance(_active_bible.world_rules, dict) and isinstance(
+        _active_bible.world_rules.get("props"), list
+    ):
+        _names = (
+            await session.execute(
+                select(CharacterModel.name).where(CharacterModel.project_id == project.id)
+            )
+        ).scalars().all()
+        _registry = treatment_cast_names(_treatment, list(_names))
+        if _registry:
+            _kept, _quarantined = quarantine_unmapped_props(
+                _active_bible.world_rules["props"], _registry
+            )
+            if _quarantined:
+                _merged = dict(_active_bible.world_rules)
+                _merged["props"] = _kept
+                _merged["_quarantined_props"] = _quarantined
+                _active_bible.world_rules = _merged
+                flag_modified(_active_bible, "world_rules")
 
     await session.commit()
     await session.refresh(project)

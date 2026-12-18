@@ -292,7 +292,7 @@ def test_cold_open_treatment_and_act_scenes_generation(client: TestClient, auth_
         # 2. Generate Phase A treatment (50 scenes)
         treatment_resp = client.post(
             f"/api/v1/projects/{project_id}/blueprint/treatment",
-            json={"total_scenes": 50, "duration_mode": "dynamic"},
+            json={"total_scenes": 50, "duration_mode": "dynamic", "allow_cast_generation": True},
             headers=auth_headers,
         )
         assert treatment_resp.status_code == 200
@@ -310,6 +310,7 @@ def test_cold_open_treatment_and_act_scenes_generation(client: TestClient, auth_
                 "total_scenes": 50,
                 "duration_mode": "dynamic",
                 "auto_split_shots": True,
+                "allow_cast_generation": True,
             },
             headers=auth_headers,
         )

@@ -6,6 +6,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import AppShell from "@/components/layout/AppShell";
 import LeftNavPipeline from "@/components/studio/LeftNavPipeline";
 import FullMovieExportWidget from "@/components/studio/FullMovieExportWidget";
+import CanonDriftBanner from "@/components/scenes/CanonDriftBanner";
 import DualViewportPlayer, { AspectRatioType, PlaybackScope } from "@/components/studio/DualViewportPlayer";
 import ScrubberTimeline from "@/components/studio/ScrubberTimeline";
 import ApprovalGateModal from "@/components/studio/ApprovalGateModal";
@@ -728,6 +729,9 @@ export default function StudioPage() {
             </button>
           </div>
         </div>
+
+        {/* Canon & Preset Drift warning — before full-movie export (v6.1) */}
+        <CanonDriftBanner projectId={projectId} />
 
         <div className="pt-1">
           <FullMovieExportWidget projectId={projectId} />

@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from contextlib import asynccontextmanager
 
 import pytest
 
@@ -20,18 +21,51 @@ from backend.app.domain.screenwriter import PolyaScreenwriterEngine
 
 
 class _FakeResp:
-    def __init__(self, status=200, body="", headers=None, finish_reason=None):
+    def __init__(self, status=200, body="", headers=None, finish_reason=None, content=None):
         self.status_code = status
         self.text = body
         self.headers = headers or {}
         self._payload = (
-            {"choices": [{"message": {"content": json.dumps({"ok": True})}, "finish_reason": finish_reason}]}
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": content
+                            if content is not None
+                            else json.dumps({"ok": True})
+                        },
+                        "finish_reason": finish_reason,
+                    }
+                ]
+            }
             if status == 200
             else {}
         )
 
     def json(self):
         return self._payload
+
+    async def aread(self):
+        return self.text.encode()
+
+    async def aiter_lines(self):
+        if self.status_code != 200:
+            return
+        content = self._payload["choices"][0]["message"]["content"]
+        finish = self._payload["choices"][0].get("finish_reason")
+        step = 97
+        for i in range(0, len(content), step):
+            last = i + step >= len(content)
+            obj = {
+                "choices": [
+                    {
+                        "delta": {"content": content[i : i + step]},
+                        "finish_reason": finish if last else None,
+                    }
+                ]
+            }
+            yield f"data: {json.dumps(obj)}"
+        yield "data: [DONE]"
 
 
 class _FakeClient:
@@ -56,6 +90,14 @@ class _FakeClient:
         if _FakeClient.errors:
             raise _FakeClient.errors.pop(0)
         return _FakeClient.queue.pop(0)
+
+    @asynccontextmanager
+    async def stream(self, method, url, headers=None, json=None):
+        _FakeClient.urls.append(url)
+        _FakeClient.calls.append((json or {}).get("model"))
+        if _FakeClient.errors:
+            raise _FakeClient.errors.pop(0)
+        yield _FakeClient.queue.pop(0)
 
 
 @pytest.fixture(autouse=True)
@@ -382,6 +424,20 @@ def test_truncated_output_detected_and_recorded(monkeypatch, tmp_path):
     assert engine.last_call_provenance["finish_reason"] == "length"
     text = (tmp_path / "llm-model-failures.log").read_text(encoding="utf-8")
     assert "error=truncated" in text
+
+
+def test_scene_phase_streams_and_assembles(monkeypatch):
+    engine = _engine(monkeypatch)
+    heartbeats = []
+    engine._genlog = lambda stage, msg, level="info": heartbeats.append((stage, msg))
+    padded = json.dumps({"ok": True, "pad": "x" * 5000})
+    _FakeClient.queue = [_FakeResp(200, content=padded, finish_reason="stop")]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True, "pad": "x" * 5000}
+    assert engine.last_call_provenance["finish_reason"] == "stop"
+    assert heartbeats and heartbeats[0][0] == "stream" and "streaming" in heartbeats[0][1]
 
 
 def test_all_transport_errors_raise_runtimeerror_not_nameerror(monkeypatch):

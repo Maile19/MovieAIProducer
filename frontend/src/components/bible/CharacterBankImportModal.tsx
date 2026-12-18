@@ -53,8 +53,9 @@ export default function CharacterBankImportModal({
   const [matchActiveStyleOnly, setMatchActiveStyleOnly] = useState(false);
 
   const [selectedBankItem, setSelectedBankItem] = useState<CharacterBankItem | null>(null);
-  // Policy decision #5: default is DNA + Reference Cards only (include_states: false)
-  const [stateImportMode, setStateImportMode] = useState<StateImportMode>("dna_only");
+  // Stage 3: default now hydrates #State 01-05 definitions (states_text_only);
+  // users can still downgrade to dna_only explicitly in the import options.
+  const [stateImportMode, setStateImportMode] = useState<StateImportMode>("states_text_only");
   const [overrideName, setOverrideName] = useState("");
   const [overrideRole, setOverrideRole] = useState("");
   const [isImporting, setIsImporting] = useState(false);
@@ -122,19 +123,43 @@ export default function CharacterBankImportModal({
     if (!selectedBankItem) return;
     setIsImporting(true);
     setImportError(null);
+    const includeStates = stateImportMode !== "dna_only";
+    const copyStateImages = stateImportMode === "states_full";
+    const basePayload = {
+      bank_character_id: selectedBankItem.id,
+      include_states: includeStates,
+      copy_state_images: copyStateImages,
+      override_name: overrideName.trim() || undefined,
+      override_role: overrideRole.trim() || undefined,
+    };
     try {
-      const includeStates = stateImportMode !== "dna_only";
-      const copyStateImages = stateImportMode === "states_full";
-      const res = await api.characterBank.importToProject(projectId, {
-        bank_character_id: selectedBankItem.id,
-        include_states: includeStates,
-        copy_state_images: copyStateImages,
-        override_name: overrideName.trim() || undefined,
-        override_role: overrideRole.trim() || undefined,
-      });
+      const res = await api.characterBank.importToProject(projectId, basePayload);
       await onImported(res.data);
       onClose();
     } catch (err: any) {
+      // Stage 3 duplicate governance: exact/near duplicates need explicit
+      // confirmation — never auto-merged. Ask once, then retry with flag.
+      const code = (err as any)?.code;
+      const dupFlag =
+        code === "DUPLICATE_CHARACTER_NAME"
+          ? "allow_duplicate_name"
+          : code === "NEAR_DUPLICATE_CHARACTER"
+            ? "confirm_near_duplicate"
+            : null;
+      if (dupFlag && window.confirm(`${err?.message || "Kemungkinan duplikat terdeteksi."}\n\nLanjutkan import sebagai karakter terpisah?`)) {
+        try {
+          const res = await api.characterBank.importToProject(projectId, {
+            ...basePayload,
+            [dupFlag]: true,
+          });
+          await onImported(res.data);
+          onClose();
+          return;
+        } catch (retryErr: any) {
+          setImportError(retryErr?.message || "Gagal meng-import karakter ke project.");
+          return;
+        }
+      }
       setImportError(err?.message || "Gagal meng-import karakter ke project.");
     } finally {
       setIsImporting(false);

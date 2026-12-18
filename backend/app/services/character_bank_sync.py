@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sqlite3
@@ -738,6 +739,105 @@ async def backfill_character_bank_async(
     await session.commit()
     return {"total_scanned": len(chars), "synced": synced, "skipped": skipped}
 
+
+
+def bank_import_conflicts(
+    existing_names: list[str],
+    final_name: str,
+    *,
+    same_bank_already_imported: bool = False,
+) -> dict[str, Any]:
+    """Duplicate governance for bank imports (Stage 3, guardrail 1).
+
+    Exact (case-folded) duplicates and near-duplicates require explicit
+    user confirmation — never a silent merge. Near-duplicate = shared
+    ``character_name_key`` or token Jaccard >= 0.5. Distinct siblings
+    sharing one surname token (e.g. "Kaelo Thorne-Sun" vs "Dr. Aris
+    Thorne", Jaccard 0.25) do NOT conflict; stem variants
+    ("Sojourn"/"Sojourner", Jaccard 0.5) DO flag for confirmation but are
+    never auto-merged or auto-renamed.
+    """
+    from backend.app.domain.screenwriter import character_name_key
+
+    fname = str(final_name or "").strip()
+    flow = fname.casefold()
+    ftoks = set(re.findall(r"[a-z0-9]+", flow))
+    fkey = character_name_key(fname)
+    exact: str | None = None
+    near: str | None = None
+    for raw in existing_names or []:
+        nm = str(raw or "").strip()
+        if not nm:
+            continue
+        if nm.casefold() == flow:
+            exact = nm
+            break
+        ntoks = set(re.findall(r"[a-z0-9]+", nm.casefold()))
+        union = ftoks | ntoks
+        jac = (len(ftoks & ntoks) / len(union)) if union else 0.0
+        if near is None and (jac >= 0.5 or (fkey and fkey == character_name_key(nm))):
+            near = nm
+    return {
+        "exact_duplicate": exact,
+        "near_duplicate": near,
+        "same_bank_entry_repeat": bool(same_bank_already_imported),
+    }
+
+
+async def rehydrate_character_states_async(
+    session: AsyncSession,
+    character: CharacterModel,
+) -> tuple[list[CharacterStateModel], str]:
+    """Copy bank state definitions into an existing 0-state clone.
+
+    Backward-compatible repair (Stage 3): only fires when the character
+    has NO states and carries ``imported_from_bank_id``. Already-hydrated
+    characters are a no-op. Returns (created_states, status) where status
+    is "created" | "already_hydrated" | "not_from_bank" | "no_snapshot".
+    Text definitions only (image_url=None); images remain opt-in via the
+    normal upload/generate flows.
+    """
+    existing = (
+        await session.execute(
+            select(CharacterStateModel).where(CharacterStateModel.character_id == character.id)
+        )
+    ).scalars().all()
+    if existing:
+        return [], "already_hydrated"
+    if not character.imported_from_bank_id:
+        return [], "not_from_bank"
+    bank_char = (
+        await session.execute(
+            select(CharacterBankModel).where(CharacterBankModel.id == character.imported_from_bank_id)
+        )
+    ).scalar_one_or_none()
+    if not bank_char or not isinstance(bank_char.states_snapshot, list) or not bank_char.states_snapshot:
+        return [], "no_snapshot"
+    now = datetime.now(timezone.utc)
+    created: list[CharacterStateModel] = []
+    for st_snap in bank_char.states_snapshot:
+        if not isinstance(st_snap, dict):
+            continue
+        st_code = str(st_snap.get("state_code") or "#State 01")
+        st_model = CharacterStateModel(
+            id=uuid.uuid4(),
+            character_id=character.id,
+            scene_id=None,
+            state_code=st_code,
+            state_label=st_snap.get("state_label") or st_code,
+            wardrobe=st_snap.get("wardrobe") or "",
+            injuries_and_wear=st_snap.get("injuries_and_wear") or "",
+            expression_anchor=st_snap.get("expression_anchor") or "",
+            image_url=None,
+            created_at=now,
+        )
+        session.add(st_model)
+        created.append(st_model)
+    if created:
+        await session.commit()
+        for st in created:
+            await session.refresh(st)
+    return created, "created" if created else "no_snapshot"
 
 async def clone_bank_character_to_project_async(
     session: AsyncSession,

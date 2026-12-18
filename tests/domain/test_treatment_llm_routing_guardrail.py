@@ -248,7 +248,7 @@ def test_treatment_handler_honors_complete_meta_card():
     _RecordingEngine.instances = []
     project = _project()
     session = _session()
-    payload = BlueprintTreatmentRequest(total_scenes=12, llm_config=_card_cfg())
+    payload = BlueprintTreatmentRequest(total_scenes=12, llm_config=_card_cfg(), allow_cast_generation=True)
     with _patched(project):
         result = asyncio.run(
             generate_blueprint_treatment(
@@ -267,7 +267,7 @@ def test_treatment_variants_handler_honors_complete_meta_card():
     _RecordingEngine.instances = []
     project = _project()
     session = _session()
-    payload = BlueprintTreatmentRequest(total_scenes=12, llm_config=_card_cfg())
+    payload = BlueprintTreatmentRequest(total_scenes=12, llm_config=_card_cfg(), allow_cast_generation=True)
     with _patched(project):
         result = asyncio.run(
             generate_blueprint_treatment_variants(
@@ -288,7 +288,7 @@ def test_generate_range_auto_treatment_honors_complete_card():
     project = _project(settings={})  # no treatment stored -> auto-treatment branch
     session = _session()
     payload = BlueprintGenerateRangeRequest(
-        start_scene=1, end_scene=2, total_scenes=50, llm_config=_card_cfg()
+        start_scene=1, end_scene=2, total_scenes=50, llm_config=_card_cfg(), allow_cast_generation=True
     )
     with _patched(project, contract=None):
         result = asyncio.run(
@@ -323,7 +323,7 @@ def test_generate_range_existing_treatment_keeps_override_single_writer():
     )
     session = _session()
     payload = BlueprintGenerateRangeRequest(
-        start_scene=1, end_scene=2, total_scenes=50, llm_config=_card_cfg()
+        start_scene=1, end_scene=2, total_scenes=50, llm_config=_card_cfg(), allow_cast_generation=True
     )
     with _patched(project, contract=None):
         result = asyncio.run(
@@ -350,7 +350,7 @@ def test_generate_act_auto_treatment_honors_complete_card():
     project = _project(settings={})  # no treatment stored -> auto-treatment branch
     session = _session()
     payload = BlueprintActGenerateRequest(
-        act_number=1, total_scenes=50, llm_config=_card_cfg()
+        act_number=1, total_scenes=50, llm_config=_card_cfg(), allow_cast_generation=True
     )
     with _patched(project, contract=None):
         result = asyncio.run(

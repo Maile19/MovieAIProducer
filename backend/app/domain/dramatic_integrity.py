@@ -478,6 +478,7 @@ def evaluate_screenplay_completeness(
     scenes: list[dict[str, Any]] | None,
     *,
     beats: list[SceneBeat] | None = None,
+    cast_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Completeness gate: a partial draft can never masquerade as complete.
 
@@ -541,6 +542,31 @@ def evaluate_screenplay_completeness(
             payoff_execution_violations.append(
                 f"plant payoff not executed in window: {_entry}"
             )
+    # Stage 2 cast lock: with a registry supplied, any scene whose speaker
+    # is outside it (or parse-quarantined as unmapped) blocks COMPLETE —
+    # invented cast can never ride into a certified export. Legacy
+    # callers without cast_names keep the pre-existing contract.
+    unknown_speakers: list[str] = []
+    unmapped_cast_scenes: list[int] = []
+    if cast_names:
+        _registry = {str(c).strip().lower() for c in cast_names if str(c or "").strip()}
+        if _registry:
+            _unknown: set[str] = set()
+            for sc in scene_list:
+                _meta = sc.get("scene_metadata") if isinstance(sc.get("scene_metadata"), dict) else {}
+                _quarantined = list(sc.get("unmapped_speakers") or _meta.get("unmapped_speakers") or [])
+                _speaker = str(sc.get("speaking_character") or _meta.get("speaking_character") or "").strip()
+                _bad = bool([q for q in _quarantined if str(q).strip()])
+                if (
+                    _speaker
+                    and _speaker.lower() not in {"none", "ensemble", "ensemble / non-verbal", "narrator"}
+                    and _speaker.lower() not in _registry
+                ):
+                    _unknown.add(_speaker)
+                    _bad = True
+                if _bad:
+                    unmapped_cast_scenes.append(int(sc.get("scene_number") or 0))
+            unknown_speakers = sorted(_unknown)
     complete = (
         bool(total)
         and not missing_scenes
@@ -549,6 +575,7 @@ def evaluate_screenplay_completeness(
         and not payoff_execution_violations
         and not missing_beats
         and not gaps
+        and not unmapped_cast_scenes
     )
     return {
         "complete": complete,
@@ -564,6 +591,9 @@ def evaluate_screenplay_completeness(
         "missing_beats": missing_beats[:50],
         "beats_supplied": beats_supplied,
         "final_act_present": (max(required_acts) in present_acts) if required_acts else False,
+        "unknown_speakers": unknown_speakers,
+        "unmapped_cast_scenes": unmapped_cast_scenes[:50],
+        "cast_gate_applied": bool(cast_names),
         "score_cap": 100 if complete else 59,
     }
 

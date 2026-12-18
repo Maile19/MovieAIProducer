@@ -423,6 +423,7 @@ def test_treatment_handler_honors_complete_llm_config_card_override():
 
     payload = BlueprintTreatmentRequest(
         total_scenes=12,
+        allow_cast_generation=True,
         llm_config=LlmConfigOverride(
             base_url="https://llm.test/v1", api_key=SECRET, model="custom-model"
         ),

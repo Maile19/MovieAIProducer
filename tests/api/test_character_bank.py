@@ -211,6 +211,7 @@ def test_character_bank_autosync_filters_clone_and_isolation(
             "include_states": True,
             "copy_state_images": False,
             "override_name": "Seraphina Text States",
+            "confirm_near_duplicate": True,
         },
         headers=auth_headers,
     )
@@ -228,6 +229,7 @@ def test_character_bank_autosync_filters_clone_and_isolation(
             "include_states": True,
             "copy_state_images": True,
             "override_name": "Seraphina Clone Full",
+            "confirm_near_duplicate": True,
         },
         headers=auth_headers,
     )

@@ -421,6 +421,7 @@ def test_shot_granular_reference_hooks_persist_to_shots_api(
                 "preset_id": "kinetic_retention_propulsion",
                 "user_overrides": user_overrides,
                 "clear_existing": True,
+                "allow_cast_generation": True,
             },
         )
         assert t_res.status_code == 200, t_res.text
@@ -435,6 +436,7 @@ def test_shot_granular_reference_hooks_persist_to_shots_api(
                 "preset_id": "kinetic_retention_propulsion",
                 "user_overrides": user_overrides,
                 "auto_split_shots": True,
+                "allow_cast_generation": True,
             },
         )
         assert a_res.status_code == 200, a_res.text

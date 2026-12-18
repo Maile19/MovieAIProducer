@@ -18,7 +18,7 @@ import json
 import re
 import time
 import uuid
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, asynccontextmanager, suppress
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -126,10 +126,22 @@ def _fake_http_client(contents):
         def __init__(self, content):
             self.status_code = 200
             self.text = content
+            self.headers = {}
             self._content = content
 
         def json(self):
             return {"choices": [{"message": {"content": self._content}}]}
+
+        async def aread(self):
+            return self.text.encode()
+
+        async def aiter_lines(self):
+            # Plain (non-SSE) endpoint: one envelope line, exercising the
+            # raw-JSON fallback parse in _post_streaming.
+            if self._content:
+                yield json.dumps(
+                    {"choices": [{"message": {"content": self._content}}]}
+                )
 
     class FakeClient:
         def __init__(self, timeout=None):
@@ -144,6 +156,11 @@ def _fake_http_client(contents):
         async def post(self, url, headers=None, json=None):
             calls.append({"url": url, "json": json})
             return FakeResp(queue.pop(0) if queue else "")
+
+        @asynccontextmanager
+        async def stream(self, method, url, headers=None, json=None):
+            calls.append({"url": url, "json": json})
+            yield FakeResp(queue.pop(0) if queue else "")
 
     return FakeClient, calls
 
@@ -301,6 +318,12 @@ class _SlowClient:
     async def post(self, url, headers=None, json=None):
         await asyncio.sleep(30)
         raise AssertionError("slow post must be interrupted before returning")
+
+    @asynccontextmanager
+    async def stream(self, method, url, headers=None, json=None):
+        await asyncio.sleep(30)
+        raise AssertionError("slow stream must be interrupted before returning")
+        yield  # pragma: no cover
 
 
 def test_call_llm_batch_deadline_interrupts_slow_http():
@@ -562,7 +585,7 @@ def test_api_range_complete_persists_all_scenes():
     treatment = {"title": "Existing", "acts": [{"act_number": 1}], "structure_type": "4_act", "act_summaries": {}}
     project = _project({"treatment": treatment})
     session = _FakeSession()
-    payload = BlueprintGenerateRangeRequest(start_scene=1, end_scene=2, total_scenes=50)
+    payload = BlueprintGenerateRangeRequest(start_scene=1, end_scene=2, total_scenes=50, allow_cast_generation=True)
     with _handler_patches(project):
         result = asyncio.run(generate_blueprint_range(
             "project-1", payload, current_user=MagicMock(), session=session))
@@ -584,7 +607,7 @@ def test_api_range_partial_commits_only_successful_scenes():
     treatment = {"title": "Existing", "acts": [{"act_number": 1}], "structure_type": "4_act", "act_summaries": {}}
     project = _project({"treatment": treatment})
     session = _FakeSession()
-    payload = BlueprintGenerateRangeRequest(start_scene=11, end_scene=13, total_scenes=50)
+    payload = BlueprintGenerateRangeRequest(start_scene=11, end_scene=13, total_scenes=50, allow_cast_generation=True)
     with _handler_patches(project):
         result = asyncio.run(generate_blueprint_range(
             "project-1", payload, current_user=MagicMock(), session=session))
@@ -603,7 +626,7 @@ def test_api_range_writer_timeout_maps_to_http_504():
     treatment = {"title": "Existing", "acts": [{"act_number": 1}], "structure_type": "4_act", "act_summaries": {}}
     project = _project({"treatment": treatment})
     session = _FakeSession()
-    payload = BlueprintGenerateRangeRequest(start_scene=1, end_scene=2, total_scenes=50)
+    payload = BlueprintGenerateRangeRequest(start_scene=1, end_scene=2, total_scenes=50, allow_cast_generation=True)
     with _handler_patches(project):
         with pytest.raises(HTTPException) as exc_info:
             asyncio.run(generate_blueprint_range(
@@ -621,7 +644,7 @@ def test_api_act_partial_deletes_only_kept_scene_numbers():
         "start_scene": 1, "end_scene": 2}
     project = _project({})  # auto-treatment branch, as in guardrail tests
     session = _FakeSession()
-    payload = BlueprintActGenerateRequest(act_number=1, total_scenes=50)
+    payload = BlueprintActGenerateRequest(act_number=1, total_scenes=50, allow_cast_generation=True)
     with _handler_patches(project):
         result = asyncio.run(generate_blueprint_act(
             "project-1", payload, current_user=MagicMock(), session=session))

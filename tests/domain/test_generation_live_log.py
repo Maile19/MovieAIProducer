@@ -163,7 +163,9 @@ def test_range_validation_failure_logs_field_errors_and_live_log(caplog):
             )
 
     assert [s["scene_number"] for s in result["scenes"]] == [47, 48, 49, 50]
-    assert calls["n"] == 2
+    # Chunk size 3: chunk 47-49 takes call 1 (invalid) + repair call 2;
+    # chunk 50-50 takes call 3.
+    assert calls["n"] == 3
     # Backend log carries the exact failing field, not only missing=[...].
     assert "field_errors=" in caplog.text
     assert "missing or empty dialogue" in caplog.text

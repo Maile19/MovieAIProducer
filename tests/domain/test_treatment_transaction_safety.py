@@ -123,7 +123,7 @@ def test_treatment_llm_failure_with_clear_existing_preserves_scenes():
 
     project = _project()
     session = _session(state)
-    payload = BlueprintTreatmentRequest(total_scenes=12, clear_existing=True)
+    payload = BlueprintTreatmentRequest(total_scenes=12, clear_existing=True, allow_cast_generation=True)
     p1, p2, p3, p4, p5 = _patches(project, FailingEngine)
     with p1, p2, p3, p4, p5:
         with pytest.raises(HTTPException) as exc_info:
@@ -156,7 +156,7 @@ def test_treatment_success_with_clear_existing_deletes_only_after_success():
 
     project = _project()
     session = _session(state)
-    payload = BlueprintTreatmentRequest(total_scenes=12, clear_existing=True)
+    payload = BlueprintTreatmentRequest(total_scenes=12, clear_existing=True, allow_cast_generation=True)
     p1, p2, p3, p4, p5 = _patches(project, OkEngine)
     with p1, p2, p3, p4, p5:
         result = asyncio.run(
@@ -188,6 +188,7 @@ def test_selected_treatment_with_clear_existing_deletes_at_post_success_point():
         total_scenes=12,
         clear_existing=True,
         selected_treatment={"title": "Picked", "acts": [{"act_number": 1}]},
+        allow_cast_generation=True,
     )
     p1, p2, p3, p4, p5 = _patches(project, ExplodingEngine)
     with p1, p2, p3, p4, p5:
@@ -219,7 +220,7 @@ def test_generation_lock_released_after_treatment_failure():
             return {"title": "Second Try", "acts": [{"act_number": 1}]}
 
     project = _project()
-    payload = BlueprintTreatmentRequest(total_scenes=12, clear_existing=True)
+    payload = BlueprintTreatmentRequest(total_scenes=12, clear_existing=True, allow_cast_generation=True)
 
     session1 = _session(_state(3))
     p1, p2, p3, p4, p5 = _patches(project, FailingEngine)
@@ -265,7 +266,7 @@ def test_concurrent_same_project_generation_rejected_409():
         first_session = _session(_state(0))
         second_session = _session(_state(0))
         third_session = _session(_state(0))
-        payload = BlueprintTreatmentRequest(total_scenes=12)
+        payload = BlueprintTreatmentRequest(total_scenes=12, allow_cast_generation=True)
 
         p1, p2, p3, p4, p5 = _patches(project, BlockingEngine)
         with p1, p2, p3, p4, p5:

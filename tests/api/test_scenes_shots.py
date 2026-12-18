@@ -552,6 +552,7 @@ def test_staged_llm_writer_phase_a_and_phase_b(client: TestClient, auth_headers:
                 "premise": "A covert team executes an impossible memory-heist.",
                 "auto_split_shots": True,
                 "clear_existing": True,
+                "allow_cast_generation": True,
             },
             headers=auth_headers,
         )
@@ -735,6 +736,7 @@ def test_wave1_act5_filter_unified_pacing_zero_slapstick_and_voice_continuity(cl
                 "duration_mode": "dynamic",
                 "auto_split_shots": True,
                 "enable_cold_open": True,
+                "allow_cast_generation": True,
             },
             headers=auth_headers,
         )
@@ -926,6 +928,7 @@ def test_wave2_api_polish_takes_dialogue_alternatives_autosplit_coverage_and_tre
             "structure_type": "4_act",
             "enable_cold_open": True,
             "selected_treatment": variants[1],
+            "allow_cast_generation": True,
         },
         headers=auth_headers,
     )

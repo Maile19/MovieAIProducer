@@ -32,6 +32,10 @@ from backend.app.application.project.creative_brief_use_case import (
     UpdateProjectCreativeBriefUseCase,
 )
 from backend.app.application.project.dashboard import ProjectDashboardService
+from backend.app.domain.canon_sanitizer import (
+    apply_canon_sanitization,
+    sanitize_preset_data,
+)
 from backend.app.domain.common.constants import VALID_ASPECT_RATIOS
 from backend.app.infrastructure.database.dashboard_data_source import (
     SqlAlchemyDashboardDataSource,
@@ -253,7 +257,14 @@ async def create_project(
             preset_stmt = select(ProductionPresetModel).where(ProductionPresetModel.slug == payload.preset_id)
         preset_obj = (await session.execute(preset_stmt)).scalar_one_or_none()
         if preset_obj:
-            preset_data = preset_obj.preset_data or {}
+            # Canon isolation: only benign template defaults hydrate into a
+            # new project. Foreign treatment/gates/contract/preview state
+            # from the preset's origin project is stripped at copy time
+            # (explicit template clones opt out via preset_template_clone).
+            preset_data, _stripped = sanitize_preset_data(
+                preset_obj.preset_data or {},
+                template_clone=bool((payload.settings or {}).get("preset_template_clone")),
+            )
 
     proj_defaults = preset_data.get("project_defaults", {})
     bible_blueprint = preset_data.get("bible_blueprint", {})
@@ -278,6 +289,14 @@ async def create_project(
         final_settings["preset_slug"] = preset_obj.slug
         final_settings["preset_name"] = preset_obj.name
         final_settings["preset_data"] = preset_data
+    elif isinstance(final_settings.get("preset_data"), dict):
+        # Client-supplied preset copies get the same isolation treatment:
+        # foreign origin-project blocks never enter a fresh project.
+        _cleaned, _stripped = sanitize_preset_data(
+            final_settings["preset_data"],
+            template_clone=bool(final_settings.get("preset_template_clone")),
+        )
+        final_settings["preset_data"] = _cleaned
 
     project = ProjectModel(
         id=project_id,
@@ -525,6 +544,22 @@ async def update_project(
             new_settings["cinematic_techniques"] = normalize_cinematic_techniques(
                 project.settings.get("cinematic_techniques")
             )
+        # Canon isolation: this wholesale settings replace must not let a
+        # client (or a stale frontend cache) reintroduce foreign preset
+        # treatment/gates or a mismatched storyboard total next to the
+        # project's own treatment. Reconcile to the incoming treatment.
+        if isinstance(new_settings.get("preset_data"), dict):
+            _char_names = (
+                await session.execute(
+                    select(CharacterModel.name).where(CharacterModel.project_id == project.id)
+                )
+            ).scalars().all()
+            _incoming_treatment = (
+                new_settings.get("treatment")
+                if isinstance(new_settings.get("treatment"), dict)
+                else None
+            )
+            apply_canon_sanitization(new_settings, _incoming_treatment, list(_char_names))
         project.settings = new_settings
         flag_modified(project, "settings")
     elif payload.cinematic_techniques is not None:

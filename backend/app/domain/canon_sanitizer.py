@@ -1,0 +1,701 @@
+"""Project Canon Sanitizer (Master Blueprint v6.1 isolation).
+
+Presets are templates: when a preset is applied to (or copied into) a
+project, only benign defaults (aspect, style, techniques) may travel.
+Project-specific state from the preset's origin project — foreign
+``treatment``, ``blueprint_contract``, ``gate_signoffs`` / ``gate_history``,
+preview artifacts, sample logline/premise — must never be hydrated into
+another project's settings, where it would leak into screenwriter runs
+and exports as a second, stale canon next to the active treatment.
+
+This module is the single deterministic enforcement point:
+
+- ``sanitize_preset_data`` strips foreign blocks from a preset copy.
+- ``detect_canon_drift`` reports every place a project's stored settings
+  disagree with its active treatment canon (used by export + UI warning).
+- ``sanitize_settings_for_export`` produces the export-safe settings view:
+  sanitized preset copy, storyboard defaults reconciled to the active
+  treatment, unmapped bible props quarantined (never silently shipped),
+  and an authoritative ``canon`` block.
+- ``apply_canon_sanitization`` mutates stored project settings in place
+  (treatment-save hook + explicit user-initiated sanitize endpoint).
+
+The active ``treatment`` is the ONLY canon authority for structure type,
+total scene count, and act bounds. Everything else is reconciled to it.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+from typing import Any, Iterable
+
+# Keys inside preset_data.project_defaults.settings that carry ORIGIN-project
+# state. None of these may be hydrated into another project (unless the
+# project is explicitly flagged as a template clone of that preset).
+FOREIGN_PRESET_SETTINGS_KEYS: tuple[str, ...] = (
+    "gate_signoffs",
+    "gate_history",
+    "treatment",
+    "blueprint_contract",
+    "preview_url",
+    "preview_seed",
+    "preview_model",
+    "preview_provider",
+    "logline",
+    "premise",
+)
+
+# Top-level settings blocks that belong to a project's own QC-gate run.
+# They are stripped from EXPORTS (an export must carry one canon), and
+# from stored settings only via the explicit sanitize endpoint.
+TOP_LEVEL_GATE_KEYS: tuple[str, ...] = ("gate_signoffs", "gate_history")
+
+
+def sanitize_preset_data(
+    preset_data: dict[str, Any] | None,
+    *,
+    template_clone: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """Deep-copy a preset payload, stripping foreign origin-project state.
+
+    Returns ``(cleaned, stripped_paths)``. With ``template_clone=True`` the
+    payload is returned untouched (explicit opt-in: this project IS a clone
+    of the preset's project, so its canon travels with it).
+    """
+    cleaned = copy.deepcopy(preset_data or {})
+    if template_clone:
+        return cleaned, []
+    stripped: list[str] = []
+    defaults = cleaned.get("project_defaults")
+    if isinstance(defaults, dict):
+        inner = defaults.get("settings")
+        if isinstance(inner, dict):
+            for key in FOREIGN_PRESET_SETTINGS_KEYS:
+                if key in inner:
+                    del inner[key]
+                    stripped.append(f"preset_data.project_defaults.settings.{key}")
+    return cleaned, stripped
+
+
+def treatment_cast_names(
+    treatment: dict[str, Any] | None,
+    db_character_names: Iterable[str] | None,
+) -> set[str]:
+    """Character names that belong to the ACTIVE treatment canon.
+
+    A DB character counts as canon only if its name also appears in the
+    active treatment payload (relationship matrix, story bible, act text).
+    Names seeded into the characters table from a preset but absent from
+    the active treatment are legacy contamination, not canon.
+    """
+    if not treatment or not db_character_names:
+        return set()
+    try:
+        haystack = json.dumps(treatment, ensure_ascii=False).lower()
+    except (TypeError, ValueError):
+        return set()
+    canon: set[str] = set()
+    for name in db_character_names:
+        clean = str(name or "").strip()
+        if clean and clean.lower() in haystack:
+            canon.add(clean)
+    return canon
+
+
+def quarantine_unmapped_props(
+    props: Any,
+    registry: set[str],
+) -> tuple[list[Any], list[dict[str, Any]]]:
+    """Split bible props into (kept, quarantined) by owner-in-registry.
+
+    A prop whose owner_character/owner is not in the active cast registry
+    references a legacy/foreign canon and is quarantined with a reason —
+    it is never silently shipped in an active export.
+    """
+    if not isinstance(props, list):
+        return [], []
+    registry_lower = {n.lower() for n in registry}
+    kept: list[Any] = []
+    quarantined: list[dict[str, Any]] = []
+    for prop in props:
+        if not isinstance(prop, dict):
+            kept.append(prop)
+            continue
+        owner = str(prop.get("owner_character") or prop.get("owner") or "").strip()
+        if owner and owner.lower() not in registry_lower:
+            quarantined.append(
+                {
+                    "prop": prop,
+                    "reason": f"owner '{owner}' is not in the active project cast registry",
+                }
+            )
+        else:
+            kept.append(prop)
+    return kept, quarantined
+
+
+def _coerce_int(value: Any) -> int | None:
+    try:
+        if value is None or value == "":
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+_SCENE_REF_RE = re.compile(
+    r"(?:Sc|Scene)\s*(\d{1,4})(?:\s*[-–—]\s*(\d{1,4}))?", re.IGNORECASE
+)
+
+
+def coerce_payoff_scene(entry: dict[str, Any]) -> int | None:
+    """Best-effort payoff scene number for a plant_and_payoff_map entry.
+
+    Prefers explicit numeric fields; falls back to the largest scene
+    number referenced in the payoff text (``Sc197-200`` -> 200), which is
+    the bound that matters for ``target <= total_scenes`` validation.
+    """
+    for key in ("payoff_scene", "target_scene", "payoff_target", "payoff_at_scene"):
+        n = _coerce_int(entry.get(key))
+        if n is not None:
+            return n
+    text = " ".join(
+        str(entry.get(k) or "")
+        for k in ("payoff", "payoff_action", "payoff_window", "window")
+    )
+    found: list[int] = []
+    for m in _SCENE_REF_RE.finditer(text):
+        for g in m.groups():
+            n = _coerce_int(g)
+            if n is not None:
+                found.append(n)
+    return max(found) if found else None
+
+
+def validate_plant_bounds(
+    plant_map: Any,
+    total_scenes: int | None,
+) -> list[dict[str, Any]]:
+    """Every payoff must resolve to a scene inside ``1..total_scenes``."""
+    violations: list[dict[str, Any]] = []
+    if not isinstance(plant_map, list):
+        return violations
+    for idx, entry in enumerate(plant_map):
+        if not isinstance(entry, dict):
+            violations.append({"index": idx, "reason": "entry is not an object"})
+            continue
+        plant = str(entry.get("plant") or "")[:80]
+        target = coerce_payoff_scene(entry)
+        if target is None:
+            violations.append(
+                {"index": idx, "plant": plant, "reason": "payoff scene unparseable"}
+            )
+        elif total_scenes is not None and total_scenes > 0 and not (1 <= target <= total_scenes):
+            violations.append(
+                {
+                    "index": idx,
+                    "plant": plant,
+                    "payoff_scene": target,
+                    "reason": f"payoff scene {target} outside 1..{total_scenes}",
+                }
+            )
+    return violations
+
+
+def active_canon(treatment: dict[str, Any] | None) -> dict[str, Any]:
+    """The single authoritative canon block derived from active treatment."""
+    t = treatment or {}
+    act_bounds: list[dict[str, Any]] = []
+    for act in t.get("acts") or []:
+        if not isinstance(act, dict):
+            continue
+        start = _coerce_int(act.get("start_scene"))
+        end = _coerce_int(act.get("end_scene"))
+        if start is not None and end is not None:
+            act_bounds.append(
+                {
+                    "act_number": _coerce_int(act.get("act_number")),
+                    "start_scene": start,
+                    "end_scene": end,
+                }
+            )
+    return {
+        "structure_type": t.get("structure_type"),
+        "total_scenes": _coerce_int(t.get("total_scenes")),
+        "act_bounds": act_bounds,
+    }
+
+
+def _preset_block(settings: dict[str, Any]) -> dict[str, Any]:
+    pd = settings.get("preset_data")
+    return pd if isinstance(pd, dict) else {}
+
+
+def detect_canon_drift(
+    settings: dict[str, Any] | None,
+    treatment: dict[str, Any] | None,
+    db_character_names: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """All places stored settings disagree with the active treatment canon.
+
+    Each finding: ``{code, severity, detail}`` where severity is
+    ``conflict`` (a second canon is present) or ``warning`` (stale but
+    inert). Pure function — safe for export, UI warning, and tests.
+    """
+    findings: list[dict[str, Any]] = []
+    s = settings or {}
+    canon = active_canon(treatment)
+    pd = _preset_block(s)
+
+    inner_settings: dict[str, Any] = {}
+    proj_defaults = pd.get("project_defaults")
+    if isinstance(proj_defaults, dict) and isinstance(proj_defaults.get("settings"), dict):
+        inner_settings = proj_defaults["settings"]
+
+    foreign = [k for k in FOREIGN_PRESET_SETTINGS_KEYS if k in inner_settings]
+    if foreign:
+        findings.append(
+            {
+                "code": "preset_foreign_blocks",
+                "severity": "conflict",
+                "detail": (
+                    "preset_data.project_defaults.settings carries origin-project "
+                    f"state: {', '.join(foreign)}"
+                ),
+            }
+        )
+
+    inner_treatment = inner_settings.get("treatment")
+    if isinstance(inner_treatment, dict):
+        i_struct = inner_treatment.get("structure_type")
+        i_total = _coerce_int(inner_treatment.get("total_scenes"))
+        if (i_struct is not None and i_struct != canon["structure_type"]) or (
+            i_total is not None and canon["total_scenes"] is not None and i_total != canon["total_scenes"]
+        ):
+            findings.append(
+                {
+                    "code": "preset_treatment_mismatch",
+                    "severity": "conflict",
+                    "detail": (
+                        f"preset inner treatment is {i_struct}/{i_total} scenes but "
+                        f"active treatment is {canon['structure_type']}/{canon['total_scenes']}"
+                    ),
+                }
+            )
+
+    sd = pd.get("storyboard_defaults")
+    if isinstance(sd, dict) and canon["total_scenes"] is not None:
+        sd_total = _coerce_int(sd.get("total_scenes"))
+        if sd_total is not None and sd_total != canon["total_scenes"]:
+            findings.append(
+                {
+                    "code": "storyboard_defaults_mismatch",
+                    "severity": "conflict",
+                    "detail": (
+                        f"preset storyboard_defaults.total_scenes={sd_total} disagrees "
+                        f"with active treatment total_scenes={canon['total_scenes']}"
+                    ),
+                }
+            )
+
+    top_gates = [k for k in TOP_LEVEL_GATE_KEYS if k in s]
+    if top_gates:
+        findings.append(
+            {
+                "code": "top_level_gate_blocks",
+                "severity": "warning",
+                "detail": (
+                    "settings top level carries gate blocks "
+                    f"({', '.join(top_gates)}); exports strip them so only the "
+                    "active treatment canon ships"
+                ),
+            }
+        )
+
+    # Bible props owned by characters outside the active treatment cast.
+    registry = treatment_cast_names(treatment, db_character_names)
+    bb = pd.get("bible_blueprint")
+    wr = bb.get("world_rules") if isinstance(bb, dict) else None
+    props = wr.get("props") if isinstance(wr, dict) else None
+    _, quarantined = quarantine_unmapped_props(props, registry)
+    if quarantined:
+        owners = sorted(
+            {
+                str(q["prop"].get("owner_character") or q["prop"].get("owner"))
+                for q in quarantined
+            }
+        )
+        findings.append(
+            {
+                "code": "unmapped_prop_owners",
+                "severity": "conflict",
+                "detail": (
+                    "bible_blueprint props reference owners outside the active "
+                    f"cast registry: {', '.join(owners)}"
+                ),
+            }
+        )
+
+    # DB characters with no presence in the active treatment are legacy
+    # contamination (e.g. seeded from a preset's origin cast). Flagged,
+    # never silently presented as active canon; rows are not deleted.
+    if treatment and db_character_names:
+        unmapped = [
+            str(n).strip()
+            for n in db_character_names
+            if str(n or "").strip() and str(n).strip() not in registry
+        ]
+        if unmapped:
+            findings.append(
+                {
+                    "code": "unmapped_db_characters",
+                    "severity": "conflict",
+                    "detail": (
+                        "characters table carries names absent from the active "
+                        f"treatment canon: {', '.join(sorted(unmapped)[:12])}"
+                    ),
+                }
+            )
+
+    for v in validate_plant_bounds(
+        (treatment or {}).get("plant_and_payoff_map"), canon["total_scenes"]
+    ):
+        findings.append(
+            {
+                "code": "plant_payoff_out_of_bounds",
+                "severity": "warning",
+                "detail": v["reason"],
+            }
+        )
+
+    return findings
+
+
+def _sanitize_preset_block_inplace(
+    settings: dict[str, Any],
+    canon: dict[str, Any],
+    registry: set[str],
+    audit: dict[str, Any],
+) -> None:
+    """Sanitize ``settings['preset_data']`` in place, recording audit data."""
+    pd = settings.get("preset_data")
+    if not isinstance(pd, dict):
+        return
+    template_clone = bool(settings.get("preset_template_clone"))
+    cleaned, stripped = sanitize_preset_data(pd, template_clone=template_clone)
+    # sanitize_preset_data deep-copies; write the cleaned copy back so the
+    # caller's dict (export copy or stored settings) is the sanitized one.
+    settings["preset_data"] = cleaned
+    audit["stripped_preset_keys"].extend(stripped)
+
+    sd = cleaned.get("storyboard_defaults")
+    if isinstance(sd, dict) and canon["total_scenes"] is not None:
+        before = sd.get("total_scenes")
+        if before != canon["total_scenes"]:
+            sd["total_scenes"] = canon["total_scenes"]
+            audit["reconciled"]["storyboard_defaults.total_scenes"] = {
+                "from": before,
+                "to": canon["total_scenes"],
+            }
+
+    bb = cleaned.get("bible_blueprint")
+    wr = bb.get("world_rules") if isinstance(bb, dict) else None
+    # Empty registry = cast names not loaded; judging owners then would
+    # quarantine every prop. Skip quarantine until a registry exists.
+    if registry and isinstance(wr, dict) and isinstance(wr.get("props"), list):
+        kept, quarantined = quarantine_unmapped_props(wr["props"], registry)
+        if quarantined:
+            wr["props"] = kept
+            wr["_quarantined_props"] = quarantined
+            audit["quarantined_props"].extend(quarantined)
+
+
+def sanitize_settings_for_export(
+    settings: dict[str, Any] | None,
+    treatment: dict[str, Any] | None,
+    db_character_names: Iterable[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Export-safe settings view: one canon (the active treatment).
+
+    Deep-copies settings, sanitizes the embedded preset copy, reconciles
+    storyboard defaults, quarantines unmapped props, strips top-level
+    gate blocks, and stamps the authoritative ``canon`` block. Stored DB
+    settings are never mutated by this function.
+    """
+    out = copy.deepcopy(settings or {})
+    audit: dict[str, Any] = {
+        "stripped_preset_keys": [],
+        "stripped_top_level_keys": [],
+        "quarantined_props": [],
+        "reconciled": {},
+    }
+    canon = active_canon(treatment)
+    registry = treatment_cast_names(treatment, db_character_names)
+    _sanitize_preset_block_inplace(out, canon, registry, audit)
+    for key in TOP_LEVEL_GATE_KEYS:
+        if key in out:
+            del out[key]
+            audit["stripped_top_level_keys"].append(key)
+    out["canon"] = canon
+    return out, audit
+
+
+def apply_canon_sanitization(
+    settings: dict[str, Any],
+    treatment: dict[str, Any] | None,
+    db_character_names: Iterable[str] | None = None,
+    *,
+    include_top_level_gates: bool = False,
+) -> dict[str, Any]:
+    """Mutate stored project settings to the active treatment canon.
+
+    Used at treatment save (preset copy + storyboard reconciliation) and
+    by the explicit sanitize endpoint (additionally strips top-level gate
+    blocks when ``include_top_level_gates=True``). Returns the audit dict.
+    """
+    audit: dict[str, Any] = {
+        "stripped_preset_keys": [],
+        "stripped_top_level_keys": [],
+        "quarantined_props": [],
+        "reconciled": {},
+    }
+    canon = active_canon(treatment)
+    registry = treatment_cast_names(treatment, db_character_names)
+    _sanitize_preset_block_inplace(settings, canon, registry, audit)
+    if include_top_level_gates:
+        for key in TOP_LEVEL_GATE_KEYS:
+            if key in settings:
+                del settings[key]
+                audit["stripped_top_level_keys"].append(key)
+    settings["canon"] = canon
+    return audit
+
+
+# ---------------------------------------------------------------------------
+# Beat-sheet guardrails (post-generation audit, non-blocking)
+# ---------------------------------------------------------------------------
+
+_TOKEN_RE = re.compile(r"[a-z0-9']+")
+_REPETITION_THRESHOLD = 0.8
+
+
+def _beat_text(beat: dict[str, Any]) -> str:
+    parts = [
+        str(beat.get("narrative_goal") or ""),
+        str(beat.get("decision_or_reversal") or ""),
+        str(beat.get("goal") or ""),
+    ]
+    refs = beat.get("payoff_references") or beat.get("plant_phrases") or []
+    if isinstance(refs, list):
+        parts.extend(str(r) for r in refs)
+    return " ".join(parts)
+
+
+def _token_set(text: str) -> set[str]:
+    return set(_TOKEN_RE.findall(text.lower()))
+
+
+def detect_repetitive_beats(
+    beats: Iterable[dict[str, Any]],
+    *,
+    threshold: float = _REPETITION_THRESHOLD,
+    max_pairs: int = 20,
+) -> dict[str, Any]:
+    """Flag near-duplicate beat chains (one-way ratchet / anti-loop audit).
+
+    Deterministic Jaccard similarity over normalized tokens of
+    narrative_goal + decision_or_reversal (+ payoff references). Pairs at
+    or above ``threshold`` are reported across acts AND within an act;
+    this is an audit signal for regeneration review, never a hard fail.
+    """
+    items: list[dict[str, Any]] = []
+    for beat in beats or []:
+        if not isinstance(beat, dict):
+            continue
+        number = _coerce_int(beat.get("scene_number"))
+        if number is None:
+            continue
+        tokens = _token_set(_beat_text(beat))
+        if len(tokens) >= 4:
+            items.append(
+                {
+                    "scene_number": number,
+                    "act_number": _coerce_int(beat.get("act_number")),
+                    "tokens": tokens,
+                }
+            )
+    pairs: list[dict[str, Any]] = []
+    for i in range(len(items)):
+        for j in range(i + 1, len(items)):
+            a, b = items[i]["tokens"], items[j]["tokens"]
+            union = a | b
+            if not union:
+                continue
+            sim = len(a & b) / len(union)
+            if sim >= threshold:
+                pairs.append(
+                    {
+                        "scene_a": items[i]["scene_number"],
+                        "scene_b": items[j]["scene_number"],
+                        "act_a": items[i]["act_number"],
+                        "act_b": items[j]["act_number"],
+                        "cross_act": items[i]["act_number"] != items[j]["act_number"],
+                        "similarity": round(sim, 3),
+                    }
+                )
+                if len(pairs) >= max_pairs:
+                    return {"pairs": pairs, "count": len(pairs), "truncated": True}
+    pairs.sort(key=lambda p: (-p["similarity"], p["scene_a"], p["scene_b"]))
+    return {"pairs": pairs[:max_pairs], "count": len(pairs), "truncated": False}
+
+
+def duration_sanity_report(
+    scenes: Iterable[Any],
+    treatment: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Total estimated runtime vs declared format (non-blocking warning).
+
+    Scene rows may be dicts or ORM-like objects with ``duration_target``.
+    """
+    total_seconds = 0.0
+    count = 0
+    for sc in scenes or []:
+        raw = sc.get("duration_target") if isinstance(sc, dict) else getattr(sc, "duration_target", None)
+        try:
+            value = float(raw or 0)
+        except (TypeError, ValueError):
+            value = 0.0
+        if value > 0:
+            total_seconds += value
+            count += 1
+    total_minutes = round(total_seconds / 60.0, 1)
+    mode = str((treatment or {}).get("duration_mode") or "").lower()
+    warnings: list[str] = []
+    if mode == "feature" and count:
+        if not (70.0 <= total_minutes <= 180.0):
+            warnings.append(
+                f"feature duration_mode but scenes total {total_minutes} min "
+                "(theatrical feature target 70-180 min)"
+            )
+    elif mode in ("series", "limited_series", "limited series") and count:
+        warnings.append(
+            f"series-format project totals {total_minutes} min across {count} scenes; "
+            "verify per-episode pacing at the act level"
+        )
+    return {
+        "scene_count_with_duration": count,
+        "total_seconds": round(total_seconds, 1),
+        "total_minutes": total_minutes,
+        "duration_mode": mode or None,
+        "warnings": warnings,
+    }
+
+
+def cast_mismatch_report(
+    scenes: Iterable[Any],
+    db_character_names: Iterable[str] | None,
+) -> dict[str, Any]:
+    """Stage 2 cast-lock audit: speakers outside the project registry.
+
+    A speaker counts as mapped only on an exact case-insensitive registry
+    match (parse-time alias resolution already canonicalized legitimate
+    aliases). Parse-quarantined names in ``unmapped_speakers`` metadata
+    always count as mismatches. Empty/ensemble speakers are non-verbal
+    scenes, never mismatches.
+    """
+    registry = {
+        str(n).strip().lower()
+        for n in (db_character_names or [])
+        if str(n or "").strip()
+    }
+    unknown: set[str] = set()
+    unmapped_scenes: list[int] = []
+    quarantined: set[str] = set()
+    for sc in scenes or []:
+        if isinstance(sc, dict):
+            number = _coerce_int(sc.get("scene_number"))
+            speaker = str(sc.get("speaking_character") or "").strip()
+            meta = sc.get("scene_metadata") if isinstance(sc.get("scene_metadata"), dict) else {}
+            meta_unmapped = list(sc.get("unmapped_speakers") or meta.get("unmapped_speakers") or [])
+            if not speaker:
+                speaker = str(meta.get("speaking_character") or "").strip()
+        else:
+            number = _coerce_int(getattr(sc, "scene_number", None))
+            meta = getattr(sc, "scene_metadata", None)
+            meta = meta if isinstance(meta, dict) else {}
+            speaker = str(meta.get("speaking_character") or "").strip()
+            meta_unmapped = list(meta.get("unmapped_speakers") or [])
+        for u in meta_unmapped:
+            if str(u).strip():
+                quarantined.add(str(u).strip())
+        bad = bool(quarantined & {str(u).strip() for u in meta_unmapped if str(u).strip()})
+        if speaker and speaker.lower() not in {
+            "none", "ensemble", "ensemble / non-verbal", "narrator",
+        } and speaker.lower() not in registry:
+            unknown.add(speaker)
+            bad = True
+        if bad and number is not None:
+            unmapped_scenes.append(number)
+    return {
+        "registry_size": len(registry),
+        "unknown_speakers": sorted(unknown),
+        "quarantined_speakers": sorted(quarantined),
+        "unmapped_scenes": sorted(set(unmapped_scenes)),
+    }
+
+
+def _scene_to_beat_item(scene: Any) -> dict[str, Any]:
+    if isinstance(scene, dict):
+        return {
+            "scene_number": _coerce_int(scene.get("scene_number")),
+            "act_number": _coerce_int(scene.get("act_number")),
+            "narrative_goal": str(scene.get("narrative_goal") or ""),
+            "decision_or_reversal": str(scene.get("decision_or_reversal") or ""),
+        }
+    return {
+        "scene_number": _coerce_int(getattr(scene, "scene_number", None)),
+        "act_number": _coerce_int(getattr(scene, "act_number", None)),
+        "narrative_goal": str(getattr(scene, "narrative_goal", "") or ""),
+        "decision_or_reversal": str(getattr(scene, "decision_or_reversal", "") or ""),
+    }
+
+
+def generation_audit(
+    settings: dict[str, Any] | None,
+    treatment: dict[str, Any] | None,
+    scenes: Iterable[Any] = (),
+    db_character_names: Iterable[str] | None = None,
+) -> dict[str, Any]:
+    """Post-generation Blueprint v6.1 guardrail audit (non-blocking).
+
+    Combines canon drift, plant/payoff bounds, cross-act beat repetition,
+    and duration sanity into one payload attached to generation responses
+    and exports. Repetition is measured over the planned beat sheet when
+    present (the plan of record), falling back to generated scene goals.
+    Flagging only: callers log/surface it; generation is never blocked.
+    """
+    canon = active_canon(treatment)
+    scene_list = list(scenes or [])
+    beat_items = [
+        b
+        for b in ((treatment or {}).get("scene_beat_sheet") or [])
+        if isinstance(b, dict)
+    ]
+    if not beat_items:
+        beat_items = [_scene_to_beat_item(s) for s in scene_list]
+    return {
+        "canon": canon,
+        "canon_drift": detect_canon_drift(settings, treatment, db_character_names),
+        "plant_violations": validate_plant_bounds(
+            (treatment or {}).get("plant_and_payoff_map"), canon["total_scenes"]
+        ),
+        "repetitive_beats": detect_repetitive_beats(beat_items),
+        "duration": duration_sanity_report(scene_list, treatment),
+        "cast_mismatch": cast_mismatch_report(scene_list, db_character_names),
+    }
+
+
+
+

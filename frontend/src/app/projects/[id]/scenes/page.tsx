@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import Link from "next/link";
 import AppShell from "@/components/layout/AppShell";
 import ActFilterBar, { ActFilterType } from "@/components/scenes/ActFilterBar";
+import CanonDriftBanner from "@/components/scenes/CanonDriftBanner";
 import SceneCard from "@/components/scenes/SceneCard";
 import SceneDetailDrawer from "@/components/scenes/SceneDetailDrawer";
 import FullMovieExportWidget from "@/components/studio/FullMovieExportWidget";
@@ -712,6 +713,9 @@ export default function ScenesStoryboardPage() {
             ))}
           </div>
         </div>
+
+        {/* Canon & Preset Drift warning — before generation/export (v6.1) */}
+        <CanonDriftBanner projectId={projectId} />
 
         {/* =========================================================================
          * Act Filter Bar & Blueprint Generation

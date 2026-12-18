@@ -246,7 +246,7 @@ async def _cross_project_character_names(
 
 
 class CharacterGenerateCastRequest(BaseModel):
-    replace_existing: bool = Field(default=True, description="Whether to replace existing characters")
+    replace_existing: bool = Field(default=False, description="Whether to replace existing characters (explicit opt-in; existing cast is locked by default)")
     preferred_count: int | None = Field(default=None, ge=5, le=8, description="Preferred cast count between 5 and 8")
     additional_notes: str | None = Field(default=None, description="Optional extra directives for Polya AI Screenwriter")
     llm_config: CharacterLlmConfigOverride | None = Field(default=None, description="50-Scene provider card config override")

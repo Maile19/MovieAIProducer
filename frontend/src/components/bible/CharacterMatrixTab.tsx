@@ -602,6 +602,8 @@ export default function CharacterMatrixTab({
 
   // Polya AI Screenwriter Generation States
   const [generateCastModalOpen, setGenerateCastModalOpen] = useState(false);
+  const [confirmReplaceCast, setConfirmReplaceCast] = useState(false);
+  const [isRehydratingStates, setIsRehydratingStates] = useState(false);
   const [addOneModalOpen, setAddOneModalOpen] = useState(false);
   const [regenModalOpen, setRegenModalOpen] = useState(false);
   const [isGeneratingCast, setIsGeneratingCast] = useState(false);
@@ -634,13 +636,17 @@ export default function CharacterMatrixTab({
   const [isSavingPrompt, setIsSavingPrompt] = useState(false);
 
   const handleGenerateCast = async () => {
+    // Stage 2 cast lock: replacing an existing registry requires the
+    // modal's explicit confirmation checkbox; empty registries never
+    // send replace_existing.
+    if (characters.length > 0 && !confirmReplaceCast) return;
     try {
       setIsGeneratingCast(true);
       setPolyaLoadingText("Polya AI (Screenwriter) sedang merancang ensemble 5–8 karakter lengkap...");
       await api.bible.generateCast(projectId, {
         preferred_count: preferredCastCount || undefined,
         additional_notes: castAdditionalNotes.trim() || undefined,
-        replace_existing: true,
+        replace_existing: characters.length > 0 && confirmReplaceCast,
         // Same active provider config as the 50-Scene page (localStorage).
         llm_config: toRequestPayload(loadLlmConfig()),
       });
@@ -653,6 +659,19 @@ export default function CharacterMatrixTab({
     } finally {
       setIsGeneratingCast(false);
       setPolyaLoadingText(null);
+    }
+  };
+
+  const handleRehydrateStates = async () => {
+    if (!selectedChar?.id) return;
+    setIsRehydratingStates(true);
+    try {
+      await api.characterBank.rehydrateStates(projectId, selectedChar.id);
+      await onRefresh();
+    } catch (err: any) {
+      alert(err?.message || "Gagal rehydrate states dari bank.");
+    } finally {
+      setIsRehydratingStates(false);
     }
   };
 
@@ -3101,7 +3120,7 @@ export default function CharacterMatrixTab({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={() => setGenerateCastModalOpen(true)}
+              onClick={() => { setConfirmReplaceCast(false); setGenerateCastModalOpen(true); }}
               disabled={isBatchGenerating}
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-canvas font-mono font-bold text-xs transition-colors shadow-sm"
               title="Generate ensemble cast (5–8 karakter) via Polya AI Screenwriter"
@@ -3264,7 +3283,7 @@ export default function CharacterMatrixTab({
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
             <button
               type="button"
-              onClick={() => setGenerateCastModalOpen(true)}
+              onClick={() => { setConfirmReplaceCast(false); setGenerateCastModalOpen(true); }}
               className="px-5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-canvas font-bold font-mono text-xs flex items-center gap-2 transition-all shadow-md hover:scale-[1.02]"
             >
               <Sparkles className="w-4 h-4" />
@@ -3949,6 +3968,18 @@ export default function CharacterMatrixTab({
               Tracks continuous costume weathering, physical wear/injuries, and psychological anchors across 50 scenes. Inherits Upstream Visual Style, Project Synopsis, DNA Seed Lock, and Master Card 1&ndash;3 Anchors.
             </p>
           </div>
+
+          {selectedChar?.imported_from_bank_id && (selectedChar.states?.length ?? 0) === 0 && (
+            <button
+              type="button"
+              onClick={handleRehydrateStates}
+              disabled={isRehydratingStates}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-500/15 border border-indigo-400/40 text-indigo-300 hover:text-indigo-200 text-xs font-mono transition-colors disabled:opacity-50"
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>{isRehydratingStates ? "Rehydrating…" : "Rehydrate states from bank"}</span>
+            </button>
+          )}
 
           {!isLocked && (
             <button
@@ -5643,6 +5674,15 @@ export default function CharacterMatrixTab({
                 <span>
                   <strong>Perhatian:</strong> Proyek sudah memiliki {characters.length} karakter. Menjalankan Generate Cast akan menggantikan cast yang ada dengan ensemble baru.
                 </span>
+                <label className="flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={confirmReplaceCast}
+                    onChange={(e) => setConfirmReplaceCast(e.target.checked)}
+                    className="accent-amber-400"
+                  />
+                  <span>Saya yakin: ganti seluruh cast yang ada ({characters.length} karakter) dengan ensemble baru.</span>
+                </label>
               </div>
             )}
 
@@ -5685,7 +5725,7 @@ export default function CharacterMatrixTab({
               <button
                 type="button"
                 onClick={handleGenerateCast}
-                disabled={isGeneratingCast}
+                disabled={isGeneratingCast || (characters.length > 0 && !confirmReplaceCast)}
                 className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-canvas font-bold text-xs flex items-center gap-2 shadow-lg transition disabled:opacity-50"
               >
                 {isGeneratingCast ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}

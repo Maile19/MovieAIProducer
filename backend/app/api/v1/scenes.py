@@ -38,6 +38,10 @@ from backend.app.services.scene_batch_orchestrator import (
     stamp_shot_cast_bindings_async,
 )
 from backend.app.core.media_cleanup import safe_delete_old_media_file_async
+from backend.app.domain.canon_sanitizer import (
+    apply_canon_sanitization,
+    generation_audit,
+)
 from backend.app.domain.blueprint_presets import (
     BlueprintRuntimeContract,
     list_master_blueprint_presets,
@@ -735,6 +739,7 @@ class BlueprintTreatmentRequest(BaseModel):
         default=None,
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
+    allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
 
 
     @field_validator("duration_mode", mode="before")
@@ -769,6 +774,7 @@ class BlueprintActGenerateRequest(BaseModel):
         default=None,
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
+    allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
     generation_run_id: str | None = Field(default=None, description="Optional run id (one UUID per browser run); claimed so a second run cannot interleave")
 
 
@@ -804,6 +810,7 @@ class BlueprintBatchWriteRequest(BaseModel):
         default=None,
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
+    allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
 
 
     @field_validator("duration_mode", mode="before")
@@ -835,6 +842,7 @@ class BlueprintGenerateRangeRequest(BaseModel):
         default=None,
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
+    allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
     batch_size: int | None = Field(default=None, description="Optional client batch hint; validated 1..15")
     generation_run_id: str | None = Field(default=None, description="Optional Auto-Run id (one UUID per multi-batch run); held across batches until released/expired")
 
@@ -1266,6 +1274,100 @@ async def _load_cast_with_states(
     return chars_data, characters_list, states_by_char
 
 
+def _require_cast_registry(chars: Any, allow_cast_generation: bool) -> None:
+    """Stage 2 check-first rule: scene/treatment generation requires a
+    non-empty cast registry unless the caller explicitly opts in with
+    ``allow_cast_generation=true``. Raises 409 CAST_REGISTRY_EMPTY."""
+    if chars or allow_cast_generation:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "error": "CAST_REGISTRY_EMPTY",
+            "code": "CAST_REGISTRY_EMPTY",
+            "message": (
+                "Project has no registered characters. Create/generate the "
+                "cast first (Bible > Characters), or explicitly retry with "
+                "allow_cast_generation=true to generate story-first."
+            ),
+        },
+    )
+
+
+def _treatment_cast_audit(treatment: dict[str, Any] | None, registry_names: list[str]) -> dict[str, Any]:
+    """Flag-only diff of treatment-declared cast vs the registry.
+
+    Guardrail: stale treatment prose is NEVER auto-patched here — unknown
+    names are recorded for clean regeneration after the cast lock.
+    """
+    t = treatment or {}
+    registry = [str(n).strip() for n in (registry_names or []) if str(n or "").strip()]
+    reg_low = {n.lower() for n in registry}
+    declared: set[str] = set()
+    unknown: set[str] = set()
+
+    def _declared_from_pair(pair: Any) -> None:
+        # Pairs use "A-B" but names themselves contain hyphens
+        # ("Elowen Vane-Sojourn-Kaelo Thorne-Sun"): naive splitting would
+        # shred real names. Match registry names first (longest spans),
+        # then treat only the unmatched remainder as declared unknowns.
+        text = str(pair or "")
+        low = text.lower()
+        spans: list[tuple[int, int]] = []
+        for name in sorted(registry, key=len, reverse=True):
+            start = 0
+            while True:
+                idx = low.find(name.lower(), start)
+                if idx < 0:
+                    break
+                end = idx + len(name)
+                if any(not (end <= s or idx >= e) for s, e in spans):
+                    start = idx + 1
+                    continue
+                spans.append((idx, end))
+                declared.add(name)
+                start = end
+        masked = list(text)
+        for s, e in spans:
+            for i in range(s, e):
+                masked[i] = " "
+        for part in "".join(masked).replace("–", "-").replace("—", "-").split("-"):
+            part = part.strip()
+            if part:
+                unknown.add(part)
+
+    for row in t.get("relationship_matrix") or []:
+        if isinstance(row, dict):
+            _declared_from_pair(row.get("pair"))
+    for key in ("protagonist", "main_character", "lead_character"):
+        v = t.get(key)
+        if isinstance(v, str) and v.strip():
+            declared.add(v.strip())
+    unknown.update(n for n in declared if n.lower() not in reg_low)
+    unknown = {n for n in unknown if n.lower() not in reg_low}
+    in_matrix_low = {n.lower() for n in declared}
+    unused = sorted(n for n in registry if n.lower() not in in_matrix_low)
+    return {
+        "unknown_names": sorted(unknown),
+        "registry_names_not_in_matrix": unused,
+        "registry_size": len(registry),
+    }
+
+
+def _stamp_treatment_cast_audit(settings: dict[str, Any], registry_names: list[str]) -> None:
+    treatment = settings.get("treatment") if isinstance(settings, dict) else None
+    if not isinstance(treatment, dict):
+        return
+    audit = _treatment_cast_audit(treatment, registry_names)
+    treatment["cast_audit"] = audit
+    if audit["unknown_names"]:
+        logger.warning(
+            "treatment_cast_audit_unknown unknown=%s registry_size=%s (flagged for clean regeneration; prose not patched)",
+            audit["unknown_names"],
+            audit["registry_size"],
+        )
+
+
 def _resolve_cold_open_config(
     project_settings: dict[str, Any] | None,
     structure_type: str,
@@ -1669,6 +1771,7 @@ async def _generate_blueprint_treatment_impl(
     project = await _resolve_project(project_id, session)
 
     chars_data, characters_list, states_by_char = await _load_cast_with_states(project.id, session)
+    _require_cast_registry(characters_list, payload.allow_cast_generation)
     for char_obj in characters_list:
         setattr(char_obj, "_prefetched_states", states_by_char.get(char_obj.id, []))
 
@@ -1789,6 +1892,17 @@ async def _generate_blueprint_treatment_impl(
     if "act_summaries" not in project.settings["treatment"]:
         project.settings["treatment"]["act_summaries"] = {}
 
+    # Canon isolation: reconcile the embedded preset copy to the active
+    # treatment so a foreign preset treatment/gates block never outlives
+    # a treatment save next to the new canon.
+    apply_canon_sanitization(
+        project.settings,
+        project.settings.get("treatment"),
+        [c.name for c in characters_list if getattr(c, "name", None)],
+    )
+    _stamp_treatment_cast_audit(project.settings, [c.name for c in characters_list if getattr(c, "name", None)])
+    flag_modified(project, "settings")
+
     if contract is not None:
         project.settings["blueprint_contract"] = contract.model_dump(mode="json")
         project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
@@ -1822,10 +1936,24 @@ async def _generate_blueprint_treatment_impl(
         await session.execute(delete(SceneModel).where(SceneModel.project_id == project.id))
     await session.commit()
 
+    _guardrail = generation_audit(
+        project.settings,
+        treatment,
+        (),
+        [c.name for c in characters_list if getattr(c, "name", None)],
+    )
+    if _guardrail["plant_violations"] or _guardrail["repetitive_beats"]["pairs"]:
+        logger.warning(
+            "treatment_guardrail_audit project=%s plant_violations=%s repetitive_pairs=%s",
+            project_id,
+            len(_guardrail["plant_violations"]),
+            _guardrail["repetitive_beats"]["count"],
+        )
     return {
         "data": treatment,
         "blueprint_contract": project.settings.get("blueprint_contract"),
         "rag_telemetry": treatment.get("rag_telemetry", []),
+        "guardrail_audit": _guardrail,
     }
 
 
@@ -1969,6 +2097,8 @@ async def _generate_blueprint_act_impl(
                 f"defines acts 1..{_num_acts} ({structure_type})."
             ),
         )
+    # Cast lock after request-shape validation (422s win over 409).
+    _require_cast_registry(chars_data, payload.allow_cast_generation)
     cold_open_cfg = (
         contract.screenwriter_config.cold_open.model_dump(mode="json")
         if contract is not None
@@ -2028,6 +2158,13 @@ async def _generate_blueprint_act_impl(
         project.settings["treatment"]["total_scenes"] = (
             getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
         ) or payload.total_scenes
+        # Canon isolation: reconcile embedded preset copy to active treatment.
+        apply_canon_sanitization(
+            project.settings,
+            project.settings.get("treatment"),
+            [str(c.get("name") or "") for c in chars_data if str(c.get("name") or "").strip()],
+        )
+        _stamp_treatment_cast_audit(project.settings, [str(c.get("name") or "") for c in chars_data if str(c.get("name") or "").strip()])
         if contract is not None:
             project.settings["blueprint_contract"] = contract.model_dump(mode="json")
             project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
@@ -2405,6 +2542,21 @@ async def _generate_blueprint_act_impl(
     count_stmt = select(func.count(SceneModel.id)).where(SceneModel.project_id == project.id)
     total_saved = (await session.execute(count_stmt)).scalar() or 0
 
+    _guardrail = generation_audit(
+        project.settings,
+        project.settings.get("treatment") if isinstance(project.settings, dict) else None,
+        created_scenes,
+        [str(c.get("name") or "") for c in chars_data if str(c.get("name") or "").strip()],
+    )
+    if _guardrail["repetitive_beats"]["pairs"] or _guardrail["duration"]["warnings"]:
+        logger.warning(
+            "act_guardrail_audit project=%s act=%s repetitive_pairs=%s duration_warnings=%s",
+            project_id,
+            payload.act_number,
+            _guardrail["repetitive_beats"]["count"],
+            _guardrail["duration"]["warnings"],
+        )
+
     return {
         "data": {
             "act_number": payload.act_number,
@@ -2428,6 +2580,7 @@ async def _generate_blueprint_act_impl(
             "generator_type": "polya_dual_agent_screenwriter_director",
             "rag_telemetry": combined_rag_telemetry,
             "beat_sheet_source": act_result.get("beat_sheet_source"),
+            "guardrail_audit": _guardrail,
             "dramatic_integrity_overall": (act_result.get("dramatic_integrity") or {}).get("overall_score"),
             "prompt_diagnostics": act_result.get("prompt_diagnostics") or [],
             "linter_summary": {
@@ -2697,6 +2850,7 @@ async def _batch_write_blueprint_impl(
         preset_id=payload.preset_id,
         user_overrides=payload.user_overrides,
         llm_config=payload.llm_config,
+        allow_cast_generation=payload.allow_cast_generation,
     )
     treatment_resp = await generate_blueprint_treatment(project_id, treatment_req, current_user, session)
     treatment_data = treatment_resp["data"]
@@ -2720,6 +2874,7 @@ async def _batch_write_blueprint_impl(
             preset_id=payload.preset_id,
             user_overrides=payload.user_overrides,
             llm_config=payload.llm_config,
+            allow_cast_generation=payload.allow_cast_generation,
             enforce_signoffs=False,
         )
         act_resp = await generate_blueprint_act(project_id, act_req, current_user, session)
@@ -2974,6 +3129,7 @@ async def _generate_blueprint_range_impl(
     project = await _resolve_project(project_id, session)
     now = datetime.now(timezone.utc)
     chars_data, _, _ = await _load_cast_with_states(project.id, session)
+    _require_cast_registry(chars_data, payload.allow_cast_generation)
 
     bible_stmt = (
         select(MasterProductionBibleModel)
@@ -3163,6 +3319,13 @@ async def _generate_blueprint_range_impl(
         project.settings["treatment"]["total_scenes"] = (
             getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
         ) or payload.total_scenes
+        # Canon isolation: reconcile embedded preset copy to active treatment.
+        apply_canon_sanitization(
+            project.settings,
+            project.settings.get("treatment"),
+            [str(c.get("name") or "") for c in chars_data if str(c.get("name") or "").strip()],
+        )
+        _stamp_treatment_cast_audit(project.settings, [str(c.get("name") or "") for c in chars_data if str(c.get("name") or "").strip()])
         if contract is not None:
             project.settings["blueprint_contract"] = contract.model_dump(mode="json")
             project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
@@ -3473,6 +3636,21 @@ async def _generate_blueprint_range_impl(
     model_provenance = range_result.get("model_provenance") or dict(
         getattr(writer, "last_call_provenance", {}) or {}
     )
+    _guardrail = generation_audit(
+        project.settings,
+        project.settings.get("treatment") if isinstance(project.settings, dict) else None,
+        touched_scenes,
+        [str(c.get("name") or "") for c in chars_data if str(c.get("name") or "").strip()],
+    )
+    if _guardrail["repetitive_beats"]["pairs"] or _guardrail["duration"]["warnings"]:
+        logger.warning(
+            "range_guardrail_audit project=%s scenes=%s-%s repetitive_pairs=%s duration_warnings=%s",
+            project_id,
+            payload.start_scene,
+            payload.end_scene,
+            _guardrail["repetitive_beats"]["count"],
+            _guardrail["duration"]["warnings"],
+        )
     return {
         "data": {
             "start_scene": payload.start_scene,
@@ -3505,6 +3683,7 @@ async def _generate_blueprint_range_impl(
             "generator_type": "polya_dual_agent_screenwriter_director",
             "rag_telemetry": combined_rag_telemetry,
             "beat_sheet_source": range_result.get("beat_sheet_source"),
+            "guardrail_audit": _guardrail,
             "prompt_diagnostics": range_result.get("prompt_diagnostics") or [],
             "diagnostics": range_result.get("diagnostics"),
             "linter_summary": {

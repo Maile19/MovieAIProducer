@@ -15,6 +15,35 @@ export interface User {
   created_at: string;
 }
 
+export interface CanonDriftFinding {
+  code: string;
+  severity: "conflict" | "warning" | string;
+  detail: string;
+}
+
+export interface CanonDriftResponse {
+  project_id: string;
+  canon: {
+    structure_type: string | null;
+    total_scenes: number | null;
+    act_bounds: Array<{ act_number: number | null; start_scene: number; end_scene: number }>;
+  };
+  findings: CanonDriftFinding[];
+  has_conflict: boolean;
+}
+
+export interface SanitizeCanonResponse {
+  project_id: string;
+  canon: CanonDriftResponse["canon"];
+  audit: {
+    stripped_preset_keys: string[];
+    stripped_top_level_keys: string[];
+    quarantined_props: Array<Record<string, unknown>>;
+    reconciled: Record<string, unknown>;
+  };
+  findings_after: CanonDriftFinding[];
+}
+
 export interface PipelineHeaderMetrics {
   current_working_stage: number;
   completed_stages_count: number;
@@ -647,6 +676,8 @@ export interface CharacterBankImportInput {
   copy_state_images: boolean;
   override_name?: string;
   override_role?: string;
+  allow_duplicate_name?: boolean;
+  confirm_near_duplicate?: boolean;
 }
 
 export type CharacterMatrixSlotKey =
@@ -3092,6 +3123,15 @@ export const api = {
     getProjectPackage: async (projectId: string, format: "json" | "markdown" = "json"): Promise<unknown> => {
       return apiRequest(`/projects/${projectId}/export?format=${format}`);
     },
+    getCanonDrift: async (projectId: string): Promise<CanonDriftResponse> => {
+      return apiRequest<CanonDriftResponse>(`/projects/${projectId}/canon-drift`);
+    },
+    sanitizeCanon: async (projectId: string): Promise<SanitizeCanonResponse> => {
+      return apiRequest<SanitizeCanonResponse>(`/projects/${projectId}/sanitize-canon`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
+    },
     getAudioScript: async (
       projectId: string,
       format: "json" | "ssml" | "markdown" = "json"
@@ -3421,6 +3461,15 @@ export const api = {
           body: JSON.stringify(payload),
         }
       );
+    },
+    rehydrateStates: async (
+      projectId: string,
+      characterId: string
+    ): Promise<{ status: string; outcome: string; states_created: number }> => {
+      return apiRequest(`/projects/${projectId}/characters/${characterId}/rehydrate-states`, {
+        method: "POST",
+        body: JSON.stringify({}),
+      });
     },
   },
 };

@@ -693,6 +693,49 @@ def _apply_deterministic_anti_repetition(
     return scenes
 
 
+def normalize_speaker_name(
+    raw: Any, cast_names: list[str] | None
+) -> tuple[str, bool]:
+    """Resolve an LLM-supplied speaker name to the cast registry (Stage 2).
+
+    Conservative alias resolution ONLY: exact match, case-folded exact
+    match, unique token-set equality, or a single-token alias that matches
+    exactly one registry name's first token. No stemming, no prefix or
+    fuzzy matching — near-variant siblings (``Sojourn`` vs ``Sojourner``)
+    are never auto-merged; ambiguous or unknown names return
+    ``(original, False)`` for quarantine by the caller.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        return "", False
+    cast = [str(c).strip() for c in (cast_names or []) if str(c or "").strip()]
+    if not cast:
+        return text, False
+    if text in cast:
+        return text, True
+    folded = {c.casefold(): c for c in cast}
+    hit = folded.get(text.casefold())
+    if hit:
+        return hit, True
+
+    def _tokens(s: str) -> list[str]:
+        return re.findall(r"[a-z0-9]+", s.casefold())
+
+    raw_tokens = _tokens(text)
+    if raw_tokens:
+        raw_set = frozenset(raw_tokens)
+        matches = [c for c in cast if frozenset(_tokens(c)) == raw_set]
+        if len(matches) == 1:
+            return matches[0], True
+        if len(raw_tokens) == 1:
+            firsts = [
+                c for c in cast if _tokens(c) and _tokens(c)[0] == raw_tokens[0]
+            ]
+            if len(firsts) == 1:
+                return firsts[0], True
+    return text, False
+
+
 CHUNK_SCENE_RETRY_MAX = 2
 
 
@@ -703,9 +746,20 @@ def _parse_chunk_scenes(
     chunk_end: int,
     act_number: int,
     fallback_character: str,
+    cast_names: list[str] | None = None,
 ) -> dict[int, dict[str, Any]]:
-    """Parse one LLM chunk response into scenes keyed by scene_number (in-range only)."""
+    """Parse one LLM chunk response into scenes keyed by scene_number (in-range only).
+
+    Stage 2 cast lock: when ``cast_names`` (the project registry) is
+    supplied, speakers are resolved via :func:`normalize_speaker_name`;
+    unknown/ambiguous speakers are quarantined into
+    ``scene_metadata["unmapped_speakers"]`` with an empty resolved
+    speaker — never silently replaced by a fallback lead. Without a
+    registry the legacy fallback behaviour is preserved verbatim.
+    """
     scenes_dict: dict[int, dict[str, Any]] = {}
+    _cast_list = [str(c).strip() for c in (cast_names or []) if str(c or "").strip()]
+    _has_registry = bool(_cast_list)
     if not isinstance(raw_scenes, list):
         return scenes_dict
     for sc in raw_scenes:
@@ -724,7 +778,27 @@ def _parse_chunk_scenes(
                     else []
                 )
                 _dialogue_text = str(sc.get("dialogue", "")).strip()
-                _speaker = str(sc.get("speaking_character", "")).strip() or fallback_character
+                _unmapped_speakers: list[str] = []
+
+                def _resolve_speaker(raw_name: str) -> str:
+                    resolved, registered = normalize_speaker_name(raw_name, _cast_list)
+                    if raw_name and not registered:
+                        _unmapped_speakers.append(raw_name)
+                        return ""
+                    return resolved
+
+                _raw_speaker = str(sc.get("speaking_character", "")).strip()
+                if _has_registry:
+                    _speaker = _resolve_speaker(_raw_speaker)
+                else:
+                    # No registry (engine-direct/story-first): honor the
+                    # scene's own primary_character before the caller's
+                    # fallback — never fabricate a generic lead name.
+                    _speaker = (
+                        _raw_speaker
+                        or str(sc.get("primary_character") or "").strip()
+                        or fallback_character
+                    )
                 # Multi-line dialogue schema: attributed exchanges per scene.
                 # Single-line payloads synthesize a one-element list so every
                 # downstream consumer sees the same shape (backward compatible).
@@ -746,7 +820,8 @@ def _parse_chunk_scenes(
                         else:
                             continue
                         if _txt:
-                            _dialogue_lines.append({"speaker": _spk or _speaker, "line": _txt[:400]})
+                            _line_speaker = _resolve_speaker(_spk) if _has_registry else _spk
+                            _dialogue_lines.append({"speaker": _line_speaker or _speaker, "line": _txt[:400]})
                 _dialogue_lines = _dialogue_lines[:6]
                 if not _dialogue_lines and _dialogue_text:
                     _dialogue_lines = [{"speaker": _speaker, "line": _dialogue_text[:400]}]
@@ -770,6 +845,9 @@ def _parse_chunk_scenes(
                     dialogue_lines=_dialogue_lines,
                     action_lines=_action_lines,
                 )
+                _unmapped_sorted = sorted(set(_unmapped_speakers))
+                if _unmapped_sorted:
+                    _meta["unmapped_speakers"] = _unmapped_sorted
                 scenes_dict[s_num] = {
                     "scene_number": s_num,
                     "slugline": str(sc.get("slugline", "")).strip() or f"SCENE {s_num:03d} - INT. LOCATION - NIGHT",
@@ -782,6 +860,7 @@ def _parse_chunk_scenes(
                     "visual_motif_cue": str(sc.get("visual_motif_cue", "")).strip(),
                     "is_fallback": False,
                     "scene_metadata": _meta,
+                    "unmapped_speakers": _unmapped_sorted,
                     "retention_mechanisms": list(_meta.get("retention_mechanisms") or []),
                 }
         except (ValueError, TypeError):
@@ -846,6 +925,7 @@ def _parse_chunk_scenes_validated(
     chunk_end: int,
     act_number: int,
     fallback_character: str,
+    cast_names: list[str] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
     """Parse a chunk and split scenes into contract-valid vs per-scene errors.
 
@@ -882,6 +962,7 @@ def _parse_chunk_scenes_validated(
         chunk_end=chunk_end,
         act_number=act_number,
         fallback_character=fallback_character,
+        cast_names=cast_names,
     )
     for s_num in list(errors):
         if s_num in valid:
@@ -2016,6 +2097,25 @@ def _record_model_failure(phase: str, model: str, kind: str, detail: str, action
         pass  # telemetry must never break generation
 
 
+class _StreamedResponse:
+    """Minimal response stand-in for streamed completions."""
+
+    def __init__(
+        self,
+        status_code: int,
+        data: dict[str, Any],
+        text: str,
+        headers: dict[str, Any] | None = None,
+    ):
+        self.status_code = status_code
+        self._data = data
+        self.text = text
+        self.headers = headers or {}
+
+    def json(self) -> dict[str, Any]:
+        return self._data
+
+
 # Per-attempt HTTP timeout caps by phase: a hanging member must surface
 # fast enough for fallback rotation to fit inside the batch deadline.
 # Override per phase with POLYA_LLM_TIMEOUT_<PHASE>_S.
@@ -2662,6 +2762,92 @@ class PolyaScreenwriterEngine:
             await asyncio.sleep(wait_for)
         self._check_cancelled(phase, model, deadline)
 
+    async def _post_streaming(
+        self, url, headers, payload, timeout_s, deadline, phase, model
+    ) -> _StreamedResponse:
+        """Stream one chat completion, assembling delta content.
+
+        Returns a response-like object (.status_code/.text/.json()) so the
+        caller's handling matches the buffered path. Emits throttled genlog
+        heartbeats while tokens arrive. Endpoints ignoring stream=true get
+        a plain-JSON fallback parse. Transport errors propagate unchanged.
+        """
+        started = time.monotonic()
+        parts: list[str] = []
+        raw_parts: list[str] = []
+        total_chars = 0
+        finish_reason = None
+        last_emit = 0.0
+        next_mark = 4000
+        request = httpx.Request("POST", url)
+        stream_payload = {**payload, "stream": True}
+        async with httpx.AsyncClient(
+            timeout=httpx.Timeout(timeout_s, connect=10.0)
+        ) as client:
+            async with client.stream(
+                "POST", url, headers=headers, json=stream_payload
+            ) as resp:
+                if resp.status_code != 200:
+                    body = await resp.aread()
+                    return _StreamedResponse(
+                        resp.status_code,
+                        {},
+                        body.decode("utf-8", "replace"),
+                        headers=dict(resp.headers),
+                    )
+                async for line in resp.aiter_lines():
+                    self._check_cancelled(phase, model, deadline)
+                    if time.monotonic() - started > timeout_s:
+                        raise httpx.ReadTimeout(
+                            f"LLM stream exceeded attempt cap {timeout_s:.0f}s",
+                            request=request,
+                        )
+                    raw_parts.append(line)
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        obj = json.loads(data)
+                        choice = (obj.get("choices") or [{}])[0]
+                        delta = choice.get("delta") or {}
+                        content = delta.get("content") or ""
+                        if content:
+                            parts.append(content)
+                            total_chars += len(content)
+                        if choice.get("finish_reason"):
+                            finish_reason = choice["finish_reason"]
+                    except Exception:
+                        continue
+                    now = time.monotonic()
+                    if parts and (now - last_emit >= 2.0 or total_chars >= next_mark):
+                        last_emit = now
+                        while total_chars >= next_mark:
+                            next_mark += 4000
+                        self._genlog(
+                            "stream",
+                            f"LLM {phase} streaming ({model}): {total_chars} karakter diterima…",
+                        )
+        content = "".join(parts)
+        if not content:
+            try:
+                envelope = json.loads("\n".join(raw_parts))
+                choice = (envelope.get("choices") or [{}])[0]
+                content = ((choice.get("message") or {}).get("content") or "")
+                finish_reason = choice.get("finish_reason") or finish_reason
+            except Exception:
+                # Empty/unparseable stream: return an empty-content envelope
+                # so the caller takes the same repair-retry path as a
+                # buffered empty response.
+                content = ""
+        data = {
+            "choices": [
+                {"message": {"content": content}, "finish_reason": finish_reason}
+            ]
+        }
+        return _StreamedResponse(200, data, "")
+
     async def _call_llm(
         self,
         messages: list[dict[str, str]],
@@ -2768,42 +2954,81 @@ class PolyaScreenwriterEngine:
                 if deadline is not None:
                     request_timeout = min(request_timeout, max(0.001, deadline - time.monotonic()))
                 try:
-                    async with httpx.AsyncClient(timeout=request_timeout) as client:
-                        post_task = asyncio.ensure_future(client.post(url, headers=headers, json=payload))
-                        waiters = {post_task}
-                        cancel_waiter = None
+                    if phase == "scene":
+                        _stream_task = asyncio.ensure_future(
+                            self._post_streaming(
+                                url, headers, payload, request_timeout, deadline, phase, active_model
+                            )
+                        )
+                        _waiters = {_stream_task}
+                        _cancel_waiter = None
                         if self.cancel_event is not None:
-                            cancel_waiter = asyncio.ensure_future(self.cancel_event.wait())
-                            waiters.add(cancel_waiter)
+                            _cancel_waiter = asyncio.ensure_future(self.cancel_event.wait())
+                            _waiters.add(_cancel_waiter)
                         try:
-                            done, _pending = await asyncio.wait(
-                                waiters, timeout=request_timeout, return_when=asyncio.FIRST_COMPLETED
+                            _done, _pending = await asyncio.wait(
+                                _waiters, timeout=request_timeout, return_when=asyncio.FIRST_COMPLETED
                             )
                         except asyncio.CancelledError:
-                            post_task.cancel()
+                            _stream_task.cancel()
                             raise
                         finally:
-                            if cancel_waiter is not None:
-                                cancel_waiter.cancel()
-                        if cancel_waiter is not None and cancel_waiter in done and post_task not in done:
-                            post_task.cancel()
+                            if _cancel_waiter is not None:
+                                _cancel_waiter.cancel()
+                        if _cancel_waiter is not None and _cancel_waiter in _done and _stream_task not in _done:
+                            _stream_task.cancel()
                             raise asyncio.CancelledError(
                                 f"LLM generation cancelled (phase={phase}, model={active_model})"
                             )
-                        if post_task not in done:
-                            post_task.cancel()
+                        if _stream_task not in _done:
+                            _stream_task.cancel()
                             if deadline is not None and time.monotonic() >= deadline:
                                 raise TimeoutError(
                                     f"LLM batch deadline exceeded (phase={phase}, model={active_model}): "
                                     f"attempt timeout {request_timeout:.1f}s"
                                 )
-                            # Plain per-attempt timeout: keep the pre-existing
-                            # transport-timeout retry behaviour below.
                             raise httpx.ReadTimeout(
                                 f"LLM call timed out after {request_timeout:.1f}s",
                                 request=httpx.Request("POST", url),
                             )
-                        resp = post_task.result()
+                        resp = _stream_task.result()
+                    else:
+                        async with httpx.AsyncClient(timeout=request_timeout) as client:
+                            post_task = asyncio.ensure_future(client.post(url, headers=headers, json=payload))
+                            waiters = {post_task}
+                            cancel_waiter = None
+                            if self.cancel_event is not None:
+                                cancel_waiter = asyncio.ensure_future(self.cancel_event.wait())
+                                waiters.add(cancel_waiter)
+                            try:
+                                done, _pending = await asyncio.wait(
+                                    waiters, timeout=request_timeout, return_when=asyncio.FIRST_COMPLETED
+                                )
+                            except asyncio.CancelledError:
+                                post_task.cancel()
+                                raise
+                            finally:
+                                if cancel_waiter is not None:
+                                    cancel_waiter.cancel()
+                            if cancel_waiter is not None and cancel_waiter in done and post_task not in done:
+                                post_task.cancel()
+                                raise asyncio.CancelledError(
+                                    f"LLM generation cancelled (phase={phase}, model={active_model})"
+                                )
+                            if post_task not in done:
+                                post_task.cancel()
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    raise TimeoutError(
+                                        f"LLM batch deadline exceeded (phase={phase}, model={active_model}): "
+                                        f"attempt timeout {request_timeout:.1f}s"
+                                    )
+                                # Plain per-attempt timeout: keep the pre-existing
+                                # transport-timeout retry behaviour below.
+                                raise httpx.ReadTimeout(
+                                    f"LLM call timed out after {request_timeout:.1f}s",
+                                    request=httpx.Request("POST", url),
+                                )
+                            resp = post_task.result()
                 except asyncio.CancelledError:
                     raise
                 except TimeoutError:
@@ -3955,7 +4180,11 @@ OUTPUT SCHEMA (STRICT valid JSON only):
 
         entries = list(merged_by_name.values())
         if not entries:
-            return "- Protagonist (Main Lead)\n- Antagonist (Opposing Force)", ["Protagonist", "Antagonist"]
+            # Check-first rule: never fabricate generic leads for an empty
+            # registry. Callers that require a cast guard upstream
+            # (CAST_REGISTRY_EMPTY); story-first flows get an honest empty
+            # register instead of pinned fake protagonists.
+            return "", []
 
         sp_lower = (speaking_character or "").strip().lower()
         if sp_lower:
@@ -5626,6 +5855,7 @@ Return a strictly valid JSON object matching this schema:
         *,
         fallback_character: str,
         deadline: float | None = None,
+        cast_names: list[str] | None = None,
     ) -> dict[str, Any] | None:
         """Bounded targeted rewrite for ONE defective scene (Q2: max 2
         attempts per scene, never whole-act regeneration). Returns the
@@ -5665,6 +5895,7 @@ Return a strictly valid JSON object matching this schema:
                 chunk_end=number,
                 act_number=int(scene.get("act_number") or getattr(beat, "act_number", 1) or 1),
                 fallback_character=fallback_character,
+                cast_names=cast_names,
             )
             if number in validated and number not in errors:
                 return validated[number]
@@ -5816,6 +6047,8 @@ Return a strictly valid JSON object matching this schema:
             act_number=act_number,
             total_acts=num_acts,
         )
+        _lead_name = char_names[0] if char_names else "the protagonist"
+        _second_name = char_names[1] if len(char_names) > 1 else _lead_name
 
         # Intra-act chunking: 18 scenes per chunk to prevent token limits and timeouts
         CHUNK_SIZE = 6
@@ -6156,9 +6389,9 @@ Return valid JSON in this exact structure:
       "retention_mechanisms": ["pattern_interrupt"],
       "plant_phrases": ["literal plant object phrase"],
       "payoff_action": "",
-      "speaking_character": "{char_names[0]}",
+      "speaking_character": "{_lead_name}",
       "dialogue": "{'[SFX: Physical pantomime foley]' if not spoken_allowed else f'First exchange line under {max_words} words'}",
-      "dialogue_lines": [{{"speaker": "{char_names[0]}", "line": "opening line with subtext"}}, {{"speaker": "{char_names[1] if len(char_names) > 1 else 'Second Character'}", "line": "reacting line that changes power or knowledge"}}],
+      "dialogue_lines": [{{"speaker": "{_lead_name}", "line": "opening line with subtext"}}, {{"speaker": "{_second_name}", "line": "reacting line that changes power or knowledge"}}],
       "action_lines": ["staged action beat one", "obstacle intervenes", "counter-move changes the scene"],
       "transition_intent": "J_CUT -1.2s ambient pre-lap",
       "visual_motif_cue": "Recurring prop/motif cue"
@@ -6237,7 +6470,8 @@ Return valid JSON in this exact structure:
                         chunk_start=c_start,
                         chunk_end=c_end,
                         act_number=act_number,
-                        fallback_character=char_names[0],
+                        fallback_character=char_names[0] if char_names else "",
+                        cast_names=char_names or None,
                     )
                     # Only contract-valid scenes merge; an invalid retry
                     # entry can never overwrite a valid earlier scene.
@@ -6342,8 +6576,9 @@ Return valid JSON in this exact structure:
                     if _r_feedback and _r_beat is not None:
                         _fixed = await self._rewrite_one_scene(
                             _sc, _r_beat, _r_feedback,
-                            fallback_character=char_names[0] if char_names else "Protagonist",
+                            fallback_character=char_names[0] if char_names else "",
                             deadline=_act_batch_deadline,
+                            cast_names=char_names or None,
                         )
                         if _fixed is not None:
                             _fixed["scene_beat"] = _r_beat.model_dump(mode="json")
@@ -6364,7 +6599,7 @@ Return valid JSON in this exact structure:
 
         if not act_summary:
             act_summary = (
-                f"Act {act_number} reaches its narrative progression with {char_names[0]} "
+                f"Act {act_number} reaches its narrative progression with {_lead_name} "
                 f"advancing the core dramatic stakes through Scene {end_scene}."
             )
 
@@ -6679,7 +6914,7 @@ Return valid JSON in this exact structure:
                 act_number=chunk_act,
                 total_acts=num_acts,
             )
-            fallback_character = char_names[0] if char_names else "Protagonist"
+            fallback_character = char_names[0] if char_names else ""
 
             cold_open_instruction = ""
             if cold_open_range is not None and not (cold_open_range[1] < c_start or cold_open_range[0] > c_end):
@@ -6911,6 +7146,7 @@ Return valid JSON in this exact structure:
                         chunk_end=c_end,
                         act_number=chunk_act,
                         fallback_character=fallback_character,
+                        cast_names=char_names or None,
                     )
                     _merge_valid_scenes(scenes_dict, _validated)
                     for _num, _err in _attempt_errors.items():
@@ -7025,6 +7261,8 @@ Return valid JSON in this exact structure:
                 f"Scenes {start_scene}-{end_scene} of {total_scenes} total scenes advance the narrative "
                 f"through acts {act_numbers}."
             )
+        from backend.app.domain.dramatic_integrity import evaluate_dramatic_integrity
+
         return {
             "scenes": all_generated_scenes,
             "start_scene": start_scene,
@@ -7049,6 +7287,12 @@ Return valid JSON in this exact structure:
                 _all_beats,
                 act_bounds=bounds,
                 ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+            ),
+            "dramatic_integrity": evaluate_dramatic_integrity(
+                all_generated_scenes,
+                treatment=treatment or {},
+                beats=_range_beats,
+                cast_names=char_names or None,
             ),
             "model_provenance": dict(self.last_call_provenance),
             "diagnostics": {

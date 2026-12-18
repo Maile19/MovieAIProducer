@@ -75,7 +75,7 @@ export default function CharacterBankPage() {
   // Import to Project state inside Detail Modal
   const [userProjects, setUserProjects] = useState<Project[]>([]);
   const [targetProjectId, setTargetProjectId] = useState("");
-  const [stateImportMode, setStateImportMode] = useState<StateImportMode>("dna_only");
+  const [stateImportMode, setStateImportMode] = useState<StateImportMode>("states_text_only");
   const [isImporting, setIsImporting] = useState(false);
   const [actionMsg, setActionMsg] = useState<{ text: string; isError?: boolean } | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -133,7 +133,7 @@ export default function CharacterBankPage() {
     setDetailItem(item);
     setIsEditingMeta(false);
     setActionMsg(null);
-    setStateImportMode("dna_only");
+    setStateImportMode("states_text_only");
     setDetailLoading(true);
     try {
       const res = await api.characterBank.get(item.id);
@@ -190,19 +190,46 @@ export default function CharacterBankPage() {
     if (!detailItem || !targetProjectId) return;
     setIsImporting(true);
     setActionMsg(null);
+    const includeStates = stateImportMode !== "dna_only";
+    const copyStateImages = stateImportMode === "states_full";
+    const basePayload = {
+      bank_character_id: detailItem.id,
+      include_states: includeStates,
+      copy_state_images: copyStateImages,
+    };
     try {
-      const includeStates = stateImportMode !== "dna_only";
-      const copyStateImages = stateImportMode === "states_full";
-      await api.characterBank.importToProject(targetProjectId, {
-        bank_character_id: detailItem.id,
-        include_states: includeStates,
-        copy_state_images: copyStateImages,
-      });
+      await api.characterBank.importToProject(targetProjectId, basePayload);
       const proj = userProjects.find((p) => p.id === targetProjectId);
       setActionMsg({
         text: `Berhasil meng-import '${detailItem.name}' ke '${proj?.title || "Project"}'.`,
       });
     } catch (err: any) {
+      const code = (err as any)?.code;
+      const dupFlag =
+        code === "DUPLICATE_CHARACTER_NAME"
+          ? "allow_duplicate_name"
+          : code === "NEAR_DUPLICATE_CHARACTER"
+            ? "confirm_near_duplicate"
+            : null;
+      if (dupFlag && window.confirm(`${err?.message || "Kemungkinan duplikat terdeteksi."}\n\nLanjutkan import sebagai karakter terpisah?`)) {
+        try {
+          await api.characterBank.importToProject(targetProjectId, {
+            ...basePayload,
+            [dupFlag]: true,
+          });
+          const proj = userProjects.find((p) => p.id === targetProjectId);
+          setActionMsg({
+            text: `Berhasil meng-import '${detailItem.name}' ke '${proj?.title || "Project"}'.`,
+          });
+          return;
+        } catch (retryErr: any) {
+          setActionMsg({
+            text: retryErr?.message || "Gagal meng-import karakter ke project.",
+            isError: true,
+          });
+          return;
+        }
+      }
       setActionMsg({
         text: err?.message || "Gagal meng-import karakter ke project.",
         isError: true,
