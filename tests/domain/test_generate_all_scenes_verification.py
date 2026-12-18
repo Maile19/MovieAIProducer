@@ -339,7 +339,9 @@ def test_scene_engine_kwargs_sanitize_bad_and_keep_good():
     base = settings.effective_llm_base_url
     bad = _scene_engine_kwargs_from_llm_config(
         LlmConfigOverride(base_url="https://api.meta.ai/v1", api_key="k", model="muse-ember-1.1"))
-    assert bad == {}  # outside configured router: dropped whole -> phase routing
+    # Complete off-router card from the generate page: honoured as-is
+    # (engine rotates to 9Router combos on failure).
+    assert bad == {"base_url": "https://api.meta.ai/v1", "api_key": "k", "model": "muse-ember-1.1"}
     good = _scene_engine_kwargs_from_llm_config(
         LlmConfigOverride(base_url=base, api_key="k", model="muse"))
     assert good == {"base_url": base, "api_key": "k", "model": "muse"}

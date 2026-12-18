@@ -2025,6 +2025,7 @@ _PHASE_ATTEMPT_TIMEOUT_CAPS: dict[str, float] = {
     "scene": 300.0,
     "act": 300.0,
     "dialogue": 240.0,
+    "director": 240.0,
 }
 
 
@@ -2062,6 +2063,19 @@ class PolyaScreenwriterEngine:
         self.model_fallbacks = str(
             getattr(settings, "screenwriter_model_fallbacks", "") or ""
         )
+        # Explicit generate-page card pointing at a non-9Router endpoint
+        # (e.g. direct Meta/Muse API): candidate 0 uses the card endpoint,
+        # fallbacks rotate to the configured 9Router combos instead.
+        _configured_base = (settings.effective_llm_base_url or "").strip().rstrip("/")
+        _own_base = (self.base_url or "").strip().rstrip("/")
+        self._explicit_offrouter = bool(
+            self._explicit_model_override
+            and _own_base
+            and _configured_base
+            and _own_base != _configured_base
+        )
+        self._configured_base_url = _configured_base
+        self._configured_api_key = settings.effective_llm_api_key
         env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS")
         if timeout is not None:
             self.timeout = timeout
@@ -2727,6 +2741,15 @@ class PolyaScreenwriterEngine:
                     active_model,
                 )
             payload["model"] = active_model
+            # Off-router explicit card: candidate 0 hits the card endpoint;
+            # fallbacks hit the configured 9Router endpoint/key.
+            if getattr(self, "_explicit_offrouter", False) and candidate_idx > 0:
+                url = f"{self._configured_base_url}/chat/completions"
+                headers = {
+                    "Authorization": f"Bearer {self._configured_api_key}",
+                    "Content-Type": "application/json",
+                }
+            self.last_call_provenance["base_url"] = url
             self.last_call_provenance["candidates_tried"] = candidates[: candidate_idx + 1]
             if active_model != routed_model:
                 self.last_call_provenance["fallback_from"] = routed_model
@@ -6967,6 +6990,15 @@ Return valid JSON in this exact structure:
             all_generated_scenes = _apply_deterministic_anti_repetition(
                 all_generated_scenes, prior_mechanics=_initial_prior_mech
             )
+            _chunk_cb = getattr(self, "_on_chunk_scenes", None)
+            if _chunk_cb is not None and chunk_scenes_output:
+                try:
+                    await _chunk_cb(list(chunk_scenes_output))
+                except Exception as _cb_exc:  # snapshot best-effort; final commit retries
+                    logger.warning(
+                        "chunk snapshot commit failed scenes=%d-%d: %r",
+                        c_start, c_end, _cb_exc,
+                    )
 
         act_summary = " ".join(_chunk_summaries).strip()
         if not act_summary:

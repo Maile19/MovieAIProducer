@@ -203,6 +203,28 @@ def test_generate_scene_range_subchunks_at_six():
     assert "Direct Narrative Handover" in second_prompt
 
 
+def test_generate_scene_range_chunk_callback_fires_per_chunk():
+    # Per-chunk snapshot hook: fires once per validated internal chunk so
+    # the handler can commit scenes incrementally instead of at range end.
+    engine = PolyaScreenwriterEngine()
+    seen: list[list[int]] = []
+
+    async def _cb(chunk_scenes):
+        seen.append([int(s["scene_number"]) for s in chunk_scenes])
+
+    engine._on_chunk_scenes = _cb
+    mock = AsyncMock(side_effect=_chunk_payload_from_prompt)
+    with patch.object(engine, "_call_llm", new=mock):
+        result = asyncio.run(
+            engine.generate_scene_range(
+                1, 13, 50, treatment=_treatment_with_beats(50),
+                characters=[{"name": "Hero", "role": "Lead"}],
+            )
+        )
+    assert [s["scene_number"] for s in result["scenes"]] == list(range(1, 14))
+    assert seen == [list(range(1, 7)), list(range(7, 13)), [13]]
+
+
 def test_generate_scene_range_repair_retry_recovers_missing_scene():
     engine = PolyaScreenwriterEngine()
 
@@ -375,7 +397,7 @@ class _ExecResult:
         return None
 
 
-def test_treatment_handler_ignores_llm_config_card_override():
+def test_treatment_handler_honors_complete_llm_config_card_override():
     captured = {}
 
     class FakeEngine:
@@ -412,10 +434,12 @@ def test_treatment_handler_ignores_llm_config_card_override():
                 "project-1", payload, current_user=MagicMock(), session=session
             )
         )
-    # Treatment must not inherit the browser card override: the engine is
-    # built with no kwargs so phase routing (treatment model) and the
-    # effective backend base/key from config apply instead.
-    assert captured == {}
+    # A complete generate-page card is honoured for treatment as-is.
+    assert captured == {
+        "base_url": "https://llm.test/v1",
+        "api_key": SECRET,
+        "model": "custom-model",
+    }
     assert SECRET not in str(result)
 
 

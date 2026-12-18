@@ -1,13 +1,13 @@
-"""Treatment LLM routing guardrail: card overrides must not reach treatment.
+"""Treatment LLM routing guardrail: complete generate-page cards are honoured.
 
-A browser LLM-card override (e.g. base_url https://api.meta.ai/v1 with
-model muse-ember-1.1) previously applied to every phase, so the treatment
-phase ran on an unsuitable model and returned truncated invalid JSON.
-Treatment engines are now built with full default backend routing (phase
-treatment model via the effective backend base/key). Since Agent 2,
-scene/act/range writers likewise drop card overrides whose base_url is
-outside the configured 9Router (or whose model is unknown) and fall
-back to phase routing; valid router overrides pass through unchanged.
+Operator decision (2026-12-18): a COMPLETE browser LLM card (base_url +
+api_key + model, e.g. https://api.meta.ai/v1 with muse-ember-1.1) is the
+routing the generate page asked for, so treatment/scene/act/range/director
+writers receive it as-is. Inside the engine, an off-router card still
+rotates to the configured 9Router combos on failure. PARTIAL cards keep
+the Agent-2 guardrails: scene writers drop overrides whose base_url is
+outside the configured 9Router (or whose model is unknown) and fall back
+to phase routing; treatment falls back to full default backend routing.
 
 All handlers are called directly with mocked session/engine/director,
 following test_generate_scene_range.py and
@@ -244,7 +244,7 @@ def _instances_by_call(call):
 # --- treatment handler ------------------------------------------------------------
 
 
-def test_treatment_handler_ignores_meta_card_override():
+def test_treatment_handler_honors_complete_meta_card():
     _RecordingEngine.instances = []
     project = _project()
     session = _session()
@@ -257,15 +257,13 @@ def test_treatment_handler_ignores_meta_card_override():
         )
     assert len(_RecordingEngine.instances) == 1
     treatment_engine = _instances_by_call("treatment")[0]
-    # No meta base, no muse-ember model, no card key: full default routing.
-    assert treatment_engine.kwargs == {}
-    assert CARD_BASE_URL not in str(treatment_engine.kwargs)
-    assert CARD_MODEL not in str(treatment_engine.kwargs)
+    # Complete card (base+key+model) is honoured as the operator set it.
+    assert treatment_engine.kwargs == CARD_KWARGS
     assert result["data"]["title"] == "Auto Treatment"
     assert CARD_KEY not in str(result)
 
 
-def test_treatment_variants_handler_ignores_meta_card_override():
+def test_treatment_variants_handler_honors_complete_meta_card():
     _RecordingEngine.instances = []
     project = _project()
     session = _session()
@@ -277,7 +275,7 @@ def test_treatment_variants_handler_ignores_meta_card_override():
             )
         )
     assert len(_RecordingEngine.instances) == 1
-    assert _RecordingEngine.instances[0].kwargs == {}
+    assert _RecordingEngine.instances[0].kwargs == CARD_KWARGS
     assert _instances_by_call("variants")
     assert result["data"]["variants"][0]["title"] == "Variant 1"
 
@@ -285,7 +283,7 @@ def test_treatment_variants_handler_ignores_meta_card_override():
 # --- generate-range: auto-treatment split, range override preserved ----------------
 
 
-def test_generate_range_auto_treatment_uses_default_range_keeps_override():
+def test_generate_range_auto_treatment_honors_complete_card():
     _RecordingEngine.instances = []
     project = _project(settings={})  # no treatment stored -> auto-treatment branch
     session = _session()
@@ -301,12 +299,11 @@ def test_generate_range_auto_treatment_uses_default_range_keeps_override():
     treatment_engines = _instances_by_call("treatment")
     range_engines = _instances_by_call("range")
     assert treatment_engines and range_engines
-    # Treatment engine: built without any card override (backend defaults).
-    assert treatment_engines[0].kwargs == {}
-    assert CARD_MODEL not in str(treatment_engines[0].kwargs)
-    # Range writer: meta card override is outside the configured 9Router,
-    # so it is dropped whole and phase routing applies (Agent 2).
-    assert range_engines[0].kwargs == {}
+    # Treatment engine: complete card honoured as the operator set it.
+    assert treatment_engines[0].kwargs == CARD_KWARGS
+    # Range writer: complete card honoured as-is (off-router fallback to
+    # 9Router combos happens inside the engine on failure).
+    assert range_engines[0].kwargs == CARD_KWARGS
     assert treatment_engines[0] is not range_engines[0]
     assert result["data"]["scenes_generated"] == 2
 
@@ -335,10 +332,11 @@ def test_generate_range_existing_treatment_keeps_override_single_writer():
             )
         )
     # Existing treatment carries its total_scenes, so it is not stale for
-    # the same total: only the range writer is built, with the
-    # invalid meta override dropped to phase routing (Agent 2).
+    # the same total: only the range writer is built, and a complete
+    # generate-page card is honoured as-is (off-router fallback to the
+    # configured 9Router combos happens inside the engine on failure).
     assert len(_RecordingEngine.instances) == 1
-    assert _RecordingEngine.instances[0].kwargs == {}
+    assert _RecordingEngine.instances[0].kwargs == CARD_KWARGS
     assert _instances_by_call("range")
     assert not _instances_by_call("treatment")
     assert result["data"]["scenes_generated"] == 2
@@ -347,7 +345,7 @@ def test_generate_range_existing_treatment_keeps_override_single_writer():
 # --- generate-act: auto-treatment split, act override preserved ---------------------
 
 
-def test_generate_act_auto_treatment_uses_default_act_keeps_override():
+def test_generate_act_auto_treatment_honors_complete_card():
     _RecordingEngine.instances = []
     project = _project(settings={})  # no treatment stored -> auto-treatment branch
     session = _session()
@@ -363,7 +361,7 @@ def test_generate_act_auto_treatment_uses_default_act_keeps_override():
     treatment_engines = _instances_by_call("treatment")
     act_engines = _instances_by_call("act")
     assert treatment_engines and act_engines
-    assert treatment_engines[0].kwargs == {}
-    assert act_engines[0].kwargs == {}
+    assert treatment_engines[0].kwargs == CARD_KWARGS
+    assert act_engines[0].kwargs == CARD_KWARGS
     assert treatment_engines[0] is not act_engines[0]
     assert result["data"]["scenes_generated"] == 1

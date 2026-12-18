@@ -39,6 +39,7 @@ class _FakeClient:
     calls: list[str] = []
     errors: list[Exception] = []
     timeouts: list[float] = []
+    urls: list[str] = []
 
     def __init__(self, timeout=None):
         _FakeClient.timeouts.append(timeout)
@@ -50,6 +51,7 @@ class _FakeClient:
         return False
 
     async def post(self, url, headers=None, json=None):
+        _FakeClient.urls.append(url)
         _FakeClient.calls.append((json or {}).get("model"))
         if _FakeClient.errors:
             raise _FakeClient.errors.pop(0)
@@ -67,11 +69,13 @@ def _clean_provider_state(monkeypatch, tmp_path):
     _FakeClient.calls = []
     _FakeClient.errors = []
     _FakeClient.timeouts = []
+    _FakeClient.urls = []
     yield
     _FakeClient.queue = []
     _FakeClient.calls = []
     _FakeClient.errors = []
     _FakeClient.timeouts = []
+    _FakeClient.urls = []
 
 
 def _engine(monkeypatch) -> PolyaScreenwriterEngine:
@@ -346,6 +350,27 @@ def test_model_failure_recorded_to_log_file(monkeypatch, tmp_path):
     assert "model=geminis" in text
     assert "error=http_404" in text
     assert "action=fallback:muse" in text
+
+
+def test_offrouter_card_falls_back_to_configured_endpoint(monkeypatch):
+    # Explicit generate-page card on a non-9Router endpoint: candidate 0
+    # hits the card endpoint; on failure the next combo rotates to the
+    # configured 9Router endpoint/key.
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    engine.base_url = "https://api.meta.test/v1"
+    engine.api_key = "card-key"
+    engine._explicit_offrouter = True
+    engine._configured_base_url = "http://127.0.0.1:8080/v1"
+    engine._configured_api_key = "router-key"
+    _FakeClient.queue = [_FakeResp(404, "no model"), _FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.urls[0].startswith("https://api.meta.test/v1")
+    assert _FakeClient.urls[1].startswith("http://127.0.0.1:8080/v1")
+    assert _FakeClient.calls == ["geminis", "muse"]
+    assert engine.last_call_provenance["base_url"].startswith("http://127.0.0.1:8080/v1")
 
 
 def test_all_transport_errors_raise_runtimeerror_not_nameerror(monkeypatch):

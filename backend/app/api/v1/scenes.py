@@ -605,6 +605,21 @@ def _engine_kwargs_from_llm_config(llm_config: LlmConfigOverride | None) -> dict
     return kwargs
 
 
+def _full_card_kwargs(llm_config: LlmConfigOverride | None) -> dict[str, Any]:
+    """Explicit complete generate-page card (base+key+model) -> engine kwargs.
+
+    The operator's page configuration is honoured as-is for treatment
+    and scene writers; partial cards keep the phase-routing guardrails
+    in _scene_engine_kwargs_from_llm_config. Off-router cards still
+    rotate to the configured 9Router combos on failure (see
+    PolyaScreenwriterEngine._call_llm fallback candidates).
+    """
+    kwargs = _engine_kwargs_from_llm_config(llm_config)
+    if {"base_url", "api_key", "model"} <= kwargs.keys():
+        return kwargs
+    return {}
+
+
 # 9Router combos verified on GET /v1/models (plus the configured phase
 # models below, which always stay allowed when reconfigured via env).
 _KNOWN_ROUTER_MODELS = frozenset(
@@ -629,6 +644,14 @@ def _scene_engine_kwargs_from_llm_config(
     if not kwargs:
         return {}
     settings = get_settings()
+    if {"base_url", "api_key", "model"} <= kwargs.keys():
+        _configured_base = (settings.effective_llm_base_url or "").strip().rstrip("/")
+        _base_url = (kwargs.get("base_url") or "").strip().rstrip("/")
+        if _base_url and _base_url != _configured_base:
+            # Deliberate off-router card from the generate page: honoured
+            # as-is (the engine rotates to 9Router combos on failure).
+            # Local-router cards fall through to the sanitizers below.
+            return kwargs
     configured_base = (settings.effective_llm_base_url or "").strip().rstrip("/")
     base_url = (kwargs.get("base_url") or "").strip().rstrip("/")
     if base_url and base_url != configured_base:
@@ -1726,9 +1749,9 @@ async def _generate_blueprint_treatment_impl(
             treatment["cold_open_30s"] = cold_open_cfg
         treatment["used_fallback"] = False
     else:
-        # Treatment intentionally ignores card llm_config overrides so
-        # phase routing stays verified (backend treatment model/base/key).
-        writer = PolyaScreenwriterEngine()
+        # A complete generate-page card (base+key+model) is honoured;
+        # otherwise backend phase routing applies.
+        writer = PolyaScreenwriterEngine(**_full_card_kwargs(payload.llm_config))
         _attach_cancel_event(writer, project_id)
         writer.generation_project_id = str(project_id)
         try:
@@ -1844,9 +1867,9 @@ async def generate_blueprint_treatment_variants(
     )
     eff_structure = contract.screenwriter_config.structure_type if contract is not None else payload.structure_type
 
-    # Treatment variants intentionally ignore card llm_config overrides
-    # so phase routing stays verified (backend treatment model/base/key).
-    writer = PolyaScreenwriterEngine()
+    # A complete generate-page card (base+key+model) is honoured;
+    # otherwise backend phase routing applies.
+    writer = PolyaScreenwriterEngine(**_full_card_kwargs(payload.llm_config))
     try:
         variants = await writer.generate_treatment_variants(
             project_context=project_ctx,
@@ -1967,13 +1990,13 @@ async def _generate_blueprint_act_impl(
     _attach_cancel_event(writer, project_id)
     treatment_rag_telemetry: list[dict[str, Any]] = []
     if not treatment or is_treatment_stale_for_total(treatment, payload.total_scenes):
-        # Treatment intentionally ignores card llm_config overrides so
-        # phase routing stays verified; the act writer above keeps them.
+        # A complete generate-page card is honoured for the treatment
+        # writer too, matching the act writer above.
         # A saved treatment built for a different total is stale: its act
         # ranges/beat sheet cover only the old total, so regenerate it
         # (existing scenes are kept; clear_existing is a treatment-endpoint
         # concern and is not applied here).
-        treatment_writer = PolyaScreenwriterEngine()
+        treatment_writer = PolyaScreenwriterEngine(**_full_card_kwargs(payload.llm_config))
         _attach_cancel_event(treatment_writer, project_id)
         try:
             treatment = await treatment_writer.generate_master_treatment(
@@ -2234,7 +2257,13 @@ async def _generate_blueprint_act_impl(
         })
 
     # Polya AI Director Batch Shot Architect + Forensic Linter (zero SHOT_CAMERA_TEMPLATES bypass)
-    director_engine = PolyaDirectorBlueprintEngine()
+    # Director shares the act writer's routing (page card or phase routing,
+    # including fallback rotation and failure recording).
+    director_engine = PolyaDirectorBlueprintEngine(
+        llm_caller=lambda messages, retry=True: writer._call_llm(
+            messages, retry_on_parse_error=retry, phase="director"
+        )
+    )
     director_plan = await director_engine.plan_act_shots(
         scenes=prepared_scenes,
         act_number=payload.act_number,
@@ -2990,6 +3019,104 @@ async def _generate_blueprint_range_impl(
     )
     _attach_cancel_event(writer, project_id)
     writer.generation_project_id = str(project_id)
+    _co_range_raw = (cold_open_cfg or {}).get("scene_range") or [1, 3]
+    try:
+        _co_start, _co_end = int(_co_range_raw[0]), int(_co_range_raw[1])
+    except (TypeError, ValueError, IndexError):
+        _co_start, _co_end = 1, 3
+    _range_cold_open_active = bool(
+        cold_open_cfg and cold_open_cfg.get("enabled")
+        and not (_co_end < payload.start_scene or _co_start > payload.end_scene)
+    )
+
+    def _prepare_scenes(scene_dicts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        prepared: list[dict[str, Any]] = []
+        for sc_info in scene_dicts:
+            s_num = int(sc_info["scene_number"])
+            scene_act = int(sc_info.get("act_number") or _act_for_range(s_num))
+            duration_target = derive_scene_duration_seconds(
+                dialogue_lines=sc_info.get("dialogue_lines") or [],
+                action_lines=sc_info.get("action_lines") or [],
+                narrative_goal=str(sc_info.get("narrative_goal") or ""),
+                dialogue=str(sc_info.get("dialogue") or ""),
+                beat=sc_info.get("scene_beat") if isinstance(sc_info.get("scene_beat"), dict) else None,
+                duration_mode=payload.duration_mode,
+                llm_duration_seconds=_llm_scene_duration(sc_info),
+            )
+            pad = 3 if payload.total_scenes >= 100 else 2
+            slugline = sc_info.get("slugline") or f"SCENE {str(s_num).zfill(pad)} - INT. LOCATION - NIGHT"
+            narrative_goal = sc_info.get("narrative_goal") or f"Act {scene_act} dramatic progression."
+            if _range_cold_open_active:
+                if _co_start <= s_num <= _co_end and "COLD OPEN" not in slugline:
+                    slugline = f"{slugline} (COLD OPEN)"
+                elif s_num == _co_end + 1 and "ORDINARY WORLD BEGINS" not in slugline:
+                    slugline = f"{slugline} (ACT I: ORDINARY WORLD BEGINS)"
+            prepared.append({
+                **sc_info,
+                "act_number": scene_act,
+                "slugline": slugline,
+                "narrative_goal": narrative_goal,
+                "duration_target": duration_target,
+                "scene_status": "FALLBACK" if sc_info.get("is_fallback") else "PLANNED",
+            })
+        return prepared
+
+    _chunk_committed: set[int] = set()
+
+    async def _persist_chunk_scenes(chunk_scenes: list[dict[str, Any]]) -> None:
+        """Snapshot-commit one validated chunk so scenes appear (and
+        survive) incrementally; final assembly upserts the same numbers
+        again with director shots afterwards."""
+        prepared = _prepare_scenes([dict(s) for s in chunk_scenes])
+        if not prepared:
+            return
+        _numbers = [int(s["scene_number"]) for s in prepared]
+        _stmt = select(SceneModel).where(
+            SceneModel.project_id == project.id,
+            SceneModel.scene_number.in_(_numbers),
+        )
+        _existing = {
+            int(s.scene_number): s
+            for s in (await session.execute(_stmt)).scalars().all()
+        }
+        for sc_info in prepared:
+            s_num = int(sc_info["scene_number"])
+            _meta = {
+                **dict(sc_info.get("scene_metadata") or {}),
+                **({"scene_beat": sc_info["scene_beat"]} if isinstance(sc_info.get("scene_beat"), dict) else {}),
+                **({"micro_beat": sc_info["micro_beat"]} if sc_info.get("micro_beat") else {}),
+            }
+            scene = _existing.get(s_num)
+            if scene is None:
+                scene = SceneModel(
+                    id=uuid.uuid4(),
+                    project_id=project.id,
+                    act_number=int(sc_info["act_number"]),
+                    scene_number=s_num,
+                    slugline=sc_info["slugline"],
+                    narrative_goal=sc_info["narrative_goal"],
+                    scene_metadata=_meta,
+                    duration_target=sc_info["duration_target"],
+                    status=sc_info["scene_status"],
+                    created_at=now,
+                )
+                session.add(scene)
+            else:
+                scene.act_number = int(sc_info["act_number"])
+                scene.slugline = sc_info["slugline"]
+                scene.narrative_goal = sc_info["narrative_goal"]
+                scene.scene_metadata = _meta
+                scene.duration_target = sc_info["duration_target"]
+                scene.status = sc_info["scene_status"]
+            _chunk_committed.add(s_num)
+        await session.commit()
+        genlog.emit(
+            str(project_id), "commit",
+            f"Chunk tersimpan parsial: {len(prepared)} scene (commit per chunk)",
+            level="success",
+        )
+
+    writer._on_chunk_scenes = _persist_chunk_scenes
     genlog.emit(
         str(project_id),
         "range",
@@ -2998,13 +3125,13 @@ async def _generate_blueprint_range_impl(
     )
     treatment_rag_telemetry: list[dict[str, Any]] = []
     if not treatment or is_treatment_stale_for_total(treatment, payload.total_scenes):
-        # Treatment intentionally ignores card llm_config overrides so
-        # phase routing stays verified; the range writer above keeps them.
+        # A complete generate-page card is honoured for the treatment
+        # writer too, matching the range writer above.
         # A saved treatment built for a different total is stale: its beat
         # sheet covers only the old range, so regenerate it (existing
         # scenes are kept; clear_existing is handled by the treatment
         # endpoint, not here).
-        treatment_writer = PolyaScreenwriterEngine()
+        treatment_writer = PolyaScreenwriterEngine(**_full_card_kwargs(payload.llm_config))
         _attach_cancel_event(treatment_writer, project_id)
         try:
             treatment = await treatment_writer.generate_master_treatment(
@@ -3171,42 +3298,20 @@ async def _generate_blueprint_range_impl(
         and not (_co_end < payload.start_scene or _co_start > payload.end_scene)
     )
 
-    prepared_scenes: list[dict[str, Any]] = []
-    for sc_info in scenes_data:
-        s_num = int(sc_info["scene_number"])
-        scene_act = int(sc_info.get("act_number") or _act_for_range(s_num))
-        duration_target = derive_scene_duration_seconds(
-            dialogue_lines=sc_info.get("dialogue_lines") or [],
-            action_lines=sc_info.get("action_lines") or [],
-            narrative_goal=str(sc_info.get("narrative_goal") or ""),
-            dialogue=str(sc_info.get("dialogue") or ""),
-            beat=sc_info.get("scene_beat") if isinstance(sc_info.get("scene_beat"), dict) else None,
-            duration_mode=payload.duration_mode,
-            llm_duration_seconds=_llm_scene_duration(sc_info),
-        )
-        pad = 3 if payload.total_scenes >= 100 else 2
-        slugline = sc_info.get("slugline") or f"SCENE {str(s_num).zfill(pad)} - INT. LOCATION - NIGHT"
-        narrative_goal = sc_info.get("narrative_goal") or f"Act {scene_act} dramatic progression."
-        if _range_cold_open_active:
-            if _co_start <= s_num <= _co_end and "COLD OPEN" not in slugline:
-                slugline = f"{slugline} (COLD OPEN)"
-            elif s_num == _co_end + 1 and "ORDINARY WORLD BEGINS" not in slugline:
-                slugline = f"{slugline} (ACT I: ORDINARY WORLD BEGINS)"
-        prepared_scenes.append({
-            **sc_info,
-            "act_number": scene_act,
-            "slugline": slugline,
-            "narrative_goal": narrative_goal,
-            "duration_target": duration_target,
-            "scene_status": "FALLBACK" if sc_info.get("is_fallback") else "PLANNED",
-        })
+    prepared_scenes = _prepare_scenes(scenes_data)
 
     legacy_preset_data = (
         (project.settings or {}).get("preset_data")
         if isinstance((project.settings or {}).get("preset_data"), dict)
         else None
     )
-    director_engine = PolyaDirectorBlueprintEngine()
+    # Director shares the range writer's routing (page card or phase
+    # routing, including fallback rotation and failure recording).
+    director_engine = PolyaDirectorBlueprintEngine(
+        llm_caller=lambda messages, retry=True: writer._call_llm(
+            messages, retry_on_parse_error=retry, phase="director"
+        )
+    )
     director_plan = await director_engine.plan_act_shots(
         scenes=prepared_scenes,
         act_number=act_numbers[0] if act_numbers else 1,
