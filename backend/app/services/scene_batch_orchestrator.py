@@ -1312,19 +1312,17 @@ def compile_and_enqueue_batch_target_sync(
     run_sqlite_immediate_tx(conn, _insert_tx)
     return new_job_id
 
-async def stamp_shot_cast_bindings_async(
+async def _stamp_scene_with_ctx(
     session: AsyncSession,
     *,
     scene: SceneModel,
-) -> int:
-    """Persist resolved per-shot cast_bindings + character_match into fg_bg_layers.
+    ctx: dict[str, Any],
+) -> tuple[int, bool]:
+    """Stamp one scene using an already-loaded compile context.
 
-    Called by storyboard/state sync hooks so shot generation later reuses the
-    cast resolved at blueprint time instead of re-guessing at render time.
-    Commits the session when at least one shot was stamped.
+    Does not commit; isolation/transaction boundaries belong to the
+    caller (single-shot wrapper or bulk helper).
     """
-    ctx = await _load_project_compile_context_async(session, scene.project_id)
-
     # Auto-populate CharacterState.scene_id for act-mapped/first states resolved
     # for this scene (first binding wins; explicit scene_bound rows untouched).
     _t_num_scene = PolyaScreenwriterEngine._resolve_act_to_state_number(scene.act_number, 4) or 1
@@ -1383,9 +1381,51 @@ async def stamp_shot_cast_bindings_async(
         layers["character_match"] = _character_match_payload(resolved)
         shot.fg_bg_layers = layers
         stamped += 1
-    if stamped or _scene_resolved["cast"]:
+    return stamped, bool(_scene_resolved["cast"])
+
+
+async def stamp_shot_cast_bindings_async(
+    session: AsyncSession,
+    *,
+    scene: SceneModel,
+) -> int:
+    """Persist resolved per-shot cast_bindings + character_match into fg_bg_layers.
+
+    Called by storyboard/state sync hooks so shot generation later reuses the
+    cast resolved at blueprint time instead of re-guessing at render time.
+    Commits the session when at least one shot was stamped.
+    """
+    ctx = await _load_project_compile_context_async(session, scene.project_id)
+    stamped, _dirty = await _stamp_scene_with_ctx(session, scene=scene, ctx=ctx)
+    if stamped or _dirty:
         await session.commit()
     return stamped
+
+
+async def stamp_scenes_cast_bindings_async(
+    session: AsyncSession,
+    *,
+    scenes: list[SceneModel],
+) -> int:
+    """Bulk stamp for a generated batch: one context load, one commit.
+
+    Per-scene work runs inside a savepoint so one failing scene does not
+    discard the rest of the batch. Returns total shots stamped.
+    """
+    usable = [s for s in (scenes or []) if s is not None]
+    if not usable:
+        return 0
+    ctx = await _load_project_compile_context_async(session, usable[0].project_id)
+    total = 0
+    for sc in usable:
+        try:
+            async with session.begin_nested():
+                _n, _dirty = await _stamp_scene_with_ctx(session, scene=sc, ctx=ctx)
+                total += _n
+        except Exception:
+            logger.warning("cast_bindings_stamp_failed scene_id=%s", str(sc.id), exc_info=True)
+    await session.commit()
+    return total
 
 async def stamp_project_cast_bindings_async(
     session: AsyncSession,
@@ -1402,11 +1442,4 @@ async def stamp_project_cast_bindings_async(
             )
         ).scalars().all()
     )
-    total = 0
-    for sc in scenes:
-        try:
-            total += await stamp_shot_cast_bindings_async(session, scene=sc)
-        except Exception:
-            await session.rollback()
-            logger.warning("cast_bindings_stamp_failed", scene_id=str(sc.id), exc_info=True)
-    return total
+    return await stamp_scenes_cast_bindings_async(session, scenes=scenes)

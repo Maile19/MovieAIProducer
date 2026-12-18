@@ -33,7 +33,10 @@ from backend.app.services.screenwriter_blueprint_service import (
     get_active_db_blueprint,
 )
 from backend.app.core.config import get_settings
-from backend.app.services.scene_batch_orchestrator import stamp_shot_cast_bindings_async
+from backend.app.services.scene_batch_orchestrator import (
+    stamp_scenes_cast_bindings_async,
+    stamp_shot_cast_bindings_async,
+)
 from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.blueprint_presets import (
     BlueprintRuntimeContract,
@@ -152,6 +155,53 @@ def _project_generation_lock(project_id: str):
                     pass
 
 
+# --- Auto-Run run claim (cross-batch protection) ------------------------------
+# The per-project lock above only covers ONE request. Auto-Run is a sequence
+# of generate-range POSTs from one browser run; between batches another
+# client could interleave inserts. A client-supplied generation_run_id
+# (one UUID per Auto-Run) is claimed on the first batch and held until
+# release/expiry, so a second run's batch is rejected with 409 in the gap.
+GENERATION_RUN_TTL_SECONDS = 3600.0
+_generation_runs: dict[str, dict[str, Any]] = {}
+
+
+def _claim_generation_run(project_id: str, run_id: str | None) -> None:
+    if not run_id:
+        return
+    key = str(project_id)
+    now = time.monotonic()
+    with _generation_registry_guard:
+        existing = _generation_runs.get(key)
+        if existing is not None and float(existing.get("expires_at") or 0) <= now:
+            _generation_runs.pop(key, None)
+            existing = None
+        if existing is not None and existing.get("run_id") != run_id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Generation run {existing.get('run_id')} is active for project {key}; "
+                    "a second Auto-Run may not interleave batches. Release the active run first."
+                ),
+            )
+        if existing is None:
+            _generation_runs[key] = {
+                "run_id": run_id,
+                "started_at": now,
+                "expires_at": now + GENERATION_RUN_TTL_SECONDS,
+            }
+        else:
+            existing["expires_at"] = now + GENERATION_RUN_TTL_SECONDS
+
+
+def _release_generation_run(project_id: str, run_id: str | None) -> None:
+    if not run_id:
+        return
+    with _generation_registry_guard:
+        entry = _generation_runs.get(str(project_id))
+        if entry is not None and entry.get("run_id") == run_id:
+            _generation_runs.pop(str(project_id), None)
+
+
 # --- Generation registry: explicit cancel + status (Agent 2) -----------------
 # One in-flight generation per project (the lock above already rejects
 # concurrent runs with 409). The registry records the owning task + a
@@ -193,19 +243,25 @@ def _register_generation(project_id: str, kind: str) -> tuple[asyncio.Event, boo
 
 
 def _finish_generation(
-    project_id: str, event: asyncio.Event, status_value: str, detail: str = ""
+    project_id: str, event: asyncio.Event, status_value: str, detail: str = "", *, keep_open: bool = False
 ) -> None:
     matched = False
     with _generation_registry_guard:
         entry = _generation_registry.get(str(project_id))
         if entry is not None and entry.get("event") is event:
-            entry["status"] = status_value
-            entry["task"] = None
+            if keep_open:
+                # End one batch of a multi-batch Auto-Run without closing
+                # the run: registry stays owned by the same run_id.
+                entry["status"] = "running"
+                entry["task"] = None
+            else:
+                entry["status"] = status_value
+                entry["task"] = None
             matched = True
     if matched:
         # Bounded detail so a verbose exception cannot flood the live log;
         # the full traceback belongs in the server log (logger.error).
-        genlog.finish_session(str(project_id), status_value, detail=(detail or "")[:600])
+        genlog.finish_session(str(project_id), status_value, detail=(detail or "")[:600], keep_open=keep_open)
 
 
 def _attach_cancel_event(engine: Any, project_id: str) -> Any:
@@ -302,11 +358,11 @@ async def _generation_heartbeat(project_id: str, kind: str) -> None:
 
 
 @asynccontextmanager
-async def _tracked_generation(project_id: str, kind: str):
+async def _tracked_generation(project_id: str, kind: str, *, run_id: str | None = None):
     event, owned = _register_generation(project_id, kind)
     heartbeat_task: asyncio.Task | None = None
     if owned:
-        genlog.start_session(str(project_id), kind)
+        genlog.start_session(str(project_id), kind, run_id=run_id)
         heartbeat_task = asyncio.create_task(
             _generation_heartbeat(str(project_id), kind)
         )
@@ -314,11 +370,11 @@ async def _tracked_generation(project_id: str, kind: str):
         yield event
     except asyncio.CancelledError as exc:
         if owned:
-            _finish_generation(project_id, event, "cancelled", detail=str(exc) or "cancelled")
+            _finish_generation(project_id, event, "cancelled", detail=str(exc) or "cancelled", keep_open=run_id is not None)
         raise
     except TimeoutError as exc:
         if owned:
-            _finish_generation(project_id, event, "timeout", detail=str(exc))
+            _finish_generation(project_id, event, "timeout", detail=str(exc), keep_open=run_id is not None)
         raise
     except Exception as exc:
         if owned:
@@ -326,11 +382,11 @@ async def _tracked_generation(project_id: str, kind: str):
                 "generation failed project=%s kind=%s: %s",
                 project_id, kind, exc, exc_info=True,
             )
-            _finish_generation(project_id, event, "failed", detail=str(exc))
+            _finish_generation(project_id, event, "failed", detail=str(exc), keep_open=run_id is not None)
         raise
     else:
         if owned:
-            _finish_generation(project_id, event, "completed")
+            _finish_generation(project_id, event, "completed", keep_open=run_id is not None)
     finally:
         if heartbeat_task is not None:
             heartbeat_task.cancel()
@@ -756,6 +812,7 @@ class BlueprintGenerateRangeRequest(BaseModel):
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
     batch_size: int | None = Field(default=None, description="Optional client batch hint; validated 1..15")
+    generation_run_id: str | None = Field(default=None, description="Optional Auto-Run id (one UUID per multi-batch run); held across batches until released/expired")
 
 
     @field_validator("duration_mode", mode="before")
@@ -1950,12 +2007,13 @@ async def _generate_blueprint_act_impl(
             project.settings["blueprint_contract"] = contract.model_dump(mode="json")
             project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
         flag_modified(project, "settings")
-        await session.commit()
+        # Deferred: treatment commits together with this batch scenes at
+        # the final commit below, never standalone ahead of scenes.
     elif cold_open_cfg and "cold_open_30s" not in treatment:
         treatment["cold_open_30s"] = cold_open_cfg
         project.settings["treatment"]["cold_open_30s"] = cold_open_cfg
         flag_modified(project, "settings")
-        await session.commit()
+        # Deferred to the final batch commit (see above).
 
     act_summaries_raw = (project.settings.get("treatment", {})).get("act_summaries", {})
     prev_summaries = {int(k): v for k, v in act_summaries_raw.items() if k.isdigit()}
@@ -2307,12 +2365,11 @@ async def _generate_blueprint_act_impl(
     flag_modified(project, "settings")
     await session.commit()
 
-    for _created_scene in created_scenes:
-        try:
-            await stamp_shot_cast_bindings_async(session, scene=_created_scene)
-        except Exception:
-            await session.rollback()
-            logger.warning("cast_bindings_stamp_failed", scene_id=str(_created_scene.id), exc_info=True)
+    try:
+        await stamp_scenes_cast_bindings_async(session, scenes=created_scenes)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_bulk_stamp_failed", exc_info=True)
 
     count_stmt = select(func.count(SceneModel.id)).where(SceneModel.project_id == project.id)
     total_saved = (await session.execute(count_stmt)).scalar() or 0
@@ -2559,13 +2616,17 @@ async def evaluate_blueprint_screenplay(
     return {"data": report}
 
 
-@router.post("/projects/{project_id}/blueprint/batch-write", status_code=status.HTTP_200_OK)
+@router.post("/projects/{project_id}/blueprint/batch-write", status_code=status.HTTP_200_OK, deprecated=True)
 async def batch_write_blueprint(
     project_id: str,
     payload: BlueprintBatchWriteRequest,
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    # DEPRECATED (legacy staged path): the UI Auto-Run (generate-range
+    # batches <=15 under one generation_run_id) is canonical because it
+    # is resumable per batch and protected across batches. Kept working
+    # for existing API clients; do not build new callers on this.
     # Holds the project lock for the whole staged run; the treatment/act
     # handlers awaited below run in this same task and re-enter the lock
     # as no-ops instead of deadlocking or returning HTTP 409.
@@ -2700,6 +2761,27 @@ async def blueprint_generation_status(
     return {"data": {"project_id": str(project_id), **_generation_status(project_id)}}
 
 
+@router.post("/projects/{project_id}/blueprint/generation/release", status_code=status.HTTP_200_OK)
+async def release_blueprint_generation_run(
+    project_id: str,
+    payload: dict[str, Any] | None = None,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Release an Auto-Run claim (browser calls this when a run ends).
+
+    Idempotent: releasing a run that is not held (or already expired)
+    still returns success so a closing tab never errors.
+    """
+    await _resolve_project(project_id, session)
+    run_id = (payload or {}).get("generation_run_id")
+    _release_generation_run(project_id, str(run_id) if run_id else None)
+    # Close the run log session only if it belongs to this run.
+    if run_id and genlog.snapshot(str(project_id)).get("run_id") == run_id:
+        genlog.finish_session(str(project_id), "completed")
+    return {"data": {"project_id": str(project_id), "released": bool(run_id)}}
+
+
 @router.get("/projects/{project_id}/blueprint/generation/events")
 async def blueprint_generation_events(
     project_id: str,
@@ -2820,8 +2902,9 @@ async def generate_blueprint_range(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    _claim_generation_run(project_id, payload.generation_run_id)
     with _project_generation_lock(project_id):
-        async with _tracked_generation(project_id, "generate-range"):
+        async with _tracked_generation(project_id, "generate-range", run_id=payload.generation_run_id):
             return await _generate_blueprint_range_impl(
                 project_id, payload, current_user, session
             )
@@ -2955,12 +3038,13 @@ async def _generate_blueprint_range_impl(
             project.settings["blueprint_contract"] = contract.model_dump(mode="json")
             project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
         flag_modified(project, "settings")
-        await session.commit()
+        # Deferred: treatment commits together with this batch scenes at
+        # the final commit below, never standalone ahead of scenes.
     elif cold_open_cfg and "cold_open_30s" not in treatment:
         treatment["cold_open_30s"] = cold_open_cfg
         project.settings["treatment"]["cold_open_30s"] = cold_open_cfg
         flag_modified(project, "settings")
-        await session.commit()
+        # Deferred to the final batch commit (see above).
 
     _bounds = (
         [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
@@ -3273,12 +3357,11 @@ async def _generate_blueprint_range_impl(
         level="success",
     )
 
-    for _touched_scene in touched_scenes:
-        try:
-            await stamp_shot_cast_bindings_async(session, scene=_touched_scene)
-        except Exception:
-            await session.rollback()
-            logger.warning("cast_bindings_stamp_failed", scene_id=str(_touched_scene.id), exc_info=True)
+    try:
+        await stamp_scenes_cast_bindings_async(session, scenes=touched_scenes)
+    except Exception:
+        await session.rollback()
+        logger.warning("cast_bindings_bulk_stamp_failed", exc_info=True)
 
     model_provenance = range_result.get("model_provenance") or dict(
         getattr(writer, "last_call_provenance", {}) or {}

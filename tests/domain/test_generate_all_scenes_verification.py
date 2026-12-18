@@ -529,6 +529,7 @@ def _handler_patches(project):
         patch.object(scenes_api, "get_style_family", lambda *a, **k: "test_family"),
         patch.object(scenes_api, "effective_project_rag_techniques", lambda *a, **k: []),
         patch.object(scenes_api, "stamp_shot_cast_bindings_async", new=AsyncMock()),
+        patch.object(scenes_api, "stamp_scenes_cast_bindings_async", new=AsyncMock(return_value=0)),
     ]:
         stack.enter_context(patcher)
     return stack

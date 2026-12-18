@@ -69,6 +69,8 @@ export default function LiveGenerationLog({
   const [startedAt, setStartedAt] = useState<string | null>(null);
   const [finishedAt, setFinishedAt] = useState<string | null>(null);
   const [backendElapsed, setBackendElapsed] = useState<number | null>(null);
+  const [droppedEntries, setDroppedEntries] = useState(0);
+  const [runId, setRunId] = useState<string | null>(null);
   const [clearedFor, setClearedFor] = useState<{ startedAt: string | null; seq: number }>({
     startedAt: null,
     seq: 0,
@@ -100,6 +102,8 @@ export default function LiveGenerationLog({
           setStartedAt(log.started_at ?? null);
           setFinishedAt(log.finished_at ?? null);
           setBackendElapsed(log.elapsed_seconds ?? null);
+          setDroppedEntries(log.dropped_entries ?? 0);
+          setRunId(log.run_id ?? null);
         }
         const sig = `${data.status}|${data.running}|${data.kind || ""}`;
         if (sig !== lastStatusRef.current) {
@@ -216,6 +220,14 @@ export default function LiveGenerationLog({
           </button>
         </div>
       </div>
+      {(droppedEntries > 0 || runId) && (
+        <div className="px-3 py-1.5 bg-amber-500/10 border-b border-amber-500/30 text-[11px] text-amber-300 font-mono">
+          {runId ? `Run ${runId}` : ""}
+          {droppedEntries > 0
+            ? ` — log terpotong: ${droppedEntries} entri awal terbuang (buffer penuh)`
+            : ""}
+        </div>
+      )}
       <div
         ref={scrollRef}
         onScroll={() => {

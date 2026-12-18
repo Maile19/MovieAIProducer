@@ -231,6 +231,9 @@ def _patched(project, engine_cls=_RecordingEngine, contract="fake"):
     stack.enter_context(
         patch.object(scenes_api, "stamp_shot_cast_bindings_async", new=AsyncMock())
     )
+    stack.enter_context(
+        patch.object(scenes_api, "stamp_scenes_cast_bindings_async", new=AsyncMock(return_value=0))
+    )
     return stack
 
 
@@ -314,6 +317,7 @@ def test_generate_range_existing_treatment_keeps_override_single_writer():
         settings={
             "treatment": {
                 "title": "Existing",
+                "total_scenes": 50,
                 "acts": [{"act_number": 1}],
                 "structure_type": "4_act",
                 "act_summaries": {},
@@ -330,7 +334,8 @@ def test_generate_range_existing_treatment_keeps_override_single_writer():
                 "project-1", payload, current_user=MagicMock(), session=session
             )
         )
-    # No auto-treatment needed: only the range writer is built, with the
+    # Existing treatment carries its total_scenes, so it is not stale for
+    # the same total: only the range writer is built, with the
     # invalid meta override dropped to phase routing (Agent 2).
     assert len(_RecordingEngine.instances) == 1
     assert _RecordingEngine.instances[0].kwargs == {}

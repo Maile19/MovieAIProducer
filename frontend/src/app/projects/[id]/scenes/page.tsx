@@ -309,7 +309,7 @@ export default function ScenesStoryboardPage() {
     (savedScale != null && isStoryboardScale(Number(savedScale))
       ? Number(savedScale)
       : null);
-  const needsStoryboardScale = scenes.length === 0 && confirmedStoryboardScale == null;
+  const needsStoryboardScale = confirmedStoryboardScale == null;
 
   // Handle blueprint modal trigger (gated on pre-Blueprint scale selection)
   const handleOpenBlueprintModal = () => {
@@ -1122,7 +1122,7 @@ export default function ScenesStoryboardPage() {
           existingScenesCount={scenes.length}
           presetDefaults={(project?.settings as any)?.preset_data?.storyboard_defaults}
           projectStyleCode={project?.target_style_code}
-          initialTotalScenes={confirmedStoryboardScale ?? 50}
+          initialTotalScenes={confirmedStoryboardScale ?? undefined}
           storyboardScale={confirmedStoryboardScale ?? undefined}
           onStoryboardScaleChange={handleSelectStoryboardScale}
         />

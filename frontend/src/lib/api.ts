@@ -1452,6 +1452,7 @@ export interface BlueprintGenerateRangePayload {
   user_overrides?: Record<string, any>;
   llm_config?: LlmConfig;
   batch_size?: number;
+  generation_run_id?: string;
 }
 
 export interface BlueprintGenerateRangeResult {
@@ -1500,6 +1501,9 @@ export interface BlueprintGenerationLogEntry {
 export interface BlueprintGenerationLogSnapshot {
   entries: BlueprintGenerationLogEntry[];
   last_seq: number;
+  dropped_entries?: number;
+  truncated?: boolean;
+  run_id?: string | null;
   kind: string | null;
   started_at: string | null;
   finished_at: string | null;
@@ -2855,6 +2859,15 @@ export const api = {
       return apiRequest<{ data: { status: string; kind: string | null; running: boolean; cancelled: boolean } }>(
         `/projects/${projectId}/blueprint/generation/cancel`,
         { method: "POST" }
+      );
+    },
+    releaseGenerationRun: async (
+      projectId: string,
+      generationRunId: string
+    ): Promise<{ data: { released: boolean } }> => {
+      return apiRequest<{ data: { released: boolean } }>(
+        `/projects/${projectId}/blueprint/generation/release`,
+        { method: "POST", body: JSON.stringify({ generation_run_id: generationRunId }) }
       );
     },
     getGenerationStatus: async (

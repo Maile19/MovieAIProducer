@@ -333,6 +333,26 @@ export default function BlueprintModal({
   const [singleBatchRunning, setSingleBatchRunning] = useState<boolean>(false);
   const singleBatchRunningRef = useRef<boolean>(false);
   const batchRunningRef = useRef<boolean>(false);
+  const generationRunRef = useRef<string | null>(null);
+  const currentRunId = (): string => {
+    if (!generationRunRef.current) {
+      generationRunRef.current =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? crypto.randomUUID()
+          : `run-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    }
+    return generationRunRef.current;
+  };
+  const releaseCurrentRun = async () => {
+    const runId = generationRunRef.current;
+    if (!runId) return;
+    generationRunRef.current = null;
+    try {
+      await api.blueprint.releaseGenerationRun(projectId, runId);
+    } catch {
+      // Best-effort: backend claim also expires after its TTL.
+    }
+  };
   const treatmentLockedRef = useRef<boolean>(false);
   // Terminal status observed via LiveGenerationLog polling (backend may
   // finish while the long POST response is lost at a proxy hop).
@@ -1034,6 +1054,7 @@ export default function BlueprintModal({
           user_overrides: buildUserOverridesPayload(),
           llm_config: llmConfig,
           batch_size: size,
+          generation_run_id: currentRunId(),
         },
         { signal: controller.signal }
       );
@@ -1162,6 +1183,7 @@ export default function BlueprintModal({
     try {
       await runRangeBatch(size);
     } finally {
+      await releaseCurrentRun();
       singleBatchRunningRef.current = false;
       setSingleBatchRunning(false);
       setIsGenerating(false);
@@ -1204,6 +1226,9 @@ export default function BlueprintModal({
       }
     } finally {
       batchRunningRef.current = false;
+      if (batchNextStartRef.current > selectedScenes || batchCancelledRef.current) {
+        await releaseCurrentRun();
+      }
       setIsGenerating(false);
       setBatchProgress((prev) => ({
         ...prev,
