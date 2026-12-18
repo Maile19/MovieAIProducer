@@ -1,0 +1,313 @@
+{
+  "stored": {
+    "deep_protocol": {
+      "title": "Deep Protocol: Zero Hour (Recovery)",
+      "stored_scenes": 0,
+      "planned_scenes": 50,
+      "integrity_overall": 75,
+      "critical_violations": [
+        "payoff for 'The 'Safety Override Key' (a physical magnetic fob), initial' targets scene 48 but only 0 scenes generated",
+        "payoff for 'A recurring radio frequency static that sounds like a rhythm' targets scene 45 but only 0 scenes generated",
+        "act 1 has no generated scenes",
+        "act 2 has no generated scenes",
+        "act 3 has no generated scenes",
+        "act 4 has no generated scenes"
+      ],
+      "checks": {
+        "causal_progression": {
+          "status": "pass",
+          "score": 100
+        },
+        "semantic_repetition": {
+          "status": "pass",
+          "score": 100
+        },
+        "character_consistency": {
+          "status": "pass",
+          "score": 0
+        },
+        "dramatic_conflict": {
+          "status": "pass",
+          "score": 100
+        },
+        "emotional_progression": {
+          "status": "pass",
+          "score": 100
+        },
+        "scene_purpose": {
+          "status": "pass",
+          "score": 100
+        },
+        "setup_payoff": {
+          "status": "warn",
+          "score": 50
+        },
+        "dialogue_similarity": {
+          "status": "pass",
+          "score": 100
+        },
+        "narrative_continuity": {
+          "status": "pass",
+          "score": 100
+        },
+        "act_structure": {
+          "status": "warn",
+          "score": 0
+        }
+      },
+      "completeness_status": "PARTIAL_DRAFT",
+      "missing_acts": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "internal_keyword_score": 100
+    },
+    "wandering": {
+      "title": "Wandering: The Last Awakening",
+      "stored_scenes": 50,
+      "planned_scenes": 50,
+      "integrity_overall": 77,
+      "critical_violations": [],
+      "checks": {
+        "causal_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "semantic_repetition": {
+          "status": "warn",
+          "score": 75
+        },
+        "character_consistency": {
+          "status": "warn",
+          "score": 100
+        },
+        "dramatic_conflict": {
+          "status": "skipped",
+          "score": null
+        },
+        "emotional_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "scene_purpose": {
+          "status": "skipped",
+          "score": null
+        },
+        "setup_payoff": {
+          "status": "pass",
+          "score": 100
+        },
+        "dialogue_similarity": {
+          "status": "warn",
+          "score": 88
+        },
+        "narrative_continuity": {
+          "status": "warn",
+          "score": 0
+        },
+        "act_structure": {
+          "status": "pass",
+          "score": 100
+        }
+      },
+      "completeness_status": "COMPLETE",
+      "missing_acts": [],
+      "internal_keyword_score": 100
+    }
+  },
+  "live": {
+    "total_scenes_requested": 10,
+    "elapsed_seconds": 208.0,
+    "beat_sheet_source": "llm_treatment",
+    "treatment_diagnostics": {
+      "phase": "treatment",
+      "model": "geminis",
+      "temperature": 0.7,
+      "prompt_chars": 13605,
+      "estimated_tokens": 3401,
+      "blueprint_version": "6.1.0",
+      "blueprint_slug": "master_screenwriter_blueprint",
+      "retry_count": 0
+    },
+    "treatment_quality_internal": 83,
+    "acts": {
+      "1": {
+        "scenes": 2,
+        "blueprint_quality_score": 80,
+        "integrity_overall": 86,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "2": {
+        "scenes": 3,
+        "blueprint_quality_score": 80,
+        "integrity_overall": 84,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "3": {
+        "scenes": 3,
+        "blueprint_quality_score": 80,
+        "integrity_overall": 88,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "4": {
+        "scenes": 2,
+        "blueprint_quality_score": 83,
+        "integrity_overall": 88,
+        "beat_sheet_source": "llm_treatment"
+      }
+    },
+    "scenes_generated": 10,
+    "integrity_overall": 95,
+    "integrity_critical": [],
+    "evaluation_status": "evaluated",
+    "dimensions": {
+      "story_structure": 62,
+      "character_psychology": 57,
+      "dramatic_conflict": 58,
+      "dialogue_quality": 44,
+      "cinematic_storytelling": 56,
+      "originality_emotional_impact": 51
+    },
+    "weighted_score_uncapped": 56,
+    "effective_score": 56,
+    "completeness": {
+      "complete": true,
+      "status": "COMPLETE",
+      "required_scenes": 10,
+      "present_scenes": 10,
+      "missing_acts": [],
+      "missing_scenes": [],
+      "missing_scenes_count": 0,
+      "numbering_gaps": [],
+      "payoff_violations": [],
+      "missing_beats": [],
+      "final_act_present": true,
+      "score_cap": 100
+    },
+    "scenes": [
+      {
+        "scene_number": 1,
+        "slugline": "INT. DRILL DECK - NIGHT",
+        "narrative_goal": "Thorne attempts to shut down the drill after the Black Pulse kills deck power, but he overrides manual safety to keep it turning as the rig shudders.",
+        "dialogue": "Cut the drill. Deck power is gone.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 2,
+        "slugline": "INT. COMMAND DECK - NIGHT",
+        "narrative_goal": "Thorne attempts to report the pulse casualties to the Corporate Liaison, but she dismisses the deaths as protocol losses and seals the command deck, trapping him aboard.",
+        "dialogue": "Two men down. Pulse came through deck.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 3,
+        "slugline": "INT. TECH SUB-LEVEL - NIGHT",
+        "narrative_goal": "Thorne attempts to breach the encrypted firewall and open the hidden data logs while security drones close in, and he initiates the shutdown sequence as the logs reveal the rig tuning the monolith.",
+        "dialogue": "Logs open. Rig tunes the monolith, not oil.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 4,
+        "slugline": "INT. MESS HALL - NIGHT",
+        "narrative_goal": "Thorne attempts to warn the surviving engineer in the mess hall, but the engineer defends the company and shows him a family photo, and Thorne shields the engineer from security instead of continuing to the shutdown controls.",
+        "dialogue": "Sit. Eat. Company alarms are handled.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 5,
+        "slugline": "INT. RIG CORRIDOR - NIGHT",
+        "narrative_goal": "Thorne attempts to pass the Antagonist in the rig corridor to reach the shutdown controls, but the Antagonist exposes his past failures and expendability, and Thorne presses his palm to the biometric lock as lockdown seals the corridor.",
+        "dialogue": "Let me pass to shutdown.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 6,
+        "slugline": "INT. MAIN CORE - NIGHT",
+        "narrative_goal": "Thorne attempts to initiate shutdown using the thorne s biometric security key hard coded pulse, but the biometric lock rejects his resting heart-rate and demands a spike he must deliberately induce.",
+        "dialogue": "Lock wants a spike it can't fake. Fine. I'll give it one.",
+        "speaking_character": "Protagonist"
+      },
+      {
+        "scene_number": 7,
+        "slugline": "INT. CORE CONTROL - NIGHT",
+        "narrative_goal": "Thorne presses the thorne s biometric security key hard coded pulse against the core lock and drives his heart-rate into a damaging spike, forcing the system to accept the override as the rig shudders toward collapse.",
+        "dialogue": "I signed men away. Now I sign myself. Open.",
+        "speaking_character": "Protagonist"
+      },
+      {
+        "scene_number": 8,
+        "slugline": "INT. ESCAPE POD BAY - NIGHT",
+        "narrative_goal": "Thorne uses the thorne s biometric security key hard coded pulse to force a heart-rate overload of the lifeboat biometric lock, locking the Antagonist out as the escape pods launch.",
+        "dialogue": "Let me board. Command outranks your crew.",
+        "speaking_character": "Antagonist"
+      },
+      {
+        "scene_number": 9,
+        "slugline": "INT. CORE CONTROL - NIGHT",
+        "narrative_goal": "Thorne uses the thorne s biometric security key hard coded pulse to overload the biometric lock, force the Antagonist to admit liability, and trigger the final explosive charge as monolith feedback surges through the core.",
+        "dialogue": "Your protocol needed my pulse. Take it. Overload, now.",
+        "speaking_character": "Protagonist"
+      },
+      {
+        "scene_number": 10,
+        "slugline": "EXT. OCEAN SURFACE - DAWN",
+        "narrative_goal": "Thorne uses the flickering red o ring alarm light anchor motif that signifies both system health impending structural failure to force the Antagonist to admit liability as the light turns steady white and sinks beneath the clear dawn horizon.",
+        "dialogue": "Look. It stopped flashing red.",
+        "speaking_character": "Protagonist"
+      }
+    ],
+    "treatment_summary": {
+      "logline": "When a corporate security chief discovers his rig is a sacrificial conduit for an ancient monolith, he must sabotage the platform before the eclipse seals the crew's fate forever.",
+      "theme": "The cost of blind loyalty to a system that views human life as disposable currency.",
+      "want_vs_need": "Thorne wants to uphold the 'Deep Protocol' (order/control) but needs to accept the chaos of human agency (truth/sacrifice).",
+      "plant_and_payoff_map": [
+        {
+          "plant": "A flickering 'Red O-Ring' alarm light (the Anchor Motif) that signifies both system health and impending structural failure.",
+          "payoff": "The alarm light turns steady white during the collapse, signifying the transition from 'Protocol' to 'Freedom'.",
+          "payoff_scene": 10
+        },
+        {
+          "plant": "Thorne\u2019s biometric security key (hard-coded to his pulse).",
+          "payoff": "Thorne uses his own heart-rate spike during the final confrontation to overload the system's biometric lock.",
+          "payoff_scene": 9
+        }
+      ],
+      "acts": [
+        {
+          "act_number": 1,
+          "act_title": "Act 1 \u2014 Cold Open & Threshold",
+          "start_scene": 1,
+          "end_scene": 2,
+          "dramatic_goal": "Establish the lethal stakes and force Thorne into a irreversible choice.",
+          "key_beat": "Thorne witnesses the 'Black Pulse'\u2014the anchor motif\u2014and chooses to silence a witness to maintain protocol."
+        },
+        {
+          "act_number": 2,
+          "act_title": "Act 2 \u2014 Escalation & Midpoint Reversal",
+          "start_scene": 3,
+          "end_scene": 5,
+          "dramatic_goal": "Escalate the threat from external to internal sabotage.",
+          "key_beat": "Midpoint: Thorne discovers the rig's drill is not for oil, but for 'tuning' the trench monolith."
+        },
+        {
+          "act_number": 3,
+          "act_title": "Act 3 \u2014 Descent & Twist Convergence",
+          "start_scene": 6,
+          "end_scene": 8,
+          "dramatic_goal": "Converge clues and force a confrontation with the Antagonist.",
+          "key_beat": "The 'Oath Cost': Thorne is forced to sacrifice his own security clearance to bypass the rig's self-destruct lock."
+        },
+        {
+          "act_number": 4,
+          "act_title": "Act 4 \u2014 Convergent Climax & Echo",
+          "start_scene": 9,
+          "end_scene": 10,
+          "dramatic_goal": "Resolve the conflict through active, sacrificial choice.",
+          "key_beat": "Thorne destroys the platform, echoing the cold open with a final, redemptive act."
+        }
+      ]
+    }
+  }
+}

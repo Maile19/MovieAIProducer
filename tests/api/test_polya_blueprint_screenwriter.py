@@ -57,15 +57,20 @@ def test_get_act_bounds_scaling():
 
 
 def test_determine_scene_duration_pacing():
-    """STEP 1: uniform neutral duration; legacy mode locks removed."""
-    assert _determine_scene_duration(1, "dynamic") == 10.0
-    assert _determine_scene_duration(2, "dynamic") == 10.0
-    assert _determine_scene_duration(3, "dynamic") == 10.0
-    assert _determine_scene_duration(4, "dynamic") == 10.0
-    assert _determine_scene_duration(5, "dynamic") == 10.0
-    assert _determine_scene_duration(1, "flat_5s") == 10.0
-    assert _determine_scene_duration(2, "flat_10s") == 10.0
-    assert _determine_scene_duration(3, "flat_15s") == 10.0
+    """Dynamic-only pacing: every mode normalizes to dynamic, always <10s.
+
+    Flat 5s/10s/15s presets are removed; per-act dynamic bases rise
+    7.0s -> 9.0s with act tension so the dialogue word cap scales with
+    duration (WPS) while every scene stays strictly under 10 seconds.
+    """
+    assert _determine_scene_duration(1, "dynamic") == 7.0
+    assert _determine_scene_duration(2, "dynamic") == 8.0
+    assert _determine_scene_duration(3, "dynamic") == 8.5
+    assert _determine_scene_duration(4, "dynamic") == 9.0
+    assert _determine_scene_duration(5, "dynamic") == 9.0
+    for mode in ("flat_5s", "flat_10s", "flat_15s", "unknown-mode", None):
+        for act in range(1, 6):
+            assert _determine_scene_duration(act, mode) < 10.0
 
 
 def test_generate_master_treatment_with_cast_and_bible():
@@ -390,21 +395,28 @@ def test_strict_llm_mode_no_mock_fallback_on_failure():
         assert "Sensor perimeter" not in err_msg
         assert "defensive grid" not in err_msg
 
-        # 2. generate_act_scenes must fail with RuntimeError
-        with pytest.raises(RuntimeError) as exc_info2:
-            asyncio.run(
-                engine.generate_act_scenes(
-                    act_number=1,
-                    total_scenes=50,
-                    duration_mode="dynamic",
-                    premise="Failure scenario",
-                    blueprint_contract=_contract(),
-                )
+        # 2. generate_act_scenes: Strict mode still forbids mock fallback —
+        # no fabricated scenes are returned. Per the partial contract the
+        # act returns every scene as a specific per-scene failure instead
+        # of raising (valid scenes, had any succeeded, would be kept).
+        act_result = asyncio.run(
+            engine.generate_act_scenes(
+                act_number=1,
+                total_scenes=50,
+                duration_mode="dynamic",
+                premise="Failure scenario",
+                blueprint_contract=_contract(),
             )
-        err_msg2 = str(exc_info2.value)
-        assert "timed out" in err_msg2 or "failed" in err_msg2
-        assert "World Ordinary Life" not in err_msg2
-        assert "Sensor perimeter" not in err_msg2
+        )
+        assert act_result["scenes"] == []
+        assert act_result["used_fallback"] is False
+        assert act_result["partial"] is True
+        assert act_result["failed_scenes"] == list(range(1, 13))
+        for failure in act_result["scene_failures"]:
+            assert "timed out" in failure["error"]
+        result_text = str(act_result)
+        assert "World Ordinary Life" not in result_text
+        assert "Sensor perimeter" not in result_text
 
 
 

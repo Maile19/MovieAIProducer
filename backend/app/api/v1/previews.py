@@ -956,7 +956,7 @@ async def generate_project_concept_preview(
             sha256_checksum=sha_ck,
             file_size_bytes=file_sz,
             mime_type=res_mime,
-            duration_seconds=10.0,
+            duration_seconds=9.0,
         )
         session.add(asset)
 

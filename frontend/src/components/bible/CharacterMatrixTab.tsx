@@ -45,6 +45,7 @@ import {
   FlowProxyStatus,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { loadLlmConfig, toRequestPayload } from "@/lib/llmConfig";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
 import AIRenderProviderCard from "@/components/AIRenderProviderCard";
 import FreeGeneratePortals from "@/components/FreeGeneratePortals";
@@ -640,6 +641,8 @@ export default function CharacterMatrixTab({
         preferred_count: preferredCastCount || undefined,
         additional_notes: castAdditionalNotes.trim() || undefined,
         replace_existing: true,
+        // Same active provider config as the 50-Scene page (localStorage).
+        llm_config: toRequestPayload(loadLlmConfig()),
       });
       setGenerateCastModalOpen(false);
       setCastAdditionalNotes("");
@@ -660,6 +663,7 @@ export default function CharacterMatrixTab({
       const res = await api.bible.generateOneCharacter(projectId, {
         preferred_role: addOnePreferredRole,
         custom_directive: addOneCustomDirective.trim() || undefined,
+        llm_config: toRequestPayload(loadLlmConfig()),
       });
       setAddOneModalOpen(false);
       setAddOneCustomDirective("");
@@ -684,6 +688,7 @@ export default function CharacterMatrixTab({
       await api.bible.regenerateCharacter(projectId, selectedChar.id, {
         custom_directive: regenCustomDirective.trim() || undefined,
         preserve_role: regenPreserveRole,
+        llm_config: toRequestPayload(loadLlmConfig()),
       });
       setRegenModalOpen(false);
       setRegenCustomDirective("");
@@ -775,6 +780,7 @@ export default function CharacterMatrixTab({
       }
       const res = await api.bible.autoGenerateCharacter(projectId, {
         llm_provider: addCharLLMProvider,
+        llm_config: toRequestPayload(loadLlmConfig()),
         mode,
         current_draft: {
           name: newCharName,

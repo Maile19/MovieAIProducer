@@ -261,6 +261,9 @@ def test_cold_open_treatment_and_act_scenes_generation(client: TestClient, auth_
                 "narrative_goal": f"Slapstick beat {i}: cold open plant anchor motif payoff echo, want need subtext theme, fair twist clue revelation, comic irony intimacy complication release, active choice sacrifice converges",
                 "primary_character": "Bloop",
                 "dialogue": "",
+                # Non-verbal comedy: dialogue content rides dialogue_lines
+                # (scene contract requires non-empty dialogue or lines).
+                "dialogue_lines": [{"speaker": "Bloop", "line": f"[SFX: slapstick gag {i}]"}],
                 "duration_seconds": 10.0 if i <= 3 else 15.0,
             }
             for i in range(1, 13)
@@ -324,10 +327,12 @@ def test_cold_open_treatment_and_act_scenes_generation(client: TestClient, auth_
         sc3 = next(s for s in scenes if s["scene_number"] == 3)
         sc4 = next(s for s in scenes if s["scene_number"] == 4)
 
-        # Verify Cold Open durations: 10s each = 30s total
-        assert sc1["duration_target"] == 10.0
-        assert sc2["duration_target"] == 10.0
-        assert sc3["duration_target"] == 10.0
+        # Q1 (user decision): scene durations are content-derived and
+        # always < 10s — the legacy dynamic 15/20/20/30 pricing is retired
+        # on the generation path (_determine_scene_duration remains only
+        # as the legacy pricing helper for non-generation callers).
+        for _sc in (sc1, sc2, sc3):
+            assert 6.0 <= _sc["duration_target"] < 10.0
         # 2 shots each = 6 shots total across scenes 1 to 3
         assert sc1["shots_count"] == 2
         assert sc2["shots_count"] == 2

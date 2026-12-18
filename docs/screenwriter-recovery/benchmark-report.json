@@ -1,63 +1,63 @@
 {
   "stored": {
     "deep_protocol": {
-      "title": "Deep Protocol: Zero Hour",
-      "stored_scenes": 50,
-      "planned_scenes": 200,
-      "integrity_overall": 42,
+      "title": "Deep Protocol: Zero Hour (Recovery)",
+      "stored_scenes": 0,
+      "planned_scenes": 50,
+      "integrity_overall": 75,
       "critical_violations": [
-        "severe semantic repetition across scenes",
-        "payoff for 'Cold-open flashing amber security seal on Sector 9 bulkhead ' targets scene 185 but only 50 scenes generated",
-        "payoff for 'Orin Weaver-Born's rhythmic diagnostic tapping mimicking the' targets scene 142 but only 50 scenes generated",
-        "payoff for 'Kiran Brightshield's hidden analog schematic tucked inside t' targets scene 138 but only 50 scenes generated",
+        "payoff for 'The 'Safety Override Key' (a physical magnetic fob), initial' targets scene 48 but only 0 scenes generated",
+        "payoff for 'A recurring radio frequency static that sounds like a rhythm' targets scene 45 but only 0 scenes generated",
+        "act 1 has no generated scenes",
         "act 2 has no generated scenes",
         "act 3 has no generated scenes",
         "act 4 has no generated scenes"
       ],
       "checks": {
         "causal_progression": {
-          "status": "skipped",
-          "score": null
-        },
-        "semantic_repetition": {
-          "status": "warn",
-          "score": 1
-        },
-        "character_consistency": {
-          "status": "warn",
+          "status": "pass",
           "score": 100
         },
+        "semantic_repetition": {
+          "status": "pass",
+          "score": 100
+        },
+        "character_consistency": {
+          "status": "pass",
+          "score": 0
+        },
         "dramatic_conflict": {
-          "status": "skipped",
-          "score": null
+          "status": "pass",
+          "score": 100
         },
         "emotional_progression": {
-          "status": "skipped",
-          "score": null
+          "status": "pass",
+          "score": 100
         },
         "scene_purpose": {
-          "status": "skipped",
-          "score": null
+          "status": "pass",
+          "score": 100
         },
         "setup_payoff": {
           "status": "warn",
-          "score": 25
+          "score": 50
         },
         "dialogue_similarity": {
           "status": "pass",
           "score": 100
         },
         "narrative_continuity": {
-          "status": "warn",
-          "score": 0
+          "status": "pass",
+          "score": 100
         },
         "act_structure": {
           "status": "warn",
-          "score": 25
+          "score": 0
         }
       },
       "completeness_status": "PARTIAL_DRAFT",
       "missing_acts": [
+        1,
         2,
         3,
         4
@@ -119,14 +119,14 @@
   },
   "live": {
     "total_scenes_requested": 50,
-    "elapsed_seconds": 106.8,
+    "elapsed_seconds": 544.2,
     "beat_sheet_source": "llm_treatment",
     "treatment_diagnostics": {
       "phase": "treatment",
       "model": "geminis",
       "temperature": 0.7,
-      "prompt_chars": 16504,
-      "estimated_tokens": 4126,
+      "prompt_chars": 13622,
+      "estimated_tokens": 3405,
       "blueprint_version": "6.1.0",
       "blueprint_slug": "master_screenwriter_blueprint",
       "retry_count": 0
@@ -135,43 +135,43 @@
     "acts": {
       "1": {
         "scenes": 12,
-        "blueprint_quality_score": 97,
-        "integrity_overall": 90,
+        "blueprint_quality_score": 95,
+        "integrity_overall": 78,
         "beat_sheet_source": "llm_treatment"
       },
       "2": {
         "scenes": 13,
-        "blueprint_quality_score": 97,
-        "integrity_overall": 90,
+        "blueprint_quality_score": 98,
+        "integrity_overall": 80,
         "beat_sheet_source": "llm_treatment"
       },
       "3": {
         "scenes": 13,
-        "blueprint_quality_score": 97,
-        "integrity_overall": 89,
+        "blueprint_quality_score": 95,
+        "integrity_overall": 88,
         "beat_sheet_source": "llm_treatment"
       },
       "4": {
         "scenes": 12,
-        "blueprint_quality_score": 97,
-        "integrity_overall": 89,
+        "blueprint_quality_score": 98,
+        "integrity_overall": 90,
         "beat_sheet_source": "llm_treatment"
       }
     },
     "scenes_generated": 50,
-    "integrity_overall": 97,
+    "integrity_overall": 100,
     "integrity_critical": [],
     "evaluation_status": "evaluated",
     "dimensions": {
-      "story_structure": 55,
-      "character_psychology": 47,
-      "dramatic_conflict": 54,
-      "dialogue_quality": 43,
-      "cinematic_storytelling": 50,
-      "originality_emotional_impact": 41
+      "story_structure": 56,
+      "character_psychology": 46,
+      "dramatic_conflict": 50,
+      "dialogue_quality": 40,
+      "cinematic_storytelling": 60,
+      "originality_emotional_impact": 42
     },
-    "weighted_score_uncapped": 49,
-    "effective_score": 49,
+    "weighted_score_uncapped": 50,
+    "effective_score": 50,
     "completeness": {
       "complete": true,
       "status": "COMPLETE",
@@ -189,364 +189,369 @@
     "scenes": [
       {
         "scene_number": 1,
-        "slugline": "INT. DRILLING RIG - COMMAND DECK - NIGHT",
-        "narrative_goal": "Marcus attempts to halt the drill as seismic pressure causes the rig to buckle, but Vespera overrides his command.",
-        "dialogue": "Pressure is red-lining, Vespera. The amber light is pulsing a warning we can't ignore. Shut down the primary drive before the hull shears.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. DRILLING PLATFORM - NIGHT",
+        "narrative_goal": "Thorne attempts to hold the drill deck crew in place as violet light pulls a deckhand toward the sea, and he slams the lockdown that traps everyone inside.",
+        "dialogue": "The crane is swinging toward me, magnets locked!",
+        "speaking_character": "Deckhand"
       },
       {
         "scene_number": 2,
-        "slugline": "INT. RIG - CORRIDOR - NIGHT",
-        "narrative_goal": "Marcus navigates the collapsing corridor, realizing the rig is sinking faster than the structural integrity reports predicted.",
-        "dialogue": "[SFX: Heavy metallic groaning] Keep moving. The bulkhead is buckling. If we don't hit the primary ladder, we're going down with the foundation.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. COMMAND CENTER - CONTINUOUS",
+        "narrative_goal": "Thorne attempts to restore the dead command monitors while clutching his pocket watch, then orders the feed sealed and hides the anomaly from the crew.",
+        "dialogue": "Screens are dead. Log shows a clean shutdown.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 3,
-        "slugline": "INT. RIG - CONTROL HUB - NIGHT",
-        "narrative_goal": "Marcus witnesses the data corruption and realizes the anomaly is an intelligent, non-mechanical force.",
-        "dialogue": "This isn't a mechanical failure. The system logs are rewriting themselves. It\u2019s not just a tremor; it\u2019s responding to us.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. DRILL DECK - DAY",
+        "narrative_goal": "Thorne attempts to force the lead engineer to explain the violet anomaly on the drill deck, and the engineer admits the drill struck a built structure before begging him not to log it.",
+        "dialogue": "What did the drill hit at four thousand meters?",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 4,
-        "slugline": "INT. SECURITY OFFICE - DAY",
-        "narrative_goal": "Marcus bypasses corporate firewalls to confirm the rig was sent to the trench specifically for the monolith.",
-        "dialogue": "They didn't send us to drill oil. They sent us to wake it up. Every encrypted log confirms the target coordinates were pre-set.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. THORNE'S QUARTERS - NIGHT",
+        "narrative_goal": "Thorne attempts to open the encrypted black box log in his quarters, hits his own corporate firewall, and uses his override to expose a scheduled anomaly.",
+        "dialogue": "Open the black box log. My clearance, now.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 5,
-        "slugline": "INT. ENGINEERING BAY - DAY",
-        "narrative_goal": "Marcus secures Orin's cooperation after identifying the amber light as a status indicator for the monolith's containment.",
-        "dialogue": "That amber light isn't a drill status. It\u2019s a containment seal. We\u2019re not mining the trench, Marcus. We\u2019re dismantling the lid.",
-        "speaking_character": "Orin Weaver-Born"
+        "slugline": "INT. CORRIDOR - NIGHT",
+        "narrative_goal": "Thorne attempts to pass through the corridor bulkhead as the same alarm repeats and violet light pulses, and he smashes the control panel to force the door open.",
+        "dialogue": "This alarm. I heard this exact pattern before.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 6,
-        "slugline": "INT. COMM-STATION - DAY",
-        "narrative_goal": "Maren discovers the rig is self-jamming and begins constructing a bypass to alert the outside world.",
-        "dialogue": "The jamming isn't external. The rig is broadcasting its own interference. I'm building a bypass, but I need a clear window to transmit.",
-        "speaking_character": "Maren Kross"
+        "slugline": "INT. BRIDGE - NIGHT",
+        "narrative_goal": "Thorne attempts to reach HQ through the satellite uplink on the bridge, sees the signal jammed while HQ watches, and turns to his second-in-command instead of asking for help again.",
+        "dialogue": "Uplink is live, sir. HQ is receiving us.",
+        "speaking_character": "Second-in-Command"
       },
       {
         "scene_number": 7,
-        "slugline": "INT. VESPERA'S OFFICE - DAY",
-        "narrative_goal": "Vespera confronts Marcus about his unauthorized access to the rig's encrypted logs, neutralizing his authority by assigning Bram to shadow his every move.",
-        "dialogue": "Your curiosity is a liability, Marcus. The amber light remains my concern. Bram will ensure your focus stays strictly on security protocols.",
-        "speaking_character": "Vespera Vane"
+        "slugline": "INT. BRIDGE - CONTINUOUS",
+        "narrative_goal": "Thorne confronts Miller on the bridge and lies that the black box log was corrupted to test whether Miller forwards the anomaly to the company.",
+        "dialogue": "Did you forward the black box log to HQ, Miller?",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 8,
-        "slugline": "INT. CORRIDOR - DAY",
-        "narrative_goal": "Bram physically shadows Marcus, creating a suffocating pressure that forces Marcus to acknowledge he is no longer a commander, but a target.",
-        "dialogue": "Walk, Cole. Don't look back. I'm paid to watch your shadow, and I don't mind if it gets a little shorter.",
-        "speaking_character": "Bram Hollowed"
+        "slugline": "INT. MESS HALL - NIGHT",
+        "narrative_goal": "Thorne enters the mess hall and cancels the lockdown order to keep the panicking crew seated together as violet light pulses through the portholes.",
+        "dialogue": "Quiet. Eyes on me, not the portholes.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 9,
-        "slugline": "INT. CAFETERIA - DAY",
-        "narrative_goal": "Marcus attempts to normalize the crew's mounting panic by delivering a dry, cynical joke about the rig's failing synthetic food supply.",
-        "dialogue": "At least the synthetic sludge doesn't have a pulse. If it starts screaming back, then we should really start worrying about the menu.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. MESS HALL - LATER",
+        "narrative_goal": "Thorne confronts the cook beside the leaking coffee machine and drinks the blue fluid from a mug while the cook lists three ruined menu items.",
+        "dialogue": "Soup's diesel, coffee's blue, bread hums. Five stars.",
+        "speaking_character": "Cook"
       },
       {
         "scene_number": 10,
-        "slugline": "INT. RIG - LOWER DECK - DAY",
-        "narrative_goal": "Marcus discovers the intentional sabotage points while fending off Bram's tactical team, confirming the rig's destruction is a calculated corporate necessity.",
-        "dialogue": "These bypasses aren't accidents. Someone wanted this deck to flood. Get out of my way, Bram, or I'll make sure you go down with it.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. DRILL FLOOR - NIGHT",
+        "narrative_goal": "Thorne kneels beside the humming monolith fragment on the drill floor and seals the bulkhead to isolate the floor while magnetic interference scrambles his scanner.",
+        "dialogue": "Miller, seal this floor. Now. No one enters.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 11,
-        "slugline": "INT. COMMAND DECK - DAY",
-        "narrative_goal": "Marcus reports a fabricated success to Vespera to buy time, successfully masking his true intent despite her intense scrutiny.",
-        "dialogue": "The lower deck is secure, Director. Just a pressure fluctuation. We are back on schedule for the extraction. Nothing to report.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. DRILL FLOOR - CONTINUOUS",
+        "narrative_goal": "Thorne braces against falling debris as an explosion rocks the drill floor and drives him through the stairwell toward the next deck.",
+        "dialogue": "Deck collapsing, sir! Falling debris, move now!",
+        "speaking_character": "Miller"
       },
       {
         "scene_number": 12,
-        "slugline": "EXT. RIG DECK - NIGHT",
-        "narrative_goal": "Marcus severs the rig's primary communication and power lines, fully committing to his rebellion against the corporation as the storm intensifies.",
-        "dialogue": "[SFX: The sound of high-tension cables snapping against the gale-force wind, followed by a deafening, metallic groan of the rig shifting.]",
-        "speaking_character": "None"
+        "slugline": "INT. ESCAPE POD BAY - NIGHT",
+        "narrative_goal": "Thorne tries the escape pod override in the bay and finds the pods welded shut, then turns his tool on the rig controls to sabotage the drill.",
+        "dialogue": "Pods welded shut. Company welded us in, Miller.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 13,
-        "slugline": "INT. ENGINEERING - DAY",
-        "narrative_goal": "Orin and Marcus bypass the reinforced security bulkhead to access the primary power conduits.",
-        "dialogue": "The monolith is pulsing, Marcus. It\u2019s feeding on the rig\u2019s core rhythm. We have to kill the power now.",
-        "speaking_character": "Orin Weaver-Born"
+        "slugline": "INT. VENTILATION SHAFT - NIGHT",
+        "narrative_goal": "Thorne crawls through the ventilation shaft toward the core as his climbing gear fails and he smashes the internal cameras watching him.",
+        "dialogue": "Core access, shaft seven. Moving now.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 14,
-        "slugline": "INT. COMM-STATION - DAY",
-        "narrative_goal": "Maren successfully transmits a distress signal through the corporate jamming network.",
-        "dialogue": "Signal is out. They\u2019ll see the truth now, if anyone is left listening to this frequency.",
-        "speaking_character": "Maren Kross"
+        "slugline": "INT. SERVER ROOM - NIGHT",
+        "narrative_goal": "Thorne pries open the mainframe and forces a voice-recognition lock as the security AI challenges him, then he starts a covert download of the monolith files.",
+        "dialogue": "Open harvest files. Monolith core schematics.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 15,
-        "slugline": "INT. VESPERA'S OFFICE - DAY",
-        "narrative_goal": "Vespera discovers Marcus's treason via system logs and orders Bram to neutralize him.",
-        "dialogue": "Cole has compromised the protocol. Find him. Leave nothing behind but the silence.",
-        "speaking_character": "Vespera Vane"
+        "slugline": "INT. SERVER ROOM - CONTINUOUS",
+        "narrative_goal": "Thorne fights off the security team with a fire extinguisher to protect the downloading drive, then warns the officers outnumbering him that HQ plans to sacrifice them too.",
+        "dialogue": "Stop! Check your orders. You're on it too.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 16,
-        "slugline": "INT. RIG - SERVICE TUNNELS - DAY",
-        "narrative_goal": "Marcus navigates the tight maintenance shafts to evade Bram's pursuit.",
-        "dialogue": "Nowhere to run, Marcus. The walls are closing in, and I\u2019m the only one with the key.",
-        "speaking_character": "Bram Hollowed"
+        "slugline": "INT. MAINTENANCE TUNNEL - NIGHT",
+        "narrative_goal": "Thorne finds injured Miller hiding in the maintenance tunnel and treats his wound despite Miller's fear, then reveals his sabotage plan and Miller agrees to move with him.",
+        "dialogue": "Stay back! You'll lock us down again.",
+        "speaking_character": "Miller"
       },
       {
         "scene_number": 17,
-        "slugline": "INT. STORAGE - DAY",
-        "narrative_goal": "Marcus justifies his actions to Orin as a contract fulfillment to hide his growing empathy for the crew.",
-        "dialogue": "I\u2019m just finishing the contract, Orin. Don't mistake this for charity. These people are liabilities, nothing more.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. STORAGE ROOM - NIGHT",
+        "narrative_goal": "Thorne tells the hiding crew he is securing company assets while he guides them toward the escape route, and Miller challenges his motives until Thorne accepts leading them.",
+        "dialogue": "Stay quiet. I'm securing company assets here.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 18,
-        "slugline": "INT. MONOLITH ROOM - DAY",
-        "narrative_goal": "Marcus witnesses the monolith's activation and realizes it requires a human catalyst to function.",
-        "dialogue": "It isn't an energy source. It\u2019s a hunger. It needs a soul to wake up.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. CORRIDOR - NIGHT",
+        "narrative_goal": "Thorne and Miller race up the tilting corridor as gravity fails and the platform sinks, forcing them to abandon the lower deck and climb for the top deck.",
+        "dialogue": "Floor's moving! We're sinking!",
+        "speaking_character": "Miller"
       },
       {
         "scene_number": 19,
-        "slugline": "INT. COMMAND DECK - DAY",
-        "narrative_goal": "Vespera overrides the rig's safety protocols to initiate the monolith's activation sequence.",
-        "dialogue": "Initiate the sequence. The monolith requires a human catalyst to bridge the gap. Do not let the crew interfere with the harvest.",
-        "speaking_character": "Vespera Vane"
+        "slugline": "INT. STAIRWELL - NIGHT",
+        "narrative_goal": "Thorne catches Miller as he falls on the tilting stairwell and hauls him through the heavy steel door to the top deck despite his own exhaustion.",
+        "dialogue": "Hold on\u2014I've got you. Don't let go.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 20,
-        "slugline": "INT. CORRIDOR - DAY",
-        "narrative_goal": "Marcus and his allies realize they are trapped by the lockdown and decide to fight back.",
-        "dialogue": "They\u2019ve sealed the bulkheads. If we don\u2019t break through now, we\u2019re just fuel for their machine. Grab whatever you can find. We move.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. DRILL DECK - NIGHT",
+        "narrative_goal": "Thorne shields his eyes against the blinding intensity and steps back as the fully exposed monolith pulses like an alien beacon above the drill deck and the Antagonist appears behind him.",
+        "dialogue": "That's not rock. It's a beacon\u2014it's calling something.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 21,
-        "slugline": "INT. ENGINEERING - DAY",
-        "narrative_goal": "Marcus interrupts the rig's internal propaganda by broadcasting a direct appeal to the crew.",
-        "dialogue": "Listen to me. They aren't saving this rig. They are sacrificing us to wake that thing. Pick up your tools. Fight for your lives.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. DRILL DECK - CONTINUOUS",
+        "narrative_goal": "Thorne confronts the Antagonist and raises his weapon, but the Antagonist calmly explains he was built as an experiment and Thorne rejects his logic as the Antagonist leaves.",
+        "dialogue": "You knew. You fed us to that light.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 22,
-        "slugline": "INT. RIG - MAIN DECK - DAY",
-        "narrative_goal": "Marcus leads the crew in a violent, successful skirmish against Bram's security forces.",
-        "dialogue": "Hold the line! If they reach the deck, the director will have our heads. Drop them where they stand!",
-        "speaking_character": "Bram Hollowed"
+        "slugline": "INT. COMMAND CENTER - NIGHT",
+        "narrative_goal": "Thorne jams his override key into the command console and forces the locked system until the monolith's energy surges through it, revealing the system is wired to the monolith and he must tear the link out physically.",
+        "dialogue": "Override locked again. It won't take your code.",
+        "speaking_character": "Miller"
       },
       {
         "scene_number": 23,
-        "slugline": "INT. VESPERA'S OFFICE - DAY",
-        "narrative_goal": "Vespera observes the rebellion and realizes Marcus is a threat, prompting her to set a trap.",
-        "dialogue": "He\u2019s more resilient than the projections suggested. Let him reach the bridge. I want him to see the final step before he dies.",
-        "speaking_character": "Vespera Vane"
+        "slugline": "INT. WORKSHOP - NIGHT",
+        "narrative_goal": "Thorne strips workshop parts to build a bomb against the ticking clock, discovers it needs a power source, and fits his pocket watch into the core as the alarm triggers.",
+        "dialogue": "No charge left. That bomb's dead metal.",
+        "speaking_character": "Miller"
       },
       {
         "scene_number": 24,
-        "slugline": "INT. COMMAND DECK - DAY",
-        "narrative_goal": "Marcus reclaims the command deck, only to realize the monolith's activation is automated and unstoppable.",
-        "dialogue": "It\u2019s locked, Marcus. The sequence is self-sustaining now. We can\u2019t pull the plug. We\u2019re already inside the blast radius.",
-        "speaking_character": "Orin Weaver-Born"
+        "slugline": "INT. CORRIDOR - NIGHT",
+        "narrative_goal": "Thorne uses the mention protocol 99 evacuation emergency code that never arrives to force the Antagonist to reveal Protocol 99 is a containment protocol sealing the rig, and Thorne sprints through the moving corridor walls as they seal.",
+        "dialogue": "Protocol 99: containment. No evacuation arrives.",
+        "speaking_character": "Antagonist"
       },
       {
         "scene_number": 25,
-        "slugline": "INT. ENGINEERING - NIGHT",
-        "narrative_goal": "Marcus instructs Orin to initiate a total purge of the rig's structural integrity, accepting that the platform's destruction is the only way to disable the monolith's human catalyst.",
-        "dialogue": "Forget the override, Orin. We can't stop the signal, so we burn the platform. Purge the main deck. Make sure no human catalyst remains for that thing.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. HATCH - NIGHT",
+        "narrative_goal": "Trapped by rising water in the hatch, Thorne sacrifices his gear to force the heavy hatch open, using the mention protocol 99 evacuation emergency code that never arrives to reveal the containment seal locking him in.",
+        "dialogue": "Water rising. Hatch won't budge. Release that seal.",
+        "speaking_character": "Thorne"
       },
       {
         "scene_number": 26,
-        "slugline": "INT. RIG - LOWER DECK - NIGHT",
-        "narrative_goal": "Marcus and Orin navigate the collapsing lower levels to reach the core, realizing the rig's structural integrity has reached a point of no return.",
-        "dialogue": "The bulkhead is buckling, Marcus. If we don't reach the core now, the entire platform will slide into the trench.",
-        "speaking_character": "Orin Weaver-Born"
+        "slugline": "INT. LOWER DECKS - NIGHT",
+        "narrative_goal": "Thorne wades through rising black water in the flooded lower decks, sweeping his light across submerged consoles until he finds the survivors alive beyond a bulkhead and pulls them toward the ladder to lead them out.",
+        "dialogue": "Hello? Answer me. Light's still moving.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 27,
-        "slugline": "INT. COMM-STATION - NIGHT",
-        "narrative_goal": "Maren holds her position against corporate soldiers to ensure the distress signal broadcasts, choosing to remain behind as the rig destabilizes.",
-        "dialogue": "Signal is out. Don't look for me. Just make sure they see the truth of what we were guarding.",
-        "speaking_character": "Maren Kross"
+        "slugline": "INT. LOWER DECKS - CONTINUOUS",
+        "narrative_goal": "Thorne rallies the frightened survivors in the flooded lower decks, ordering them to focus on his voice while the monolith's hum pulls their attention, and he steadies them into a team moving upward.",
+        "dialogue": "Eyes on me. Not the hum. My voice only.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 28,
-        "slugline": "INT. CORRIDOR - NIGHT",
-        "narrative_goal": "Marcus confronts Bram in a final struggle, realizing the enforcer is merely a disposable pawn of Vespera's agenda.",
-        "dialogue": "You're dying for a ghost, Bram. Vespera doesn't even know your name.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. SERVICE ELEVATOR - NIGHT",
+        "narrative_goal": "Thorne rides the service elevator upward with the survivors until mechanical failure strands the car between floors, then pries open the hatch and climbs out to continue the ascent.",
+        "dialogue": "Elevator's dead between floors. Nobody panic.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 29,
-        "slugline": "INT. CORE - NIGHT",
-        "narrative_goal": "Marcus accesses the monolith's logs, revealing that the security protocols he enforced were designed to keep the entity trapped, not to protect the crew.",
-        "dialogue": "It wasn't a resource, Marcus. It was a cage. And you were the lock.",
-        "speaking_character": "Kiran Brightshield"
+        "slugline": "INT. SHAFT - NIGHT",
+        "narrative_goal": "Thorne climbs the elevator shaft as the car drops and falling debris threatens to crush him, pushing a survivor clear through the deck hatch before hauling himself out injured.",
+        "dialogue": "Debris falling! Move clear of the car!",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 30,
-        "slugline": "INT. CORE - NIGHT",
-        "narrative_goal": "Marcus accepts the cost of his previous compliance, choosing to manually trigger the purge mechanism and stay behind to ensure the monolith remains contained.",
-        "dialogue": "I built this cage, Orin. I'm the only one who knows how to seal it shut for good.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. DECK - NIGHT",
+        "narrative_goal": "Thorne reaches the deck and braces his body against the manual release wheel, holding the escape hatch open for the survivors as the sinking platform tears apart around him.",
+        "dialogue": "Release wheel's holding. Others get through first.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 31,
-        "slugline": "INT. COMMAND DECK - NIGHT",
-        "narrative_goal": "Vespera realizes her control over the rig is lost as Marcus initiates the purge, forcing her into a desperate, failed attempt to escape.",
-        "dialogue": "Override it! That asset is worth more than every life on this rig. Do you hear me?",
-        "speaking_character": "Vespera Vane"
+        "slugline": "EXT. DECK - NIGHT",
+        "narrative_goal": "Thorne confronts the Antagonist on the deck with the monolith pulsing behind him, then lunges to attack after realizing the Antagonist is acting as its host.",
+        "dialogue": "You hid inside it all along. Host, not master.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 32,
-        "slugline": "INT. CORE - NIGHT",
-        "narrative_goal": "Marcus manually overrides the containment locks, forcing the monolith to retract as the rig's structural integrity fails.",
-        "dialogue": "The cage is closing, Orin. Hold the pressure steady while I sever the final link. Don't look back.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. DECK - CONTINUOUS",
+        "narrative_goal": "Thorne grapples the Antagonist and swings a crane hook chain into the monolith's flare, changing the fight as the monolith pulses almost fully awake.",
+        "dialogue": "Your hands shake. It's wearing you.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 33,
-        "slugline": "INT. COMM-STATION - NIGHT",
-        "narrative_goal": "Maren broadcasts the final distress signal through the jamming field before the rising water silences her station.",
-        "dialogue": "Signal is clear. The world will know what happened here. It\u2019s quiet now. Finally.",
-        "speaking_character": "Maren Kross"
+        "slugline": "EXT. DECK - NIGHT",
+        "narrative_goal": "Thorne triggers the bomb as a lunar eclipse blacks out the deck, but the charge sparks and fails while the monolith surges.",
+        "dialogue": "Eclipse's covering the moon. Zero Hour's now.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 34,
-        "slugline": "INT. CORE - NIGHT",
-        "narrative_goal": "Marcus forces Orin to evacuate the core, choosing to remain behind to ensure the monolith's permanent containment.",
-        "dialogue": "You\u2019re staying? Marcus, the structure won't hold. We could both make it to the pod.",
-        "speaking_character": "Orin Weaver-Born"
+        "slugline": "INT. CONTROL ROOM - NIGHT",
+        "narrative_goal": "Thorne presses his Pocket Watch into Miller's palm despite the closing alarms, and Miller keeps the watch as Thorne turns to the consoles.",
+        "dialogue": "If this room goes, you take the watch. Not me.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 35,
-        "slugline": "INT. COMMAND DECK - NIGHT",
-        "narrative_goal": "Marcus confronts Vespera, revealing that her corporate asset is a death trap, and leaves her to face the consequences.",
-        "dialogue": "You destroyed everything. That monolith was our future. You've killed us all for nothing.",
-        "speaking_character": "Vespera Vane"
+        "slugline": "INT. CONTROL ROOM - CONTINUOUS",
+        "narrative_goal": "Thorne fires from behind the console as security forces breach the door, then slams the manual lock and seals the room.",
+        "dialogue": "Breach on the left! Get behind the console, now!",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 36,
-        "slugline": "INT. CORE - NIGHT",
-        "narrative_goal": "As the rig plunges into the abyss, Marcus accepts the total darkness and the failure of his mission.",
-        "dialogue": "The lights are dying. It\u2019s over. No more protocols, no more lies. Just the deep.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. CONTROL ROOM - NIGHT",
+        "narrative_goal": "Thorne rewires the failed bomb by bridging his Pocket Watch gear into the trigger circuit despite monolith interference, and the circuit lights again.",
+        "dialogue": "Wiring's fried. Interference keeps killing the circuit.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 37,
-        "slugline": "INT. RIG - ABYSSAL LEVEL - NIGHT",
-        "narrative_goal": "Isolated in the crushing depths, Marcus reflects on his life's meaning before the structure finally collapses.",
-        "dialogue": "[SFX: The groan of twisting metal, followed by the absolute silence of the ocean floor.]",
-        "speaking_character": "None"
+        "slugline": "INT. CONTROL ROOM - NIGHT",
+        "narrative_goal": "Thorne sets the bomb trigger behind the locked door and holds his hand on the detonator, waiting as the eclipse peaks outside.",
+        "dialogue": "Trigger's set. I wait for the peak.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 38,
-        "slugline": "INT. CORE - NIGHT",
-        "narrative_goal": "Marcus sits amidst the failing machinery, waiting for the monolith to fully awaken as the rig undergoes its final collapse.",
-        "dialogue": "[SFX: A low, rhythmic thrumming vibrates through the floor.] The protocol is silent now. Finally, the deep has nothing left to take from us.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. CONTROL ROOM - NIGHT",
+        "narrative_goal": "Thorne braces over the detonator as a falling ceiling panel crashes beside him and the imploding control room tears apart.",
+        "dialogue": "Ceiling's falling. I am not leaving this trigger.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 39,
-        "slugline": "INT. CORE - NIGHT",
-        "narrative_goal": "Marcus initiates the final purge sequence as the monolith begins to pulse with anomalous energy.",
-        "dialogue": "The pressurized safety seal warning light flickering amber is our only countdown. Hold the line, Orin. We finish this now.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. DRILL DECK - NIGHT",
+        "narrative_goal": "Thorne charges past the Antagonist toward the monolith as its energy field throws him back against the sinking deck railing.",
+        "dialogue": "Move. Deck's sinking under us.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 40,
-        "slugline": "INT. COMMAND DECK - NIGHT",
-        "narrative_goal": "Marcus manually overrides the rig's structural integrity, forcing a total collapse to seal the monolith away.",
-        "dialogue": "Structural integrity is failing, Marcus. The ocean is reclaiming the deck. It\u2019s time to let the platform fall.",
-        "speaking_character": "Orin Weaver-Born"
+        "slugline": "EXT. DRILL DECK - CONTINUOUS",
+        "narrative_goal": "Thorne grapples with the Antagonist in the monolith's aura and drives his own shoulder into the Antagonist's chest to break free.",
+        "dialogue": "You can't break containment by hand.",
+        "speaking_character": "Antagonist"
       },
       {
         "scene_number": 41,
-        "slugline": "EXT. OCEAN SURFACE - NIGHT",
-        "narrative_goal": "The rig sinks beneath the waves, leaving only debris and the survivors in the wake of the monolith's disappearance.",
-        "dialogue": "[SFX: The sound of metal groaning under immense pressure, followed by a sudden, absolute silence as the rig vanishes.]",
-        "speaking_character": "None"
+        "slugline": "EXT. DRILL DECK - NIGHT",
+        "narrative_goal": "Thorne hurls the bomb into the monolith's pull and sprints for the deck edge as the device lodges inside the crack.",
+        "dialogue": "Take it. Take all of it.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 42,
-        "slugline": "EXT. RESCUE BOAT - DAY",
-        "narrative_goal": "Marcus watches the horizon, processing the survival of his crew and the cost of his choices.",
-        "dialogue": "They\u2019re all here, Marcus. Every single one of them. You didn't just save the rig, you saved us.",
-        "speaking_character": "Maren Kross"
+        "slugline": "EXT. PLATFORM - NIGHT",
+        "narrative_goal": "Thorne leaps from the exploding platform as fire and debris collapse the monolith behind him.",
+        "dialogue": "Fire's chasing me. I'm jumping\u2014 hold steady!",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 43,
-        "slugline": "INT. DEBRIEFING ROOM - DAY",
-        "narrative_goal": "Marcus realizes that corporate agents have been recording his actions, but he refuses to be framed as the villain.",
-        "dialogue": "Check the logs again. I didn't destroy a corporate asset. I stopped a catastrophe you were too blind to see.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "INT. SECURITY FEED (REPLAY) - NIGHT",
+        "narrative_goal": "Thorne replays the security feed and freezes on the Antagonist issuing the awakening order hours before the alarm sounded.",
+        "dialogue": "Begin the test. Seal the lower decks.",
+        "speaking_character": "Antagonist"
       },
       {
         "scene_number": 44,
-        "slugline": "INT. CORPORATE OFFICE - DAY",
-        "narrative_goal": "Vespera faces the total loss of her project and attempts to bury the evidence of the rig's destruction.",
-        "dialogue": "Wipe the servers. If the public sees what happened out there, this company won't survive the week. Bury it all.",
-        "speaking_character": "Vespera Vane"
+        "slugline": "EXT. OCEAN - NIGHT",
+        "narrative_goal": "Thorne surfaces in the cold ocean and swims toward the rescue boat light as exhaustion drags him under.",
+        "dialogue": "Boat light. I see it. Keep swimming.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 45,
-        "slugline": "INT. APARTMENT - DAY",
-        "narrative_goal": "Marcus sits in silence, finally letting go of his tactical gear to embrace a life defined by stillness rather than survival.",
-        "dialogue": "The silence is the loudest thing I've ever heard. It\u2019s finally quiet.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. BOAT - NIGHT",
+        "narrative_goal": "Thorne claws onto the rescue boat as black waves drag at his legs and turns to stare back at the empty water where the platform vanished.",
+        "dialogue": "Pull me up. It's gone. All of it.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 46,
-        "slugline": "INT. OFFICE - DAY",
-        "narrative_goal": "Marcus reviews safety protocols for a new firm, ensuring his past experience prevents future corporate negligence.",
-        "dialogue": "Redundancy isn't a cost, it's the only insurance against total failure. Fix the protocols now.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. BOAT - CONTINUOUS",
+        "narrative_goal": "Thorne sits dripping on the boat deck and grips the broken analog dead man s switch pocket watch used as fidget talisman until his shaking hand opens and lets it go.",
+        "dialogue": "You kept ticking when nothing else would.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 47,
-        "slugline": "INT. NEW OFFICE - NIGHT",
-        "narrative_goal": "Marcus uses the pressurized safety seal warning light flickering amber to force the corporate auditor to admit liability for the rig's failure.",
-        "dialogue": "Look at the pressurized safety seal warning light flickering amber. It\u2019s not a malfunction, it's the truth of what you buried.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. OCEAN - NIGHT",
+        "narrative_goal": "Protagonist uses the broken analog dead man s switch pocket watch used as fidget talisman to bypass the electronic override and force the Antagonist to admit liability over the radio as the watch falls into the sea and Thorne moves on.",
+        "dialogue": "Hear that click? Your override just died.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 48,
-        "slugline": "EXT. CITY - NIGHT",
-        "narrative_goal": "Marcus stands on his balcony, watching the city lights and realizing that the world continues because he chose to act.",
-        "dialogue": "The stars don't care about our contracts. They just watch us try to survive.",
-        "speaking_character": "Marcus Cole"
+        "slugline": "EXT. HORIZON - DAWN",
+        "narrative_goal": "Thorne grips the rail against the dawn wind and smiles as sunlight spreads over the empty ocean where no platform remains.",
+        "dialogue": "Still here.",
+        "speaking_character": "Protagonist"
       },
       {
         "scene_number": 49,
-        "slugline": "INT. APARTMENT - NIGHT",
-        "narrative_goal": "Marcus closes his eyes, finally shedding the weight of the rig and the monolith, finding peace in his solitude.",
-        "dialogue": "[SFX: The steady, rhythmic ticking of a clock fades into silence.]",
-        "speaking_character": "None"
+        "slugline": "INT. COMPANY HQ - DAY",
+        "narrative_goal": "The Antagonist sits before the silent board and slides the incident folder across the table as the board members close their notebooks and look away.",
+        "dialogue": "No statement. The rig was already lost.",
+        "speaking_character": "Antagonist"
       },
       {
         "scene_number": 50,
-        "slugline": "EXT. OCEAN - NIGHT",
-        "narrative_goal": "The camera pans over the calm, dark ocean surface where the rig once stood, confirming the monolith's threat has been neutralized by the depths.",
-        "dialogue": "[SFX: Gentle, rhythmic waves lapping against the silence of the deep.]",
+        "slugline": "EXT. OCEAN - DAWN",
+        "narrative_goal": "Thorne watches from the boat rail as dawn light spreads across the empty ocean and a faint violet glow fades beneath the waves.",
+        "dialogue": "[SFX: waves fading under dawn wind]",
         "speaking_character": "None"
       }
     ],
     "treatment_summary": {
-      "logline": "When an offshore drilling rig suffers catastrophic mechanical failure during an electromagnetic anomaly, a corporate security chief must dismantle the platform from within to stop his employers from sacrificing the crew to awaken an ancient monolith.",
-      "theme": "The cost of blind loyalty versus the preservation of human life.",
-      "want_vs_need": "Marcus wants to maintain order and his corporate standing (WANT), but he needs to accept the moral responsibility of his actions and prioritize human lives over the monolith's containment (NEED).",
+      "logline": "When a routine deep-sea drilling mission triggers an electromagnetic cataclysm, a cynical corporate security chief must sacrifice his loyalty to a corrupt conglomerate to sabotage a monolith-awakening protocol before the lunar eclipse seals the crew's fate.",
+      "theme": "The cost of blind obedience versus the moral necessity of human preservation.",
+      "want_vs_need": "Thorne wants to protect the company's protocol to feel secure, but he needs to accept that human life holds more value than any system.",
       "plant_and_payoff_map": [
         {
-          "plant": "A pressurized 'Safety Seal' warning light (flickering amber)",
-          "payoff": "The light turns solid crimson during the final purge sequence, signifying the irreversible choice of the crew's survival over corporate assets.",
+          "plant": "A broken, analog 'Dead Man's Switch' pocket watch used as a fidget-talisman.",
+          "payoff": "Thorne uses the watch's internal mechanism to bypass the electronic override in the final sabotage.",
           "payoff_scene": 47
+        },
+        {
+          "plant": "The mention of 'Protocol 99' (the evacuation emergency code that never arrives).",
+          "payoff": "Realization that Protocol 99 is actually a 'containment' protocol that seals the rig from the outside.",
+          "payoff_scene": 24
         }
       ],
       "acts": [
@@ -555,32 +560,32 @@
           "act_title": "Act 1 \u2014 Cold Open & Threshold",
           "start_scene": 1,
           "end_scene": 12,
-          "dramatic_goal": "Establish the rig's precarious state and Marcus's initial loyalty, culminating in his realization that he is being used.",
-          "key_beat": "Marcus discovers the 'Ghost Signal' in the encrypted logs while the rig begins to collapse."
+          "dramatic_goal": "Establish the platform's volatility and Thorne's rigid adherence to protocol until the crisis forces a breach.",
+          "key_beat": "Thorne discovers the 'black box' data that contradicts the official mission parameters."
         },
         {
           "act_number": 2,
           "act_title": "Act 2 \u2014 Escalation & Midpoint Reversal",
           "start_scene": 13,
           "end_scene": 25,
-          "dramatic_goal": "Marcus aligns with Orin and Maren to subvert corporate control, facing Vespera's direct, lethal opposition.",
-          "key_beat": "Midpoint Reversal: Marcus realizes the monolith isn't just an energy source\u2014it's a beacon requiring a 'human catalyst' for activation."
+          "dramatic_goal": "Escalate the physical threat and reveal the true nature of the monolith, forcing Thorne to choose sides.",
+          "key_beat": "Midpoint reversal: The corporation (Antagonist) reveals the crew are intended sacrifices to stabilize the monolith."
         },
         {
           "act_number": 3,
           "act_title": "Act 3 \u2014 Descent & Twist Convergence",
           "start_scene": 26,
           "end_scene": 38,
-          "dramatic_goal": "The crew's survival becomes the singular focus; Marcus must pay the price for his earlier compliance.",
-          "key_beat": "The Twist: Kiran Brightshield\u2019s logs reveal that the 'security protocol' Marcus enforced was actually a containment system for the monolith, not the crew."
+          "dramatic_goal": "The descent into chaos where Thorne must pay the price for his previous silence.",
+          "key_beat": "The convergence of clues confirms the 'Zero Hour' eclipse is the trigger for the monolith's activation."
         },
         {
           "act_number": 4,
           "act_title": "Act 4 \u2014 Convergent Climax & Echo",
           "start_scene": 39,
           "end_scene": 50,
-          "dramatic_goal": "Final confrontation with Vespera and the platform's destruction to prevent the monolith's activation.",
-          "key_beat": "Marcus sacrifices his own safety to trigger the emergency purge, mirroring the cold open's sacrifice but for the sake of the crew."
+          "dramatic_goal": "The final sabotage and confrontation, forcing Thorne to abandon his 'corporate shield' identity to save the survivors.",
+          "key_beat": "Thorne makes the final, irreversible sacrifice to destroy the platform."
         }
       ]
     }

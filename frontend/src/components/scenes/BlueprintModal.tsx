@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowDown,
@@ -37,9 +37,14 @@ import {
 } from "@/lib/llmConfig";
 import LlmConfigCard from "@/components/scenes/LlmConfigCard";
 import StorylineImportPanel from "@/components/scenes/StorylineImportPanel";
+import LiveGenerationLog from "@/components/scenes/LiveGenerationLog";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
+import {
+  resolveScaleMismatch,
+  resolveSyncedSelectedScenes,
+} from "@/lib/storyboardScale";
 
-export type DurationMode = "dynamic" | "flat_10s" | "flat_15s" | "flat_5s";
+export type DurationMode = "dynamic";
 export type StructureType = "3_act" | "4_act" | "youtube_viral" | "5_act";
 export type ColdOpenMode =
   | "in_media_res_30s"
@@ -95,6 +100,11 @@ interface BlueprintModalProps {
   existingScenesCount: number;
   presetDefaults?: Record<string, any>;
   projectStyleCode?: string;
+  /** Storyboard scale confirmed BEFORE opening Blueprint Config (50|100|200|300|400|450). Wins over stale contract totals. */
+  initialTotalScenes?: number;
+  storyboardScale?: number;
+  /** Page-owned scale setter (persisted per project); Step-2 picks write back here. */
+  onStoryboardScaleChange?: (count: number) => void;
 }
 
 interface RagTelemetryEntry {
@@ -130,12 +140,12 @@ interface StageProgress {
 }
 
 const SCENE_OPTIONS = [
-  { count: 50, label: "50 Scenes", tier: "Flagship", minutes: "~10 min" },
-  { count: 100, label: "100 Scenes", tier: "Featurette / Pilot", minutes: "~21 min" },
-  { count: 200, label: "200 Scenes", tier: "Mid-Length Feature", minutes: "~42 min" },
-  { count: 300, label: "300 Scenes", tier: "Standard Feature", minutes: "~63 min" },
-  { count: 400, label: "400 Scenes", tier: "Epic Feature Film", minutes: "~84 min" },
-  { count: 450, label: "450 Scenes", tier: "Grand Epic Cut", minutes: "~94 min" },
+  { count: 50, label: "50 Scenes", tier: "Flagship", minutes: "~7 min" },
+  { count: 100, label: "100 Scenes", tier: "Featurette / Pilot", minutes: "~13 min" },
+  { count: 200, label: "200 Scenes", tier: "Mid-Length Feature", minutes: "~27 min" },
+  { count: 300, label: "300 Scenes", tier: "Standard Feature", minutes: "~40 min" },
+  { count: 400, label: "400 Scenes", tier: "Epic Feature Film", minutes: "~53 min" },
+  { count: 450, label: "450 Scenes", tier: "Grand Epic Cut", minutes: "~60 min" },
 ];
 
 const DURATION_OPTIONS: Array<{
@@ -147,36 +157,12 @@ const DURATION_OPTIONS: Array<{
   disabled?: boolean;
 }> = [
   {
-    id: "flat_10s",
-    label: "Flat 10 Seconds",
-    badge: "Recommended (10.0s)",
-    description:
-      "Locks all scenes to 10.0s (default) with dual-angle 2 x 5.0s camera coverage when Auto-Split is active.",
-    avgSeconds: 10.0,
-  },
-  {
     id: "dynamic",
-    label: "Dynamic Preset Pacing",
-    badge: "Master Contract",
+    label: "Dynamic (Screenwriter v6.1)",
+    badge: "Dynamic <10s",
     description:
-      "Honors each Freytag Act's trained duration target (5s or 10s) directly from the active Master Preset.",
-    avgSeconds: 10.0,
-  },
-  {
-    id: "flat_5s",
-    label: "Flat 5 Seconds",
-    badge: "Kinetic Micro-Cut",
-    description: "Rapid 5.0s single-beat kinetic cuts for maximum forward urgency.",
-    avgSeconds: 5.0,
-  },
-  {
-    id: "flat_15s",
-    label: "Flat 15 Seconds",
-    badge: "15s tidak didukung provider video",
-    description:
-      "15s tidak didukung provider video. Gunakan mode Flat 10 Seconds (default).",
-    avgSeconds: 15.0,
-    disabled: true,
+      "Per-scene durations derive from the Screenwriter v6.1 Blue Screen output (e.g. 7s, 8s, 9s), always strictly under 10 seconds. Flat 5s/10s/15s presets are removed.",
+    avgSeconds: 8.0,
   },
 ];
 
@@ -259,6 +245,9 @@ export default function BlueprintModal({
   existingScenesCount,
   presetDefaults,
   projectStyleCode,
+  initialTotalScenes,
+  storyboardScale,
+  onStoryboardScaleChange,
 }: BlueprintModalProps) {
   const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
 
@@ -270,13 +259,12 @@ export default function BlueprintModal({
 
   // Core Configuration State
   const [selectedScenes, setSelectedScenes] = useState<number>(
-    presetDefaults?.total_scenes || 50
+    storyboardScale ?? initialTotalScenes ?? presetDefaults?.total_scenes ?? 50
   );
-  const [selectedMode, setSelectedMode] = useState<DurationMode>(
-    presetDefaults?.duration_mode === "flat_5s" ? "flat_5s" : "flat_10s"
-  );
+  // Dynamic-only: legacy flat presets (flat_5s/flat_10s/flat_15s) normalize to dynamic.
+  const [selectedMode, setSelectedMode] = useState<DurationMode>("dynamic");
   const [autoSplitShots, setAutoSplitShots] = useState<boolean>(true);
-  const [clearExisting, setClearExisting] = useState<boolean>(existingScenesCount > 0);
+  const [clearExisting, setClearExisting] = useState<boolean>(false);
   const [premise, setPremise] = useState<string>("");
 
   // Modular Overrides (Refinements #1, #2, #5)
@@ -325,6 +313,7 @@ export default function BlueprintModal({
     batchSize: number;
     running: boolean;
     paused: boolean;
+    cancelled: boolean;
     doneCount: number;
   }>({
     nextStart: 1,
@@ -332,18 +321,32 @@ export default function BlueprintModal({
     batchSize: 10,
     running: false,
     paused: false,
+    cancelled: false,
     doneCount: 0,
   });
   const [batchError, setBatchError] = useState<string | null>(null);
   const [batchLabel, setBatchLabel] = useState<string | null>(null);
   const batchNextStartRef = useRef<number>(1);
   const batchPausedRef = useRef<boolean>(false);
+  const batchCancelledRef = useRef<boolean>(false);
+  const batchAbortRef = useRef<AbortController | null>(null);
+  const [singleBatchRunning, setSingleBatchRunning] = useState<boolean>(false);
+  const singleBatchRunningRef = useRef<boolean>(false);
   const batchRunningRef = useRef<boolean>(false);
   const treatmentLockedRef = useRef<boolean>(false);
+  // Terminal status observed via LiveGenerationLog polling (backend may
+  // finish while the long POST response is lost at a proxy hop).
+  const backendTerminalRef = useRef<string | null>(null);
+  const currentBatchRangeRef = useRef<{ start: number; end: number } | null>(null);
 
   const resetBatchProgress = (startScene: number, total?: number) => {
     batchNextStartRef.current = startScene;
     batchPausedRef.current = false;
+    batchCancelledRef.current = false;
+    batchAbortRef.current?.abort();
+    batchAbortRef.current = null;
+    singleBatchRunningRef.current = false;
+    setSingleBatchRunning(false);
     batchRunningRef.current = false;
     treatmentLockedRef.current = false;
     setBatchProgress({
@@ -352,6 +355,7 @@ export default function BlueprintModal({
       batchSize,
       running: false,
       paused: false,
+      cancelled: false,
       doneCount: 0,
     });
     setBatchError(null);
@@ -463,11 +467,39 @@ export default function BlueprintModal({
   useEffect(() => {
     if (!isOpen || !projectId) return;
     setWizardStep(1);
-    setClearExisting(existingScenesCount > 0);
+    setClearExisting(false);
     setLlmConfig(toRequestPayload(loadLlmConfig()));
-    // clearExisting defaults to true when scenes exist, so batches start at 1;
-    // unchecking "Replace existing" moves the start past the current scenes.
-    resetBatchProgress(1);
+    // clearExisting defaults to false so existing scenes are never wiped
+    // silently; batches start past the current scenes. Checking
+    // "Replace existing" moves the start back to 1.
+    resetBatchProgress(existingScenesCount + 1);
+    // Sync from the backend's authoritative generation status/log so a
+    // reopened/refreshed modal never shows a fake stuck spinner: adopt a
+    // still-running generation, or land on the monitor step with the
+    // finished run's log already loaded.
+    api.blueprint
+      .getGenerationStatus(projectId)
+      .then((res) => {
+        const data = res?.data;
+        if (!data) return;
+        const hasLog = (data.log?.entries?.length || 0) > 0;
+        if (data.running) {
+          setIsGenerating(true);
+          setBatchProgress((prev) => ({ ...prev, running: true }));
+          setWizardStep(3);
+        } else if (
+          hasLog &&
+          (data.status === "completed" ||
+            data.status === "failed" ||
+            data.status === "timeout" ||
+            data.status === "cancelled")
+        ) {
+          setWizardStep(3);
+        }
+      })
+      .catch(() => {
+        // Best-effort sync; local state remains the fallback.
+      });
     setIsLoadingPresets(true);
     setPresetsError(null);
 
@@ -493,7 +525,11 @@ export default function BlueprintModal({
           setSelectedPresetId(active.preset_id);
           applyContractDefaultsToEditor(active, projStyle);
           setActiveContractSnapshot(active);
-          if (active.screenwriter_config?.total_scenes) {
+          if (
+            active.screenwriter_config?.total_scenes &&
+            storyboardScale == null &&
+            initialTotalScenes == null
+          ) {
             setSelectedScenes(Number(active.screenwriter_config.total_scenes));
           }
           if (active.user_overrides?.premise) {
@@ -510,6 +546,33 @@ export default function BlueprintModal({
       .finally(() => setIsLoadingPresets(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, projectId]);
+
+  // Sync the page-confirmed scale into selectedScenes on open. The
+  // useState initializer only runs at first mount, so without this the
+  // modal stays stuck at the mount-time scale (usually 50) even when
+  // the user picked e.g. 450 on the scenes page. Never overwrites an
+  // active generation run; on an actual change, drop stale treatment
+  // lock/variants/progress exactly like the Step-2 scale picker does.
+  useEffect(() => {
+    if (!isOpen) return;
+    if (isGenerating || batchRunningRef.current || singleBatchRunningRef.current) return;
+    const target = resolveSyncedSelectedScenes({
+      storyboardScale,
+      initialTotalScenes,
+      currentSelectedScenes: selectedScenes,
+      isGenerating,
+    });
+    if (target == null) return;
+    setSelectedScenes(target);
+    treatmentLockedRef.current = false;
+    setTreatmentVariants([]);
+    setSelectedVariantIdx(0);
+    setStageProgress(null);
+    resetBatchProgress(clearExisting ? 1 : existingScenesCount + 1, target);
+    // selectedScenes/clearExisting intentionally read as current values
+    // without retriggering: reacting to them here would fight Step-2 picks.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, storyboardScale, initialTotalScenes]);
 
   const handleSelectPreset = (preset: BlueprintPresetItem) => {
     setSelectedPresetId(preset.preset_id);
@@ -657,7 +720,7 @@ export default function BlueprintModal({
         ...w,
         stageName: meta.stage_name || `Act ${w.actNumber}`,
         ratioPct: Math.round((meta.ratio || ratios[idx]) * 100),
-        targetDur: meta.target_scene_duration_sec || 10,
+        targetDur: Math.min(9.5, Number(meta.target_scene_duration_sec) || 8),
         mandate: meta.dramatic_mandate || "",
       };
     });
@@ -666,15 +729,15 @@ export default function BlueprintModal({
   const currentDurOpt =
     DURATION_OPTIONS.find((d) => d.id === selectedMode) || DURATION_OPTIONS[0];
   const avgActDur = useMemo(() => {
-    if (selectedMode !== "dynamic" || freytagPreview.length === 0) {
+    if (freytagPreview.length === 0) {
       return currentDurOpt.avgSeconds;
     }
     const weighted = freytagPreview.reduce(
-      (sum, a) => sum + a.count * (a.targetDur || 10),
+      (sum, a) => sum + a.count * Math.min(9.5, a.targetDur || 8),
       0
     );
-    return weighted / Math.max(1, selectedScenes);
-  }, [selectedMode, freytagPreview, selectedScenes, currentDurOpt.avgSeconds]);
+    return Math.min(9.5, weighted / Math.max(1, selectedScenes));
+  }, [freytagPreview, selectedScenes, currentDurOpt.avgSeconds]);
 
   const estTotalSeconds = Math.round(selectedScenes * avgActDur);
   const estMinutes = Math.floor(estTotalSeconds / 60);
@@ -684,6 +747,10 @@ export default function BlueprintModal({
     activePreset?.contract?.screenwriter_config?.dialogue_calibration
       ?.spoken_dialogue_allowed === false;
 
+  // Explicit Replace-vs-Resume guard when the selected scale differs
+  // from the scenes already stored for this project.
+  const scaleMismatch = resolveScaleMismatch(existingScenesCount, selectedScenes);
+
   const handleGenerateTreatmentVariants = async () => {
     if (isLoadingVariants || isGenerating) return;
     setIsLoadingVariants(true);
@@ -691,6 +758,7 @@ export default function BlueprintModal({
     try {
       const res = await api.blueprint.generateTreatmentVariants(projectId, {
         total_scenes: selectedScenes,
+        storyboard_scale: selectedScenes,
         duration_mode: selectedMode,
         premise: premise.trim() || undefined,
         clear_existing: clearExisting,
@@ -730,6 +798,7 @@ export default function BlueprintModal({
     const actRes = await api.blueprint.generateAct(projectId, {
       act_number: actNum,
       total_scenes: selectedScenes,
+      storyboard_scale: selectedScenes,
       duration_mode: selectedMode,
       auto_split_shots: autoSplitShots,
       structure_type: structureType,
@@ -793,7 +862,7 @@ export default function BlueprintModal({
     }
   };
 
-  const ensureTreatmentLocked = async () => {
+  const ensureTreatmentLocked = async (options?: { signal?: AbortSignal }) => {
     if (treatmentLockedRef.current) return;
     const chosenVariant =
       treatmentVariants.length > 0 && treatmentVariants[selectedVariantIdx]
@@ -801,6 +870,7 @@ export default function BlueprintModal({
         : undefined;
     const treatRes = await api.blueprint.generateTreatment(projectId, {
       total_scenes: selectedScenes,
+      storyboard_scale: selectedScenes,
       duration_mode: selectedMode,
       premise: premise.trim() || undefined,
       clear_existing: clearExisting,
@@ -810,7 +880,8 @@ export default function BlueprintModal({
       preset_id: selectedPresetId,
       user_overrides: buildUserOverridesPayload(),
       llm_config: llmConfig,
-    });
+    },
+    { signal: options?.signal });
     const treatTelemetry = treatRes?.rag_telemetry;
     if (Array.isArray(treatTelemetry)) {
       setRagTelemetry((prev) => [...prev, ...treatTelemetry]);
@@ -832,6 +903,90 @@ export default function BlueprintModal({
     );
   };
 
+  const handleGenerationStatusChange = useCallback(
+    (info: { status: string; running: boolean }) => {
+      if (info.running) {
+        setIsGenerating(true);
+        return;
+      }
+      const localActive = Boolean(
+        batchAbortRef.current || singleBatchRunningRef.current || batchRunningRef.current
+      );
+      if (!localActive) return;
+      if (info.status === "failed" || info.status === "timeout" || info.status === "cancelled") {
+        backendTerminalRef.current = info.status;
+        batchAbortRef.current?.abort();
+        return;
+      }
+      if (info.status === "completed") {
+        // Only abort the in-flight POST when the backend log proves THIS
+        // batch committed (a previous batch's completed status observed
+        // between auto-run batches must never abort the next batch).
+        void api.blueprint
+          .getGenerationStatus(projectId)
+          .then((res) => {
+            const data = res?.data;
+            const range = currentBatchRangeRef.current;
+            if (!data || data.running || data.status !== "completed" || !range) return;
+            const marker = `Scene ${range.start}–${range.end}`;
+            const committed = (data.log?.entries || []).some(
+              (e) => e.stage === "commit" && e.message.includes(marker)
+            );
+            if (committed) {
+              backendTerminalRef.current = "completed";
+              batchAbortRef.current?.abort();
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [projectId]
+  );
+
+  const recoverCommittedBatch = async (start: number, end: number): Promise<boolean> => {
+    try {
+      const res = await api.blueprint.getGenerationStatus(projectId);
+      const data = res?.data;
+      if (!data || data.running || data.status !== "completed") return false;
+      const marker = `Scene ${start}–${end}`;
+      return (data.log?.entries || []).some(
+        (e) => e.stage === "commit" && e.message.includes(marker)
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const applyRecoveredBatch = async (
+    start: number,
+    end: number,
+    total: number,
+    size: number
+  ) => {
+    const next = end + 1;
+    batchNextStartRef.current = next;
+    setBatchProgress((prev) => ({
+      ...prev,
+      nextStart: next,
+      totalScenes: total,
+      batchSize: size,
+      doneCount: prev.doneCount + (end - start + 1),
+    }));
+    setStageProgress((prev) =>
+      prev
+        ? {
+            ...prev,
+            phase:
+              next > total
+                ? `Complete: All ${total} scenes generated and saved.`
+                : `Generating Scene ${next} to Scene ${Math.min(next + size - 1, total)} of ${total}`,
+            errorMsg: undefined,
+          }
+        : prev
+    );
+    await onRefreshScenes();
+  };
+
   const runRangeBatch = async (size: number): Promise<boolean> => {
     const total = selectedScenes;
     const start = batchNextStartRef.current;
@@ -840,6 +995,8 @@ export default function BlueprintModal({
     const label = `Generating Scene ${start} to Scene ${end} of ${total}`;
     setBatchLabel(label);
     setBatchError(null);
+    backendTerminalRef.current = null;
+    currentBatchRangeRef.current = { start, end };
     setWizardStep(3);
     setStageProgress((prev) =>
       prev
@@ -856,27 +1013,64 @@ export default function BlueprintModal({
           }
     );
 
+    const controller = new AbortController();
+    batchAbortRef.current = controller;
     try {
       if (start === 1 && !treatmentLockedRef.current) {
-        await ensureTreatmentLocked();
+        await ensureTreatmentLocked({ signal: controller.signal });
       }
-      const res = await api.blueprint.generateRange(projectId, {
-        start_scene: start,
-        end_scene: end,
-        total_scenes: total,
-        structure_type: structureType,
-        duration_mode: selectedMode,
-        auto_split_shots: autoSplitShots,
-        enable_cold_open: coldOpenEnabled,
-        preset_id: selectedPresetId,
-        user_overrides: buildUserOverridesPayload(),
-        llm_config: llmConfig,
-        batch_size: size,
-      });
+      const res = await api.blueprint.generateRange(
+        projectId,
+        {
+          start_scene: start,
+          end_scene: end,
+          total_scenes: total,
+          storyboard_scale: total,
+          structure_type: structureType,
+          duration_mode: selectedMode,
+          auto_split_shots: autoSplitShots,
+          enable_cold_open: coldOpenEnabled,
+          preset_id: selectedPresetId,
+          user_overrides: buildUserOverridesPayload(),
+          llm_config: llmConfig,
+          batch_size: size,
+        },
+        { signal: controller.signal }
+      );
       const generated =
         typeof res?.data?.scenes_generated === "number"
           ? res.data.scenes_generated
           : end - start + 1;
+      const sceneFailures = Array.isArray(res?.data?.scene_failures)
+        ? (res.data.scene_failures as Array<{ scene_number?: number; error?: string }>)
+        : [];
+      if (sceneFailures.length > 0) {
+        // Partial batch: successful scenes are saved; stop Auto-Run at the
+        // first failed scene so retrying re-requests only scene(s) that
+        // failed instead of discarding or skipping the kept successes.
+        const failedNums = sceneFailures
+          .map((f) => f.scene_number)
+          .filter((n): n is number => typeof n === "number");
+        const firstFailed = failedNums.length ? Math.min(...failedNums) : start;
+        batchNextStartRef.current = firstFailed;
+        const detail = sceneFailures
+          .map((f) => `Scene ${f.scene_number}: ${f.error ?? "generation failed"}`)
+          .join("; ");
+        const message = `Partial batch: ${generated} scene(s) saved; failed — ${detail}. Retry from Scene ${firstFailed}.`;
+        setBatchError(message);
+        setStageProgress((prev) =>
+          prev ? { ...prev, phase: `Partial batch: ${message}`, errorMsg: message } : prev
+        );
+        setBatchProgress((prev) => ({
+          ...prev,
+          nextStart: firstFailed,
+          totalScenes: total,
+          batchSize: size,
+          doneCount: prev.doneCount + generated,
+        }));
+        await onRefreshScenes();
+        return false;
+      }
       const next = start + Math.max(0, generated);
       batchNextStartRef.current = next;
       const rangeTelemetry = res?.data?.rag_telemetry;
@@ -904,50 +1098,107 @@ export default function BlueprintModal({
       await onRefreshScenes();
       return true;
     } catch (err: any) {
+      const terminal = backendTerminalRef.current;
+      backendTerminalRef.current = null;
+      if (!batchCancelledRef.current && (await recoverCommittedBatch(start, end))) {
+        // The long POST response was lost (proxy timeout/abort) but the
+        // backend committed this batch: reconcile from backend status/log
+        // instead of leaving the modal spinning on a dead request.
+        await applyRecoveredBatch(start, end, total, size);
+        return true;
+      }
+      if (
+        !batchCancelledRef.current &&
+        (terminal === "failed" || terminal === "timeout")
+      ) {
+        const message = `Backend generation ${terminal} untuk Scene ${start}–${end} — lihat Live Generation Log untuk detailnya.`;
+        setBatchError(message);
+        setStageProgress((prev) =>
+          prev ? { ...prev, phase: `Batch failed: ${message}`, errorMsg: message } : prev
+        );
+        return false;
+      }
+      if (batchCancelledRef.current || err?.name === "AbortError") {
+        batchCancelledRef.current = true;
+        setBatchProgress((prev) => ({ ...prev, running: false, paused: false, cancelled: true }));
+        setStageProgress((prev) =>
+          prev
+            ? {
+                ...prev,
+                phase: `Cancelled at Scene ${start} — completed batches are kept.`,
+                errorMsg: undefined,
+              }
+            : prev
+        );
+        return false;
+      }
       const message = err?.message || `Batch generation failed at Scene ${start}.`;
       setBatchError(message);
       setStageProgress((prev) =>
         prev ? { ...prev, phase: `Batch failed: ${message}`, errorMsg: message } : prev
       );
       return false;
+    } finally {
+      if (batchAbortRef.current === controller) {
+        batchAbortRef.current = null;
+      }
+      if (
+        currentBatchRangeRef.current?.start === start &&
+        currentBatchRangeRef.current?.end === end
+      ) {
+        currentBatchRangeRef.current = null;
+      }
+    }
+  };
+
+  const runSingleBatch = async (size: number) => {
+    if (isGenerating || batchRunningRef.current || singleBatchRunningRef.current) return;
+    batchCancelledRef.current = false;
+    batchPausedRef.current = false;
+    singleBatchRunningRef.current = true;
+    setSingleBatchRunning(true);
+    setBatchProgress((prev) => ({ ...prev, running: false, paused: false, cancelled: false }));
+    setIsGenerating(true);
+    try {
+      await runRangeBatch(size);
+    } finally {
+      singleBatchRunningRef.current = false;
+      setSingleBatchRunning(false);
+      setIsGenerating(false);
+      setBatchProgress((prev) => ({
+        ...prev,
+        running: false,
+        paused: batchPausedRef.current && !batchCancelledRef.current,
+        cancelled: batchCancelledRef.current,
+      }));
     }
   };
 
   const handleGenerateNextBatch = async () => {
-    if (isGenerating || batchRunningRef.current) return;
-    setIsGenerating(true);
-    try {
-      await runRangeBatch(batchSize);
-    } finally {
-      setIsGenerating(false);
-    }
+    await runSingleBatch(batchSize);
   };
 
   const handleGenerateSingleScene = async () => {
-    if (isGenerating || batchRunningRef.current) return;
-    setIsGenerating(true);
-    try {
-      await runRangeBatch(1);
-    } finally {
-      setIsGenerating(false);
-    }
+    await runSingleBatch(1);
   };
 
   const handleAutoRunAllBatches = async () => {
     if (batchRunningRef.current) return;
     batchRunningRef.current = true;
     batchPausedRef.current = false;
+    batchCancelledRef.current = false;
     setIsGenerating(true);
     setBatchProgress((prev) => ({
       ...prev,
       running: true,
       paused: false,
+      cancelled: false,
       totalScenes: selectedScenes,
       batchSize,
     }));
     try {
       while (batchNextStartRef.current <= selectedScenes) {
-        if (batchPausedRef.current) break;
+        if (batchPausedRef.current || batchCancelledRef.current) break;
         const ok = await runRangeBatch(batchSize);
         if (!ok) break;
       }
@@ -957,7 +1208,8 @@ export default function BlueprintModal({
       setBatchProgress((prev) => ({
         ...prev,
         running: false,
-        paused: batchPausedRef.current,
+        paused: batchPausedRef.current && !batchCancelledRef.current,
+        cancelled: batchCancelledRef.current,
       }));
     }
   };
@@ -965,6 +1217,33 @@ export default function BlueprintModal({
   const handlePauseAutoRun = () => {
     batchPausedRef.current = true;
     setBatchProgress((prev) => ({ ...prev, paused: true }));
+  };
+
+  const handleCancelAutoRun = async () => {
+    const controller = batchAbortRef.current;
+    // No in-flight fetch and no Auto-Run loop between batches: stale click
+    // after the request already finished. Don't flip a completed batch to
+    // "cancelled" or POST cancel to an idle backend generation.
+    if (!controller && !batchRunningRef.current) return;
+    batchCancelledRef.current = true;
+    batchPausedRef.current = false;
+    controller?.abort();
+    setBatchProgress((prev) => ({
+      ...prev,
+      running: false,
+      paused: false,
+      cancelled: true,
+    }));
+    setStageProgress((prev) =>
+      prev
+        ? { ...prev, phase: "Cancelled — completed batches are kept.", errorMsg: undefined }
+        : prev
+    );
+    try {
+      await api.blueprint.cancelGeneration(projectId);
+    } catch {
+      // Local abort already stopped the fetch; backend status is best-effort.
+    }
   };
 
   const handleResumeAutoRun = () => {
@@ -1005,7 +1284,7 @@ export default function BlueprintModal({
                   Blueprint Config — Polya AI Master Control Plane
                 </h2>
                 <span className="text-[10px] px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold">
-                  Screenwriter 8766 × Director 8765
+                  Director RAG 8765
                 </span>
               </div>
               <p className="text-xs text-obsidian-muted">
@@ -1357,14 +1636,22 @@ export default function BlueprintModal({
                       <button
                         key={opt.count}
                         type="button"
+                        disabled={isGenerating}
                         onClick={() => {
                           setSelectedScenes(opt.count);
-                          if (batchProgress.doneCount === 0) {
-                            resetBatchProgress(
-                              clearExisting ? 1 : existingScenesCount + 1,
-                              opt.count
-                            );
-                          }
+                          // Single source of truth: page picker + persistence follow Step-2 picks.
+                          onStoryboardScaleChange?.(opt.count);
+                          // New scale = new configuration: clear stale 50-scene
+                          // treatment lock, pitch variants, and stage progress
+                          // so no partial act/scene state leaks across scales.
+                          treatmentLockedRef.current = false;
+                          setTreatmentVariants([]);
+                          setSelectedVariantIdx(0);
+                          setStageProgress(null);
+                          resetBatchProgress(
+                            clearExisting ? 1 : existingScenesCount + 1,
+                            opt.count
+                          );
                         }}
                         className={cn(
                           "p-2.5 rounded-xl border text-left transition-all",
@@ -1383,7 +1670,7 @@ export default function BlueprintModal({
                 <div>
                   <label className="text-xs font-semibold text-obsidian-primary flex items-center gap-1.5 mb-2">
                     <Clock className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Pacing Envelope Mode</span>
+                    <span>Pacing Envelope Mode (Dynamic, &lt;10s per scene)</span>
                   </label>
                   <div className="grid grid-cols-2 gap-2">
                     {DURATION_OPTIONS.map((opt) => (
@@ -1415,7 +1702,7 @@ export default function BlueprintModal({
                               "text-[9px] px-1.5 py-0.5 rounded font-semibold",
                               opt.disabled
                                 ? "bg-rose-500/15 text-rose-400 border border-rose-500/30"
-                                : opt.id === "flat_10s"
+                                : opt.id === "dynamic"
                                 ? "bg-emerald-500/15 text-emerald-300 border border-emerald-500/30"
                                 : "bg-elevated text-obsidian-muted border border-border"
                             )}
@@ -1447,7 +1734,7 @@ export default function BlueprintModal({
                     {isLoadingVariants ? (
                       <>
                         <RefreshCw className="w-3 h-3 animate-spin" />
-                        <span>Consulting Port 8766...</span>
+                        <span>Generating pitches...</span>
                       </>
                     ) : (
                       <>
@@ -1980,6 +2267,64 @@ export default function BlueprintModal({
                     </label>
                   )}
                 </div>
+                {clearExisting && existingScenesCount > 0 && (
+                  <p className="flex items-center gap-1.5 text-[11px] text-rose-300">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Warning: the existing {existingScenesCount} scenes will
+                      be deleted after the new treatment is successfully
+                      created.
+                    </span>
+                  </p>
+                )}
+                {scaleMismatch.mismatch && (
+                  <div
+                    role="alert"
+                    className="p-3 rounded-xl border border-amber-500/40 bg-amber-500/10 space-y-2"
+                  >
+                    <p className="flex items-start gap-1.5 text-[11px] text-amber-200">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                      <span>
+                        Scale mismatch: this project already has{" "}
+                        {existingScenesCount} scenes, but Blueprint Config is
+                        set to {selectedScenes} scenes.
+                        {scaleMismatch.canResume
+                          ? ` Resuming would continue at Scene ${existingScenesCount + 1} under the new ${selectedScenes}-scene scale/treatment; replacing restarts cleanly at Scene 1. Choose explicitly:`
+                          : ` Resuming is not possible because the existing scene count already meets or exceeds the selected scale; replacing restarts cleanly at Scene 1:`}
+                      </span>
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={isGenerating}
+                        onClick={() => {
+                          setClearExisting(true);
+                          if (batchProgress.doneCount === 0) {
+                            resetBatchProgress(1, selectedScenes);
+                          }
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 text-[11px] font-bold hover:bg-rose-500/25 transition-colors disabled:opacity-50"
+                      >
+                        Replace existing {existingScenesCount} scenes (start at Scene 1)
+                      </button>
+                      {scaleMismatch.canResume && (
+                        <button
+                          type="button"
+                          disabled={isGenerating}
+                          onClick={() => {
+                            setClearExisting(false);
+                            if (batchProgress.doneCount === 0) {
+                              resetBatchProgress(existingScenesCount + 1, selectedScenes);
+                            }
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-canvas border border-amber-500/40 text-amber-300 text-[11px] font-bold hover:bg-elevated transition-colors disabled:opacity-50"
+                        >
+                          Resume from Scene {existingScenesCount + 1} (keep existing)
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-3 gap-2 text-center">
                   <div className="p-2 rounded-lg bg-panel border border-border">
@@ -2086,6 +2431,16 @@ export default function BlueprintModal({
                       <span>Pause</span>
                     </button>
                   )}
+                  {(batchProgress.running || singleBatchRunning) && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelAutoRun()}
+                      className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-canvas hover:bg-elevated border border-rose-500/40 text-rose-300 text-xs font-bold transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                      <span>Cancel</span>
+                    </button>
+                  )}
                   {batchProgress.paused && !batchProgress.running && (
                     <button
                       type="button"
@@ -2122,6 +2477,12 @@ export default function BlueprintModal({
           {/* ================================================================= */}
           {/* STEP 3: LIVE DUAL-AGENT MONITOR, TELEMETRY & PER-ACT RETRY         */}
           {/* ================================================================= */}
+          {wizardStep === 3 && (
+            <LiveGenerationLog
+              projectId={projectId}
+              onStatusChange={handleGenerationStatusChange}
+            />
+          )}
           {wizardStep === 3 && stageProgress && (
             <div className="space-y-4">
               <div className="p-4 rounded-xl bg-canvas border border-border space-y-3">
@@ -2154,7 +2515,7 @@ export default function BlueprintModal({
                         selectedScenes
                       )}`
                     : " · All batches complete"}
-                  {batchProgress.paused ? " · Paused" : ""}
+                  {batchProgress.cancelled ? " · Cancelled" : batchProgress.paused ? " · Paused" : ""}
                 </p>
 
                 {stageProgress.logline && (
@@ -2274,7 +2635,7 @@ export default function BlueprintModal({
                 </div>
                 {ragTelemetry.length === 0 ? (
                   <p className="text-[11px] text-obsidian-muted">
-                    Waiting for Port 8766 (Screenwriter) &amp; Port 8765 (Director) RAG telemetry...
+                    Waiting for Port 8765 (Director) RAG telemetry...
                   </p>
                 ) : (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-40 overflow-y-auto">
@@ -2311,6 +2672,16 @@ export default function BlueprintModal({
               )}
 
               <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-border">
+                {(batchProgress.running || singleBatchRunning) && (
+                  <button
+                    type="button"
+                    onClick={() => void handleCancelAutoRun()}
+                    className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-canvas hover:bg-elevated border border-rose-500/40 text-rose-300 text-xs font-bold transition-colors"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Cancel</span>
+                  </button>
+                )}
                 {!isGenerating && (
                   <button
                     type="button"

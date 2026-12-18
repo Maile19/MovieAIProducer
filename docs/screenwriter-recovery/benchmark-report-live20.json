@@ -1,0 +1,383 @@
+{
+  "stored": {
+    "deep_protocol": {
+      "title": "Deep Protocol: Zero Hour (Recovery)",
+      "stored_scenes": 0,
+      "planned_scenes": 50,
+      "integrity_overall": 75,
+      "critical_violations": [
+        "payoff for 'The 'Safety Override Key' (a physical magnetic fob), initial' targets scene 48 but only 0 scenes generated",
+        "payoff for 'A recurring radio frequency static that sounds like a rhythm' targets scene 45 but only 0 scenes generated",
+        "act 1 has no generated scenes",
+        "act 2 has no generated scenes",
+        "act 3 has no generated scenes",
+        "act 4 has no generated scenes"
+      ],
+      "checks": {
+        "causal_progression": {
+          "status": "pass",
+          "score": 100
+        },
+        "semantic_repetition": {
+          "status": "pass",
+          "score": 100
+        },
+        "character_consistency": {
+          "status": "pass",
+          "score": 0
+        },
+        "dramatic_conflict": {
+          "status": "pass",
+          "score": 100
+        },
+        "emotional_progression": {
+          "status": "pass",
+          "score": 100
+        },
+        "scene_purpose": {
+          "status": "pass",
+          "score": 100
+        },
+        "setup_payoff": {
+          "status": "warn",
+          "score": 50
+        },
+        "dialogue_similarity": {
+          "status": "pass",
+          "score": 100
+        },
+        "narrative_continuity": {
+          "status": "pass",
+          "score": 100
+        },
+        "act_structure": {
+          "status": "warn",
+          "score": 0
+        }
+      },
+      "completeness_status": "PARTIAL_DRAFT",
+      "missing_acts": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "internal_keyword_score": 100
+    },
+    "wandering": {
+      "title": "Wandering: The Last Awakening",
+      "stored_scenes": 50,
+      "planned_scenes": 50,
+      "integrity_overall": 77,
+      "critical_violations": [],
+      "checks": {
+        "causal_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "semantic_repetition": {
+          "status": "warn",
+          "score": 75
+        },
+        "character_consistency": {
+          "status": "warn",
+          "score": 100
+        },
+        "dramatic_conflict": {
+          "status": "skipped",
+          "score": null
+        },
+        "emotional_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "scene_purpose": {
+          "status": "skipped",
+          "score": null
+        },
+        "setup_payoff": {
+          "status": "pass",
+          "score": 100
+        },
+        "dialogue_similarity": {
+          "status": "warn",
+          "score": 88
+        },
+        "narrative_continuity": {
+          "status": "warn",
+          "score": 0
+        },
+        "act_structure": {
+          "status": "pass",
+          "score": 100
+        }
+      },
+      "completeness_status": "COMPLETE",
+      "missing_acts": [],
+      "internal_keyword_score": 100
+    }
+  },
+  "live": {
+    "total_scenes_requested": 20,
+    "elapsed_seconds": 259.3,
+    "beat_sheet_source": "llm_treatment",
+    "treatment_diagnostics": {
+      "phase": "treatment",
+      "model": "geminis",
+      "temperature": 0.7,
+      "prompt_chars": 13616,
+      "estimated_tokens": 3404,
+      "blueprint_version": "6.1.0",
+      "blueprint_slug": "master_screenwriter_blueprint",
+      "retry_count": 0
+    },
+    "treatment_quality_internal": 100,
+    "acts": {
+      "1": {
+        "scenes": 5,
+        "blueprint_quality_score": 95,
+        "integrity_overall": 82,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "2": {
+        "scenes": 5,
+        "blueprint_quality_score": 95,
+        "integrity_overall": 82,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "3": {
+        "scenes": 5,
+        "blueprint_quality_score": 95,
+        "integrity_overall": 82,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "4": {
+        "scenes": 5,
+        "blueprint_quality_score": 100,
+        "integrity_overall": 88,
+        "beat_sheet_source": "llm_treatment"
+      }
+    },
+    "scenes_generated": 20,
+    "integrity_overall": 100,
+    "integrity_critical": [],
+    "evaluation_status": "evaluated",
+    "dimensions": {
+      "story_structure": 54,
+      "character_psychology": 48,
+      "dramatic_conflict": 55,
+      "dialogue_quality": 38,
+      "cinematic_storytelling": 62,
+      "originality_emotional_impact": 45
+    },
+    "weighted_score_uncapped": 51,
+    "effective_score": 51,
+    "completeness": {
+      "complete": true,
+      "status": "COMPLETE",
+      "required_scenes": 20,
+      "present_scenes": 20,
+      "missing_acts": [],
+      "missing_scenes": [],
+      "missing_scenes_count": 0,
+      "numbering_gaps": [],
+      "payoff_violations": [],
+      "missing_beats": [],
+      "final_act_present": true,
+      "score_cap": 100
+    },
+    "scenes": [
+      {
+        "scene_number": 1,
+        "slugline": "INT. DRILLING RIG - ABYSSAL LEVEL - NIGHT",
+        "narrative_goal": "Thorne attempts to pull a technician clear as erratic gravity slams the abyssal level, and the technician is crushed while his badge flickers out.",
+        "dialogue": "Hold the rail. I'm coming down to you now.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 2,
+        "slugline": "INT. COMMAND DECK - CONTINUOUS",
+        "narrative_goal": "Thorne demands the geological source from Vance on the command deck, but Vance stonewalls him and Thorne turns to access the restricted server.",
+        "dialogue": "A man just died under flipped gravity. Explain that, Vance.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 3,
+        "slugline": "INT. SERVER ROOM - LATER",
+        "narrative_goal": "Thorne breaches the server room security software to open the Deep Protocol files, and his watch syncs to the wrong time as he learns the crew fuels the monolith.",
+        "dialogue": "Deep Protocol isn't safety. It's a containment ritual.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 4,
+        "slugline": "INT. MESS HALL - DAY",
+        "narrative_goal": "Thorne attempts to eat in silence in the mess hall while the jittery cook chatters about the bonus, and Thorne leaves him behind to head for the engine room.",
+        "dialogue": "Three trays dropped, cook.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 5,
+        "slugline": "INT. ENGINE ROOM - LATER",
+        "narrative_goal": "Thorne disables the first cooling system in the engine room despite alarms and security drones, triggering the first alarm as Vance notices the sabotage.",
+        "dialogue": "Cooling loop one is offline. No going back now.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 6,
+        "slugline": "INT. CORRIDOR - NIGHT",
+        "narrative_goal": "Thorne attempts to force the locked corridor doors while Vance broadcasts over the intercom, and Thorne retreats toward the sub-levels after seeing the crew held hostage.",
+        "dialogue": "Thorne. Stand down, or the crew pays for your sabotage.",
+        "speaking_character": "Vance"
+      },
+      {
+        "scene_number": 7,
+        "slugline": "INT. SUB-LEVELS - NIGHT",
+        "narrative_goal": "Thorne attempts to earn Aris's trust in the sub-levels while she recoils from him, and they agree to descend together toward the monolith chamber.",
+        "dialogue": "I came to save this rig, Aris. Help me stabilize it.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 8,
+        "slugline": "INT. MONOLITH CHAMBER - NIGHT",
+        "narrative_goal": "Thorne and Aris attempt to approach the glowing monolith as gravity distortion throws debris across the chamber, and they pull back to stop its activation.",
+        "dialogue": "The monolith begins to glow. Gravity is tearing loose.",
+        "speaking_character": "Dr. Aris"
+      },
+      {
+        "scene_number": 9,
+        "slugline": "INT. CHAMBER - CONTINUOUS",
+        "narrative_goal": "Thorne attempts to shield Aris from Vance's security team in the chamber, and Vance captures Aris while Thorne escapes alone through the vent hatch.",
+        "dialogue": "You planned this betrayal, Thorne. I planned for it first.",
+        "speaking_character": "Vance"
+      },
+      {
+        "scene_number": 10,
+        "slugline": "INT. VENTS - NIGHT",
+        "narrative_goal": "Thorne attempts to crawl through the collapsing vents while wounded, and he reaches the core access hatch and grips the dump lever to dump the core.",
+        "dialogue": "Thorne, vent sensors have you. Surrender the core access.",
+        "speaking_character": "Vance"
+      },
+      {
+        "scene_number": 11,
+        "slugline": "INT. CORE - NIGHT",
+        "narrative_goal": "Thorne presses his palm to the locked self-destruct console and enters his own life-code when the corporate lockdown rejects every override, triggering the system override sequence.",
+        "dialogue": "Console's locked. Corporate lockdown. No override code works.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 12,
+        "slugline": "INT. CORE - CONTINUOUS",
+        "narrative_goal": "Thorne tries the core exit hatch after entering his life-code and finds the system has sealed him inside as the final key, so he releases the hatch handle and stays at the console.",
+        "dialogue": "Hatch won't open. My code sealed the core. Sealed me in.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 13,
+        "slugline": "INT. CORE - NIGHT",
+        "narrative_goal": "Vance offers Thorne restored clearance and a pod seat if he stops the override, and Thorne pushes Vance's hand away from the console and keeps the shutdown running.",
+        "dialogue": "Stop it, Thorne. Clearance restored. Pod seat guaranteed.",
+        "speaking_character": "Vance"
+      },
+      {
+        "scene_number": 14,
+        "slugline": "INT. CORE - NIGHT",
+        "narrative_goal": "Aris steadies Thorne against the psychic pulse and reroutes power to the escape pods, and Thorne accepts her route out of the core instead of staying alone.",
+        "dialogue": "Pulse is spiking. Hold the rail. I can reroute pod power.",
+        "speaking_character": "Aris"
+      },
+      {
+        "scene_number": 15,
+        "slugline": "INT. ESCAPE POD BAY - NIGHT",
+        "narrative_goal": "Thorne and Aris run to the escape pods and try the launch controls, but find the pods destroyed and burning, leaving them trapped in the bay.",
+        "dialogue": "Pod one is burning. Pod two is gone.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 16,
+        "slugline": "INT. RIG - VARIOUS - NIGHT",
+        "narrative_goal": "Thorne braces against a gravity surge as a hull beam tears free and he realizes the rig anchors the monolith, then sprints toward the bridge to destroy it.",
+        "dialogue": "Anchor is the rig itself. Cut it, it dies.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 17,
+        "slugline": "INT. BRIDGE - NIGHT",
+        "narrative_goal": "Thorne presses the flickering maintenance badge that won t scan correctly cold open against the command reader to override Vance's lockout and seize the self-destruct controls.",
+        "dialogue": "Your lockout never held. This badge was the master key.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 18,
+        "slugline": "INT. BRIDGE - CONTINUOUS",
+        "narrative_goal": "Vance lunges for the self-destruct lever as Thorne blocks him, grapples him across the bridge, and ejects him through the side hatch.",
+        "dialogue": "Stop it. We can still sell this. Name your price.",
+        "speaking_character": "Vance"
+      },
+      {
+        "scene_number": 19,
+        "slugline": "INT. BRIDGE - NIGHT",
+        "narrative_goal": "Thorne uses the flickering maintenance badge that won t scan correctly cold open to override the self-destruct lock as Vance recoils on the bridge screen and Thorne stops his watch to start the final countdown.",
+        "dialogue": "Countdown is mine now. No more sync.",
+        "speaking_character": "Thorne"
+      },
+      {
+        "scene_number": 20,
+        "slugline": "EXT. OCEAN SURFACE - DAWN",
+        "narrative_goal": "Thorne uses the thorne s recurring habit checking watch sync motif scene 3 to stop his watch at eclipse fade and drop it into the sea as the monolith glow dies across the water and Vance's override signal extinguishes.",
+        "dialogue": "No more sync.",
+        "speaking_character": "Thorne"
+      }
+    ],
+    "treatment_summary": {
+      "logline": "When a routine deep-sea drilling operation triggers a lethal electromagnetic anomaly, a stoic corporate security chief must dismantle the platform to prevent his employers from awakening an ancient, reality-warping monolith during an impending eclipse.",
+      "theme": "The cost of blind institutional loyalty versus the reclamation of individual conscience.",
+      "want_vs_need": "Thorne wants to be the perfect security officer (order/system) but needs to accept that order is the mask for the monolith's corruption (chaos/humanity). He sacrifices his badge (the symbol of his WANT) to save the crew (the NEED).",
+      "plant_and_payoff_map": [
+        {
+          "plant": "A flickering 'Maintenance' badge that won't scan correctly (Cold Open)",
+          "payoff": "Thorne uses the corrupted badge to override the self-destruct mechanism that Vance believes is locked.",
+          "payoff_scene": 19
+        },
+        {
+          "plant": "Thorne\u2019s recurring habit of checking his watch (the 'Sync' motif) (Scene 3)",
+          "payoff": "Thorne stops the watch at the exact moment of the eclipse, symbolizing his departure from the corporate timeline.",
+          "payoff_scene": 20
+        }
+      ],
+      "acts": [
+        {
+          "act_number": 1,
+          "act_title": "Act 1 \u2014 Cold Open & Threshold",
+          "start_scene": 1,
+          "end_scene": 5,
+          "dramatic_goal": "Establish the lethal stakes of the anomaly and force Thorne to choose between his mission and his humanity.",
+          "key_beat": "Thorne discovers the 'Protocol' is a containment ritual, not a safety procedure, forcing him to breach the platform's security."
+        },
+        {
+          "act_number": 2,
+          "act_title": "Act 2 \u2014 Escalation & Midpoint Reversal",
+          "start_scene": 6,
+          "end_scene": 10,
+          "dramatic_goal": "Escalate the conflict as the Antagonist, CEO VANCE, actively hunts Thorne; Thorne discovers the true purpose of the monolith.",
+          "key_beat": "The Midpoint Reversal: Thorne realizes the eclipse is not a natural event but a trigger for the monolith's activation."
+        },
+        {
+          "act_number": 3,
+          "act_title": "Act 3 \u2014 Descent & Twist Convergence",
+          "start_scene": 11,
+          "end_scene": 15,
+          "dramatic_goal": "The descent into the abyss where previous plants converge and relationships fracture.",
+          "key_beat": "Thorne pays the oath cost by sacrificing his own security clearance\u2014and his access to the escape pods\u2014to trap Vance."
+        },
+        {
+          "act_number": 4,
+          "act_title": "Act 4 \u2014 Convergent Climax & Echo",
+          "start_scene": 16,
+          "end_scene": 20,
+          "dramatic_goal": "Final confrontation during the eclipse and the ultimate sacrifice to close the protocol.",
+          "key_beat": "Thorne sacrifices the platform to seal the breach, echoing the cold open's isolation with a final act of agency."
+        }
+      ]
+    }
+  }
+}

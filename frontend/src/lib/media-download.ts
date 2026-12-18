@@ -244,6 +244,28 @@ function triggerBlobDownload(
 }
 
 /**
+ * Fallback download via a direct anchor when fetch->blob is blocked
+ * (typically CORS on cross-origin image hosts). The `download` attribute
+ * is ignored for cross-origin URLs by some browsers, which then open the
+ * image instead of saving it — still better than silently losing the asset.
+ */
+function triggerDirectDownload(rawUrl: string, filename: string): boolean {
+  const resolvedUrl = resolveMediaUrl(rawUrl);
+  if (!resolvedUrl || typeof document === "undefined") return false;
+
+  const anchor = document.createElement("a");
+  anchor.href = resolvedUrl;
+  anchor.download = filename;
+  anchor.target = "_blank";
+  anchor.rel = "noopener noreferrer";
+  anchor.style.display = "none";
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  return true;
+}
+
+/**
  * Fetch a full-resolution image as a Blob and trigger an immediate browser file download
  * without opening a new tab.
  */
@@ -261,10 +283,14 @@ export async function downloadImageFromUrl(
 /**
  * Prefetch multiple images in parallel and trigger staggered browser downloads
  * so Chrome Desktop and Chrome Android do not drop or block consecutive downloads.
+ *
+ * With `fallbackDirectLink`, targets whose blob fetch failed (e.g. CORS)
+ * are retried once via a direct `<a download>` anchor, keeping the same
+ * stagger so consecutive downloads are not dropped.
  */
 export async function downloadMultipleImages(
   targets: PreviewDownloadTarget[],
-  options?: { staggerMs?: number }
+  options?: { staggerMs?: number; fallbackDirectLink?: boolean }
 ): Promise<MultiDownloadResult> {
   if (!targets.length) {
     return { downloadedCount: 0, failedCount: 0, filenames: [] };
@@ -276,16 +302,17 @@ export async function downloadMultipleImages(
   );
 
   const readyItems: Array<{ blobUrl: string; filename: string }> = [];
-  let failedCount = 0;
+  const failedTargets: PreviewDownloadTarget[] = [];
 
-  for (const res of settled) {
+  settled.forEach((res, index) => {
     if (res.status === "fulfilled" && res.value) {
       readyItems.push(res.value);
     } else {
-      failedCount++;
+      failedTargets.push(targets[index]);
     }
-  }
+  });
 
+  let failedCount = failedTargets.length;
   const filenames: string[] = [];
   for (let i = 0; i < readyItems.length; i++) {
     if (i > 0 && staggerMs > 0) {
@@ -298,6 +325,24 @@ export async function downloadMultipleImages(
     } catch {
       failedCount++;
       URL.revokeObjectURL(item.blobUrl);
+    }
+  }
+
+  if (options?.fallbackDirectLink && failedTargets.length > 0) {
+    for (let i = 0; i < failedTargets.length; i++) {
+      if (staggerMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, staggerMs));
+      }
+      const target = failedTargets[i];
+      const filename = `${target.filenameBase}.${resolveImageExtension(null, target.url)}`;
+      try {
+        if (triggerDirectDownload(target.url, filename)) {
+          filenames.push(filename);
+          failedCount--;
+        }
+      } catch {
+        // Keep the original failedCount for this target.
+      }
     }
   }
 

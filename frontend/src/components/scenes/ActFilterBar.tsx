@@ -4,6 +4,7 @@ import React from "react";
 import { Sparkles, Download } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
+import { resolveActFilterAllDisplay, resolveActTabDisplay } from "@/lib/storyboardScale";
 
 export type ActFilterType =
   | "ALL"
@@ -19,6 +20,10 @@ interface ActFilterBarProps {
   currentFilter: ActFilterType;
   onChangeFilter: (filter: ActFilterType) => void;
   totalScenes: number;
+  /** Confirmed storyboard scale; drives ALL-tab wording/ranges pre-generation. */
+  plannedScenes?: number | null;
+  /** Saved blueprint-contract freytag ratios for planned act previews. */
+  contractActRatios?: number[] | null;
   actCounts?: Record<number, number> | {
     act1?: number;
     act2a?: number;
@@ -43,6 +48,8 @@ export default function ActFilterBar({
   currentFilter,
   onChangeFilter,
   totalScenes,
+  plannedScenes,
+  contractActRatios,
   actCounts,
   totalActs,
   actsData,
@@ -51,9 +58,12 @@ export default function ActFilterBar({
   isGeneratingBlueprint,
   onExportPackage,
 }: ActFilterBarProps) {
-  const count = totalScenes || 50;
-  const pad = count >= 100 ? 3 : 2;
-  const formatNum = (n: number) => n.toString().padStart(pad, "0");
+  // Display source: actual loaded scenes win; with none loaded, the
+  // planned/confirmed scale drives wording+ranges; with neither, an
+  // honest empty state (never a fake "50 Scenes"). The ALL filter
+  // itself is unchanged and still shows every loaded scene.
+  const allDisplay = resolveActFilterAllDisplay(totalScenes, plannedScenes);
+  const count = allDisplay.displayCount;
 
   // Normalized act counts map: 1 -> count, 2 -> count, etc.
   const countMap: Record<number, number> = {};
@@ -161,13 +171,17 @@ export default function ActFilterBar({
     sublabel: string;
     count: number;
     color: string;
+    badgeLabel?: string;
+    description?: string;
   }> = [
     {
       id: "ALL",
-      label: `All ${count} Scenes`,
-      sublabel: `Scenes 01–${formatNum(count)}`,
-      count: totalScenes,
+      label: allDisplay.label,
+      sublabel: allDisplay.sublabel,
+      count: allDisplay.badgeCount,
       color: "amber",
+      badgeLabel: allDisplay.badgeLabel,
+      description: allDisplay.description,
     },
   ];
 
@@ -178,12 +192,29 @@ export default function ActFilterBar({
     const actCount = countMap[a] ?? 0;
     const color = getActColor(a, numActs);
 
+    // Scale-aware tab display: planned windows (backend proportions)
+    // when the confirmed scale differs from loaded scenes; saved
+    // treatment bounds unchanged when they match. Badge/count stay
+    // loaded counts whenever scenes exist, so filtering semantics
+    // and truthfulness are preserved.
+    const actDisplay = resolveActTabDisplay({
+      actNumber: a,
+      numActs,
+      loadedCount: actCount,
+      totalScenes,
+      plannedScenes,
+      contractActRatios,
+      fallbackRange: bound,
+    });
+
     filters.push({
       id: a as ActFilterType,
       label,
-      sublabel: `Scenes ${formatNum(bound.start)}–${formatNum(bound.end)}`,
-      count: actCount,
+      sublabel: actDisplay.sublabel,
+      count: actDisplay.badgeCount,
       color,
+      badgeLabel: actDisplay.badgeLabel,
+      description: actDisplay.description,
     });
   }
 
@@ -230,8 +261,8 @@ export default function ActFilterBar({
           options={filters.map((f) => ({
             value: String(f.id),
             title: f.label,
-            description: `${f.sublabel} • ${f.count} Scenes`,
-            badge: `${f.count} SCENES`,
+            description: f.description ?? `${f.sublabel} • ${f.count} Scenes`,
+            badge: f.badgeLabel ?? `${f.count} SCENES`,
           }))}
           value={String(currentFilter)}
           onChange={(val) => onChangeFilter(val === "ALL" ? "ALL" : Number(val))}

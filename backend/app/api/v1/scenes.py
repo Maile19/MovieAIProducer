@@ -1,8 +1,11 @@
+import asyncio
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
 import math
 import re
+import threading
 import time
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -11,7 +14,8 @@ import uuid
 import httpx
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from pydantic import BaseModel, Field, ValidationInfo, field_validator
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -38,6 +42,7 @@ from backend.app.domain.blueprint_presets import (
 )
 from backend.app.domain.catalog import validate_matrix_code
 from backend.app.domain.director_blueprint import PolyaDirectorBlueprintEngine
+from backend.app.domain import generation_log as genlog
 from backend.app.domain.isolated_training_catalog import effective_project_rag_techniques
 from backend.app.domain.screenwriter import (
     _STYLE_FAMILY_OPTICS_DEFAULTS,
@@ -48,6 +53,11 @@ from backend.app.domain.screenwriter import (
     get_style_family,
     parse_structured_slugline,
     _determine_scene_duration,
+    derive_scene_duration_seconds,
+    normalize_duration_mode,
+    is_treatment_stale_for_total,
+    normalize_storyboard_scale,
+    resolve_dynamic_duration,
 )
 from backend.app.domain.storyline_template import (
     build_beat_sheet,
@@ -71,6 +81,259 @@ from backend.app.infrastructure.database.models.story import (
 )
 
 router = APIRouter(tags=["Scenes & Storyboard"])
+
+
+# --- Per-project generation lock (single uvicorn worker) ---------------------
+# Generation handlers (treatment / generate-act / generate-range / batch-write)
+# mutate the same project's scenes and treatment. A threading.Lock per project
+# acquired non-blocking rejects a concurrent second request with HTTP 409
+# instead of letting two generations interleave deletes and writes. The lock
+# is held across await points on the event-loop thread, so a threading.Lock
+# (loop-agnostic) is safe here and also works across the separate event loops
+# created by asyncio.run in direct-call tests. Re-entrancy is recognized by
+# owning-task identity: batch-write awaits the treatment/act handlers in the
+# same task, so those nested calls proceed instead of deadlocking.
+_generation_locks: dict[str, threading.Lock] = {}
+_generation_lock_owners: dict[str, Any] = {}
+_generation_lock_guard = threading.Lock()
+
+
+@contextmanager
+def _project_generation_lock(project_id: str):
+    """Hold the per-project generation lock; raise HTTP 409 if already held.
+
+    Nested acquisition from the owning task (batch-write -> treatment/act)
+    is a no-op and does not release the outer lock. The outermost holder
+    always releases, including on exceptions.
+    """
+    key = str(project_id)
+    try:
+        current_task = asyncio.current_task()
+    except RuntimeError:
+        current_task = None
+
+    def _conflict() -> HTTPException:
+        return HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Generation already in progress for project {key}: "
+                "concurrent generation requests for the same project are not allowed."
+            ),
+        )
+
+    acquired = False
+    lock: threading.Lock | None = None
+    with _generation_lock_guard:
+        lock = _generation_locks.get(key)
+        owner = _generation_lock_owners.get(key)
+        if lock is not None and current_task is not None and owner is current_task:
+            acquired = False
+        elif lock is not None and not lock.acquire(blocking=False):
+            raise _conflict()
+        else:
+            if lock is None:
+                lock = threading.Lock()
+                _generation_locks[key] = lock
+            if not lock.acquire(blocking=False):
+                raise _conflict()
+            _generation_lock_owners[key] = current_task
+            acquired = True
+    try:
+        yield
+    finally:
+        if acquired and lock is not None:
+            with _generation_lock_guard:
+                if _generation_lock_owners.get(key) is current_task:
+                    _generation_lock_owners.pop(key, None)
+                    _generation_locks.pop(key, None)
+                try:
+                    lock.release()
+                except RuntimeError:
+                    pass
+
+
+# --- Generation registry: explicit cancel + status (Agent 2) -----------------
+# One in-flight generation per project (the lock above already rejects
+# concurrent runs with 409). The registry records the owning task + a
+# per-run cancel event so POST .../generation/cancel can stop exactly
+# that run: the event wakes the screenwriter engine's LLM waits, and
+# task.cancel() interrupts any await (e.g. a mocked/slow LLM call) the
+# event cannot reach. Cancel is scoped by project_id + event identity,
+# so cancelling one project/run never touches another. Nested calls
+# from the owning task (batch-write -> act/treatment) reuse the outer
+# registration instead of clobbering it.
+_generation_registry: dict[str, dict[str, Any]] = {}
+_generation_registry_guard = threading.Lock()
+
+
+def _register_generation(project_id: str, kind: str) -> tuple[asyncio.Event, bool]:
+    key = str(project_id)
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        task = None
+    with _generation_registry_guard:
+        existing = _generation_registry.get(key)
+        if (
+            existing is not None
+            and task is not None
+            and existing.get("task") is task
+            and not task.done()
+        ):
+            return existing["event"], False
+        event = asyncio.Event()
+        _generation_registry[key] = {
+            "event": event,
+            "task": task,
+            "kind": kind,
+            "status": "running",
+            "started_at": time.monotonic(),
+        }
+        return event, True
+
+
+def _finish_generation(
+    project_id: str, event: asyncio.Event, status_value: str, detail: str = ""
+) -> None:
+    matched = False
+    with _generation_registry_guard:
+        entry = _generation_registry.get(str(project_id))
+        if entry is not None and entry.get("event") is event:
+            entry["status"] = status_value
+            entry["task"] = None
+            matched = True
+    if matched:
+        # Bounded detail so a verbose exception cannot flood the live log;
+        # the full traceback belongs in the server log (logger.error).
+        genlog.finish_session(str(project_id), status_value, detail=(detail or "")[:600])
+
+
+def _attach_cancel_event(engine: Any, project_id: str) -> Any:
+    """Wire the active generation's cancel event onto an engine instance.
+
+    Also attaches ``generation_project_id`` so engine ``_genlog`` progress
+    events (treatment/beat-sheet stages) reach the Live Generation Log
+    panel instead of only the heartbeat timer.
+    """
+    event = _current_cancel_event(project_id)
+    if event is not None:
+        try:
+            engine.cancel_event = event
+        except Exception:
+            pass
+    try:
+        engine.generation_project_id = str(project_id)
+    except Exception:
+        pass
+    return engine
+
+
+def _current_cancel_event(project_id: str) -> asyncio.Event | None:
+    """Cancel event of the generation owning the current task, if any."""
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:
+        return None
+    if task is None:
+        return None
+    with _generation_registry_guard:
+        entry = _generation_registry.get(str(project_id))
+    if entry is not None and entry.get("task") is task:
+        return entry["event"]
+    return None
+
+
+def _generation_status(project_id: str) -> dict[str, Any]:
+    with _generation_registry_guard:
+        entry = _generation_registry.get(str(project_id))
+        if entry is None:
+            base = {"status": "idle", "kind": None, "running": False}
+        else:
+            task = entry.get("task")
+            base = {
+                "status": entry.get("status", "idle"),
+                "kind": entry.get("kind"),
+                "running": bool(task is not None and not task.done()),
+            }
+    base["log"] = genlog.snapshot(str(project_id))
+    return base
+
+
+def _cancel_generation(project_id: str) -> dict[str, Any]:
+    key = str(project_id)
+    with _generation_registry_guard:
+        entry = _generation_registry.get(key)
+        if entry is None:
+            genlog.record_activity(key, "Cancel diminta — tidak ada generasi aktif (status=idle)")
+            return {"status": "idle", "kind": None, "running": False, "cancelled": False}
+        task = entry.get("task")
+        if task is None or task.done():
+            genlog.record_activity(
+                key,
+                f"Cancel diminta — tidak ada generasi aktif (status={entry.get('status', 'idle')})",
+            )
+            return {
+                "status": entry.get("status", "idle"),
+                "kind": entry.get("kind"),
+                "running": False,
+                "cancelled": False,
+            }
+        entry["status"] = "cancelled"
+        entry["event"].set()
+    genlog.emit(key, "cancel", "Cancel diminta — menghentikan generasi yang berjalan…", level="warn")
+    task.cancel()
+    return {"status": "cancelled", "kind": entry.get("kind"), "running": True, "cancelled": True}
+
+
+async def _generation_heartbeat(project_id: str, kind: str) -> None:
+    """Emit a liveness entry every 7s so a long LLM wait never looks frozen."""
+    try:
+        while True:
+            await asyncio.sleep(7)
+            elapsed = genlog.elapsed_seconds(str(project_id))
+            suffix = f" — elapsed {elapsed:g}s" if elapsed is not None else ""
+            genlog.emit(
+                str(project_id),
+                "heartbeat",
+                f"Still processing {kind}…{suffix}",
+            )
+    except asyncio.CancelledError:
+        return
+
+
+@asynccontextmanager
+async def _tracked_generation(project_id: str, kind: str):
+    event, owned = _register_generation(project_id, kind)
+    heartbeat_task: asyncio.Task | None = None
+    if owned:
+        genlog.start_session(str(project_id), kind)
+        heartbeat_task = asyncio.create_task(
+            _generation_heartbeat(str(project_id), kind)
+        )
+    try:
+        yield event
+    except asyncio.CancelledError as exc:
+        if owned:
+            _finish_generation(project_id, event, "cancelled", detail=str(exc) or "cancelled")
+        raise
+    except TimeoutError as exc:
+        if owned:
+            _finish_generation(project_id, event, "timeout", detail=str(exc))
+        raise
+    except Exception as exc:
+        if owned:
+            logger.error(
+                "generation failed project=%s kind=%s: %s",
+                project_id, kind, exc, exc_info=True,
+            )
+            _finish_generation(project_id, event, "failed", detail=str(exc))
+        raise
+    else:
+        if owned:
+            _finish_generation(project_id, event, "completed")
+    finally:
+        if heartbeat_task is not None:
+            heartbeat_task.cancel()
 
 
 def _distribute_dialogue_lines(shots: list[dict[str, Any]], lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -129,16 +392,50 @@ def _parse_scene_uuid(scene_id: str) -> uuid.UUID:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid scene UUID")
 
 
+
+
+def _llm_scene_duration(scene_info: dict[str, Any]) -> Any:
+    """First LLM-provided scene duration in Screenwriter v6.1 scene output."""
+    for key in ("duration_seconds", "duration_target", "target_duration", "estimated_duration_seconds"):
+        if key in scene_info and scene_info.get(key) is not None:
+            return scene_info.get(key)
+    return None
+
+
+def _clamp_duration_before(value: Any) -> Any:
+    """Clamp a manual duration_target >=10s to the 9.0s dynamic ceiling."""
+    if isinstance(value, bool) or value is None:
+        return value
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return value
+    if numeric == 10.0:
+        # Exactly-10 boundary clamps to 9.0 (strict <10s); values >10 keep
+        # the field's le=10.0 constraint and are rejected with 422.
+        resolved, _ = resolve_dynamic_duration(numeric)
+        return resolved
+    return value
+
+
+def _normalize_mode_before(value: Any) -> Any:
+    """Normalize legacy flat duration modes to dynamic (never rejects)."""
+    if value is None:
+        return "dynamic"
+    return normalize_duration_mode(value)
+
+
 class SceneCreateRequest(BaseModel):
     act_number: int = Field(default=1, ge=1, le=5, description="Act 1 to 5")
     scene_number: int = Field(default=1, ge=1, le=1000, description="Scene number 1 to 1000")
     slugline: str = Field(default="INT. LOCATION - DAY", max_length=255)
     narrative_goal: str = Field(default="", description="Dramatic goal of the scene")
-    duration_target: float = Field(default=10.0, ge=1.0, le=10.0, description="Target seconds (default 10.0, max 10.0; e.g. 5.0, 10.0)")
+    duration_target: float = Field(default=9.0, ge=1.0, le=10.0, description="Target seconds (dynamic mode; strictly < 10s enforced, >=10s clamps to 9.0)")
     status: str = Field(default="PLANNED", description="PLANNED, GENERATING, QC_PASSED, COMPLETED, FALLBACK, IN_PROGRESS, APPROVED, LOCKED")
     generate_blueprint: bool = Field(default=False, description="If True, auto-generate standard 4-Act blueprint")
-    total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes for blueprint (50, 100, 200, 300, 400, 420)")
-    duration_mode: str = Field(default="flat_10s", description="Pacing profile: flat_10s | dynamic | flat_5s")
+    total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes for blueprint (50, 100, 200, 300, 400, 450)")
+    storyboard_scale: int | None = Field(default=None, description="Pre-Blueprint storyboard scale (50|100|200|300|400|450); overrides total_scenes when set")
+    duration_mode: str = Field(default="dynamic", description="Pacing profile: dynamic (Screenwriter v6.1, strictly <10s); legacy flat modes normalize to dynamic")
     auto_split_shots: bool = Field(default=True, description="If True, auto-generate calibrated shots matching target duration")
     clear_existing: bool = Field(default=False, description="If True, clears existing scenes before generating new blueprint")
 
@@ -146,6 +443,24 @@ class SceneCreateRequest(BaseModel):
     @classmethod
     def _validate_create_status(cls, value: str) -> str:
         return _normalize_and_validate_scene_status(value) or "PLANNED"
+
+    @field_validator("duration_mode", mode="before")
+    @classmethod
+    def _normalize_duration_mode(cls, value: Any) -> Any:
+        return _normalize_mode_before(value)
+
+    @field_validator("duration_target", mode="before")
+    @classmethod
+    def _clamp_duration_target(cls, value: Any) -> Any:
+        return _clamp_duration_before(value)
+
+    @model_validator(mode="after")
+    def _apply_storyboard_scale(self) -> Any:
+        if getattr(self, "storyboard_scale", None) is not None:
+            self.total_scenes = normalize_storyboard_scale(
+                self.storyboard_scale, default=getattr(self, "total_scenes", None) or 50
+            )
+        return self
 
 
 class SceneUpdateRequest(BaseModel):
@@ -165,6 +480,11 @@ class SceneUpdateRequest(BaseModel):
     @classmethod
     def _validate_update_status(cls, value: str | None) -> str | None:
         return _normalize_and_validate_scene_status(value)
+
+    @field_validator("duration_target", mode="before")
+    @classmethod
+    def _clamp_duration_target(cls, value: Any) -> Any:
+        return _clamp_duration_before(value)
 
 
 class DirectorPolishRequest(BaseModel):
@@ -192,7 +512,12 @@ class DirectorAdvisorRequest(BaseModel):
 
 
 class SceneAutoSplitRequest(BaseModel):
-    target_duration: float | None = Field(default=None, ge=1.0, le=10.0, description="Target duration in seconds (5.0 or 10.0; max 10.0)")
+    target_duration: float | None = Field(default=None, ge=1.0, le=10.0, description="Target duration in seconds (dynamic; strictly <10s enforced, >=10s clamps to 9.0)")
+
+    @field_validator("target_duration", mode="before")
+    @classmethod
+    def _clamp_target_duration(cls, value: Any) -> Any:
+        return _clamp_duration_before(value)
     coverage_style: str = Field(
         default="classic_coverage",
         description="Coverage strategy: classic_coverage | visceral_oner | rapid_montage | intimate_subtext",
@@ -224,9 +549,90 @@ def _engine_kwargs_from_llm_config(llm_config: LlmConfigOverride | None) -> dict
     return kwargs
 
 
+# 9Router combos verified on GET /v1/models (plus the configured phase
+# models below, which always stay allowed when reconfigured via env).
+_KNOWN_ROUTER_MODELS = frozenset(
+    {"geminis", "agy", "gimage", "open1", "muse", "openrouter", "aiqou", "movieai"}
+)
+
+
+def _scene_engine_kwargs_from_llm_config(
+    llm_config: LlmConfigOverride | None,
+) -> dict[str, Any]:
+    """Safe per-request overrides for scene/act/range/batch writers.
+
+    Scene-path generation must run on the configured 9Router
+    (effective base URL + a known/configured combo). An override whose
+    base_url points outside the configured router is dropped whole
+    (phase routing applies, same pattern as treatment); an unknown
+    model on the right base drops only the model. Valid overrides —
+    configured base and known model — pass through unchanged. The
+    api_key is never logged.
+    """
+    kwargs = _engine_kwargs_from_llm_config(llm_config)
+    if not kwargs:
+        return {}
+    settings = get_settings()
+    configured_base = (settings.effective_llm_base_url or "").strip().rstrip("/")
+    base_url = (kwargs.get("base_url") or "").strip().rstrip("/")
+    if base_url and base_url != configured_base:
+        logger.warning(
+            "scene_llm_override_ignored base_url=%s configured_base=%s; using phase routing",
+            base_url,
+            configured_base,
+        )
+        return {}
+    model = (kwargs.get("model") or "").strip()
+    if model:
+        allowed = set(_KNOWN_ROUTER_MODELS)
+        for field_name in (
+            "screenwriter_model_treatment",
+            "screenwriter_model_act",
+            "screenwriter_model_scene",
+            "screenwriter_model_dialogue",
+            "screenwriter_model_continuity",
+            "screenwriter_model_judge",
+            "screenwriter_llm_model",
+            "llm_model",
+        ):
+            configured_model = str(getattr(settings, field_name, "") or "").strip()
+            if configured_model:
+                allowed.add(configured_model.lower())
+        if model.lower() not in allowed:
+            logger.warning(
+                "scene_llm_override_model_ignored model=%s; using phase routing", model
+            )
+            kwargs.pop("model", None)
+    # Stale browser-card override: the NineRouter preset persists
+    # model=muse in localStorage and the card wins over server phase
+    # routing for every phase. When the operator has rerouted the
+    # configured scene model away from muse (e.g. its upstream provider
+    # lost credentials), a leftover muse card override must not drag
+    # the request back to the dead provider — drop it and let phase
+    # routing apply. Restoring muse as configured scene model
+    # re-enables the override automatically.
+    _override_model = (kwargs.get("model") or "").strip()
+    _configured_scene_model = str(
+        getattr(settings, "screenwriter_model_scene", "") or ""
+    ).strip()
+    if (
+        _override_model
+        and _override_model.lower() == "muse"
+        and _configured_scene_model.lower() != "muse"
+    ):
+        logger.warning(
+            "scene_llm_override_model_ignored model=%s reason=stale_card_override "
+            "configured_scene_model=%s; using phase routing",
+            _override_model, _configured_scene_model,
+        )
+        kwargs.pop("model", None)
+    return kwargs
+
+
 class BlueprintTreatmentRequest(BaseModel):
-    total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes (50, 100, 200, 300, 400, 420, 450)")
-    duration_mode: str = Field(default="flat_10s", description="flat_10s | dynamic | flat_5s")
+    total_scenes: int | None = Field(default=None, ge=1, le=500, description="Total scenes; omit/None for drama-derived count (Q1), or explicit cap/total")
+    storyboard_scale: int | None = Field(default=None, description="Pre-Blueprint storyboard scale (50|100|200|300|400|450); overrides total_scenes when set")
+    duration_mode: str = Field(default="dynamic", description="dynamic (Screenwriter v6.1, strictly <10s); legacy flat modes normalize to dynamic")
     premise: str = Field(default="", description="Story premise / concept from director")
     clear_existing: bool = Field(default=False, description="Clear existing scenes if re-generating")
     structure_type: str = Field(default="4_act", description="3_act | 4_act | youtube_viral | 5_act")
@@ -252,10 +658,26 @@ class BlueprintTreatmentRequest(BaseModel):
     )
 
 
+    @field_validator("duration_mode", mode="before")
+    @classmethod
+    def _normalize_duration_mode(cls, value: Any) -> Any:
+        return _normalize_mode_before(value)
+
+    @model_validator(mode="after")
+    def _apply_storyboard_scale(self) -> Any:
+        if getattr(self, "storyboard_scale", None) is not None:
+            self.total_scenes = normalize_storyboard_scale(
+                self.storyboard_scale, default=getattr(self, "total_scenes", None) or 50
+            )
+        return self
+
+
 class BlueprintActGenerateRequest(BaseModel):
+    enforce_signoffs: bool = Field(default=True, description="Require S03 APPROVE before Acts 3+; batch-write sets False (it generates its own treatment in-run)")
     act_number: int = Field(ge=1, le=5, description="Act to generate: 1 to 5")
     total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes planned")
-    duration_mode: str = Field(default="flat_10s", description="flat_10s | dynamic | flat_5s")
+    storyboard_scale: int | None = Field(default=None, description="Pre-Blueprint storyboard scale (50|100|200|300|400|450); overrides total_scenes when set")
+    duration_mode: str = Field(default="dynamic", description="dynamic (Screenwriter v6.1, strictly <10s); legacy flat modes normalize to dynamic")
     auto_split_shots: bool = Field(default=True, description="Auto-split shots per scene")
     structure_type: str = Field(default="4_act", description="3_act | 4_act | youtube_viral | 5_act")
     enable_cold_open: bool | None = Field(
@@ -270,9 +692,24 @@ class BlueprintActGenerateRequest(BaseModel):
     )
 
 
+    @field_validator("duration_mode", mode="before")
+    @classmethod
+    def _normalize_duration_mode(cls, value: Any) -> Any:
+        return _normalize_mode_before(value)
+
+    @model_validator(mode="after")
+    def _apply_storyboard_scale(self) -> Any:
+        if getattr(self, "storyboard_scale", None) is not None:
+            self.total_scenes = normalize_storyboard_scale(
+                self.storyboard_scale, default=getattr(self, "total_scenes", None) or 50
+            )
+        return self
+
+
 class BlueprintBatchWriteRequest(BaseModel):
-    total_scenes: int = Field(default=50, ge=1, le=500)
-    duration_mode: str = Field(default="flat_10s")
+    total_scenes: int | None = Field(default=None, ge=1, le=500, description="Omit/None for drama-derived count (Q1)")
+    storyboard_scale: int | None = Field(default=None, description="Pre-Blueprint storyboard scale (50|100|200|300|400|450); overrides total_scenes when set")
+    duration_mode: str = Field(default="dynamic", description="dynamic (strictly <10s); legacy flat modes normalize to dynamic")
     premise: str = Field(default="")
     auto_split_shots: bool = Field(default=True)
     clear_existing: bool = Field(default=True)
@@ -289,12 +726,27 @@ class BlueprintBatchWriteRequest(BaseModel):
     )
 
 
+    @field_validator("duration_mode", mode="before")
+    @classmethod
+    def _normalize_duration_mode(cls, value: Any) -> Any:
+        return _normalize_mode_before(value)
+
+    @model_validator(mode="after")
+    def _apply_storyboard_scale(self) -> Any:
+        if getattr(self, "storyboard_scale", None) is not None:
+            self.total_scenes = normalize_storyboard_scale(
+                self.storyboard_scale, default=getattr(self, "total_scenes", None) or 50
+            )
+        return self
+
+
 class BlueprintGenerateRangeRequest(BaseModel):
     start_scene: int = Field(description="First scene of the inclusive range (1-based)")
     end_scene: int = Field(description="Last scene of the inclusive range (1-based)")
     total_scenes: int = Field(default=50, ge=1, le=500, description="Total scenes planned for the film")
+    storyboard_scale: int | None = Field(default=None, description="Pre-Blueprint storyboard scale (50|100|200|300|400|450); overrides total_scenes when set")
     structure_type: str | None = Field(default=None, description="3_act | 4_act | youtube_viral | 5_act")
-    duration_mode: str = Field(default="flat_10s", description="flat_10s | dynamic | flat_5s")
+    duration_mode: str = Field(default="dynamic", description="dynamic (Screenwriter v6.1, strictly <10s); legacy flat modes normalize to dynamic")
     auto_split_shots: bool = Field(default=True, description="Auto-split shots per scene")
     enable_cold_open: bool | None = Field(default=None, description="Explicit Cold Open override")
     preset_id: str | None = Field(default=None, description="Optional Master Blueprint Preset ID override")
@@ -304,6 +756,20 @@ class BlueprintGenerateRangeRequest(BaseModel):
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
     batch_size: int | None = Field(default=None, description="Optional client batch hint; validated 1..15")
+
+
+    @field_validator("duration_mode", mode="before")
+    @classmethod
+    def _normalize_duration_mode(cls, value: Any) -> Any:
+        return _normalize_mode_before(value)
+
+    @model_validator(mode="after")
+    def _apply_storyboard_scale(self) -> Any:
+        if getattr(self, "storyboard_scale", None) is not None:
+            self.total_scenes = normalize_storyboard_scale(
+                self.storyboard_scale, default=getattr(self, "total_scenes", None) or 50
+            )
+        return self
 
 
 class BlueprintImportStorylineRequest(BaseModel):
@@ -700,6 +1166,7 @@ async def _load_cast_with_states(
             "name": c.name,
             "role": c.role,
             "base_prompt": c.base_prompt,
+            "psychology": (getattr(c, "sheet_metadata", None) or {}).get("psychology") if isinstance(getattr(c, "sheet_metadata", None), dict) else None,
             "narrative_summary": getattr(c, "narrative_summary", "") or "",
             "voice_dna_profile": getattr(c, "voice_dna_profile", "") or "",
             "states": [
@@ -825,7 +1292,7 @@ async def _resolve_active_blueprint_contract(
     project: ProjectModel,
     *,
     preset_id: str | None = None,
-    total_scenes: int = 50,
+    total_scenes: int | None = 50,
     user_overrides: dict[str, Any] | None = None,
     premise: str = "",
     enable_cold_open: bool | None = None,
@@ -904,6 +1371,9 @@ async def _resolve_active_blueprint_contract(
         user_overrides=merged_overrides,
         project_style_code=project.target_style_code,
         db_blueprint=db_blueprint,
+        premise=premise,
+        genre_tone=str((project.settings or {}).get("genre_tone") or "") if isinstance(project.settings, dict) else "",
+        structure_type=structure_type or "4_act",
     )
 
 
@@ -1055,11 +1525,67 @@ async def generate_blueprint_treatment(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Phase A: Generate Master Story Treatment strictly via Polya AI Screenwriter + Blueprint Preset Contract."""
-    project = await _resolve_project(project_id, session)
+    with _project_generation_lock(project_id):
+        async with _tracked_generation(project_id, "treatment"):
+            return await _generate_blueprint_treatment_impl(
+                project_id, payload, current_user, session
+            )
 
-    if payload.clear_existing:
-        await session.execute(delete(SceneModel).where(SceneModel.project_id == project.id))
-        await session.commit()
+
+def _saved_treatment_is_reusable(
+    saved: Any,
+    *,
+    total_scenes: int,
+    structure_type: str | None,
+    act_bounds: list[tuple[int, int]] | None,
+) -> bool:
+    """True when a previously saved treatment can be locked as-is.
+
+    Reuse requires the same effective total and structure and a complete,
+    valid saved beat sheet — regenerating would only re-roll the same
+    fragile LLM fill. Fallback treatments are never reusable. Callers
+    must additionally require clear_existing=False (explicit replace
+    always regenerates).
+    """
+    if not isinstance(saved, dict) or not saved:
+        return False
+    if saved.get("used_fallback"):
+        return False
+    try:
+        saved_total = int(saved.get("total_scenes"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    if saved_total != int(total_scenes):
+        return False
+    if (
+        structure_type
+        and saved.get("structure_type")
+        and str(saved["structure_type"]) != str(structure_type)
+    ):
+        return False
+    beats_raw = saved.get("scene_beat_sheet")
+    if not isinstance(beats_raw, list) or len(beats_raw) < int(total_scenes):
+        return False
+    if not act_bounds:
+        return False
+    from backend.app.domain.scene_beat_sheet import beats_from_payload, validate_beat_sheet
+
+    beats = beats_from_payload({"scene_beat_sheet": beats_raw})
+    if len(beats) != int(total_scenes):
+        return False
+    return not validate_beat_sheet(
+        beats, total_scenes=int(total_scenes), act_bounds=act_bounds
+    )
+
+
+async def _generate_blueprint_treatment_impl(
+    project_id: str,
+    payload: BlueprintTreatmentRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Phase A implementation; see generate_blueprint_treatment for the route."""
+    project = await _resolve_project(project_id, session)
 
     chars_data, characters_list, states_by_char = await _load_cast_with_states(project.id, session)
     for char_obj in characters_list:
@@ -1095,18 +1621,64 @@ async def generate_blueprint_treatment(
     )
     eff_structure = contract.screenwriter_config.structure_type if contract is not None else payload.structure_type
 
-    if isinstance(payload.selected_treatment, dict) and payload.selected_treatment.get("acts"):
+    _effective_total = (
+        getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
+    ) or payload.total_scenes or 50
+    _saved_treatment = (
+        project.settings.get("treatment") if isinstance(project.settings, dict) else None
+    )
+    _reuse_bounds: list[tuple[int, int]] = []
+    if contract is not None:
+        _reuse_bounds = [
+            (int(_i.start_scene), int(_i.end_scene))
+            for _i in (getattr(contract.screenwriter_config, "freytag_act_distribution", None) or [])
+            if getattr(_i, "start_scene", None) is not None
+            and getattr(_i, "end_scene", None) is not None
+        ]
+    if not _reuse_bounds and isinstance(_saved_treatment, dict):
+        for _a in _saved_treatment.get("acts") or []:
+            try:
+                _reuse_bounds.append((int(_a["start_scene"]), int(_a["end_scene"])))
+            except (TypeError, ValueError, KeyError):
+                continue
+    _reuse_saved = (
+        not payload.clear_existing
+        and not (
+            isinstance(payload.selected_treatment, dict)
+            and payload.selected_treatment.get("acts")
+        )
+        and _saved_treatment_is_reusable(
+            _saved_treatment,
+            total_scenes=_effective_total,
+            structure_type=eff_structure,
+            act_bounds=_reuse_bounds or None,
+        )
+    )
+    if _reuse_saved:
+        treatment = dict(_saved_treatment)
+        if cold_open_cfg is not None and (payload.enable_cold_open is not None or "cold_open_30s" not in treatment):
+            treatment["cold_open_30s"] = cold_open_cfg
+        treatment["used_fallback"] = False
+        logger.info(
+            "treatment_reused project=%s total=%s structure=%s",
+            project_id, _effective_total, eff_structure,
+        )
+    elif isinstance(payload.selected_treatment, dict) and payload.selected_treatment.get("acts"):
         treatment = dict(payload.selected_treatment)
         if cold_open_cfg is not None and (payload.enable_cold_open is not None or "cold_open_30s" not in treatment):
             treatment["cold_open_30s"] = cold_open_cfg
         treatment["used_fallback"] = False
     else:
-        writer = PolyaScreenwriterEngine(**_engine_kwargs_from_llm_config(payload.llm_config))
+        # Treatment intentionally ignores card llm_config overrides so
+        # phase routing stays verified (backend treatment model/base/key).
+        writer = PolyaScreenwriterEngine()
+        _attach_cancel_event(writer, project_id)
+        writer.generation_project_id = str(project_id)
         try:
             treatment = await writer.generate_master_treatment(
                 project_context=project_ctx,
                 title=project.title,
-                total_scenes=payload.total_scenes,
+                total_scenes=(getattr(contract.screenwriter_config, 'total_scenes', None) if contract is not None else None) or payload.total_scenes or 50,
                 premise=payload.premise,
                 characters=chars_data,
                 cold_open_30s=cold_open_cfg,
@@ -1114,6 +1686,10 @@ async def generate_blueprint_treatment(
                 blueprint_contract=contract,
             )
         except Exception as exc:
+            logger.error(
+                "treatment generation failed project=%s: %s",
+                project_id, exc, exc_info=True,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Polya AI Screenplay Treatment generation failed: {exc}",
@@ -1123,7 +1699,9 @@ async def generate_blueprint_treatment(
         project.settings = {}
     project.settings["treatment"] = treatment
     project.settings["treatment"]["duration_mode"] = payload.duration_mode
-    project.settings["treatment"]["total_scenes"] = payload.total_scenes
+    project.settings["treatment"]["total_scenes"] = (
+        getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
+    ) or payload.total_scenes
     project.settings["treatment"]["structure_type"] = eff_structure
     if cold_open_cfg is not None:
         project.settings["treatment"]["cold_open_30s"] = cold_open_cfg
@@ -1152,6 +1730,15 @@ async def generate_blueprint_treatment(
         treatment["context_warning"] = ctx_warning
 
     flag_modified(project, "settings")
+    # Transaction safety: scenes are cleared only now, after the treatment
+    # has been generated or selected successfully, in the same commit as
+    # the treatment settings save above. Any earlier failure (LLM error,
+    # parse error, HTTP 502) leaves existing scenes and shots untouched.
+    # This unified post-success point covers both the LLM-generated and
+    # selected_treatment paths, and batch-write inherits it by delegating
+    # to this handler.
+    if payload.clear_existing:
+        await session.execute(delete(SceneModel).where(SceneModel.project_id == project.id))
     await session.commit()
 
     return {
@@ -1200,12 +1787,14 @@ async def generate_blueprint_treatment_variants(
     )
     eff_structure = contract.screenwriter_config.structure_type if contract is not None else payload.structure_type
 
-    writer = PolyaScreenwriterEngine(**_engine_kwargs_from_llm_config(payload.llm_config))
+    # Treatment variants intentionally ignore card llm_config overrides
+    # so phase routing stays verified (backend treatment model/base/key).
+    writer = PolyaScreenwriterEngine()
     try:
         variants = await writer.generate_treatment_variants(
             project_context=project_ctx,
             title=project.title,
-            total_scenes=payload.total_scenes,
+            total_scenes=(getattr(contract.screenwriter_config, 'total_scenes', None) if contract is not None else None) or payload.total_scenes or 50,
             premise=payload.premise,
             characters=chars_data,
             cold_open_30s=cold_open_cfg,
@@ -1223,7 +1812,7 @@ async def generate_blueprint_treatment_variants(
         "data": {
             "variants": variants,
             "structure_type": eff_structure,
-            "total_scenes": payload.total_scenes,
+            "total_scenes": (getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None) or payload.total_scenes,
             "rag_telemetry": rag_telemetry,
         }
     }
@@ -1231,6 +1820,19 @@ async def generate_blueprint_treatment_variants(
 
 @router.post("/projects/{project_id}/blueprint/generate-act", status_code=status.HTTP_200_OK)
 async def generate_blueprint_act(
+    project_id: str,
+    payload: BlueprintActGenerateRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    with _project_generation_lock(project_id):
+        async with _tracked_generation(project_id, "generate-act"):
+            return await _generate_blueprint_act_impl(
+                project_id, payload, current_user, session
+            )
+
+
+async def _generate_blueprint_act_impl(
     project_id: str,
     payload: BlueprintActGenerateRequest,
     current_user: UserModel = Depends(get_current_user),
@@ -1302,11 +1904,22 @@ async def generate_blueprint_act(
     )
     active_style_family = get_style_family(active_style_code)
 
-    writer = PolyaScreenwriterEngine(**_engine_kwargs_from_llm_config(payload.llm_config))
+    writer = PolyaScreenwriterEngine(
+        **_scene_engine_kwargs_from_llm_config(payload.llm_config)
+    )
+    _attach_cancel_event(writer, project_id)
     treatment_rag_telemetry: list[dict[str, Any]] = []
-    if not treatment:
+    if not treatment or is_treatment_stale_for_total(treatment, payload.total_scenes):
+        # Treatment intentionally ignores card llm_config overrides so
+        # phase routing stays verified; the act writer above keeps them.
+        # A saved treatment built for a different total is stale: its act
+        # ranges/beat sheet cover only the old total, so regenerate it
+        # (existing scenes are kept; clear_existing is a treatment-endpoint
+        # concern and is not applied here).
+        treatment_writer = PolyaScreenwriterEngine()
+        _attach_cancel_event(treatment_writer, project_id)
         try:
-            treatment = await writer.generate_master_treatment(
+            treatment = await treatment_writer.generate_master_treatment(
                 project_context=project_ctx,
                 title=project.title,
                 total_scenes=payload.total_scenes,
@@ -1317,6 +1930,10 @@ async def generate_blueprint_act(
             )
             treatment_rag_telemetry = list(treatment.get("rag_telemetry") or [])
         except Exception as exc:
+            logger.error(
+                "treatment generation failed project=%s: %s",
+                project_id, exc, exc_info=True,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Polya AI Screenplay Treatment generation failed: {exc}",
@@ -1326,6 +1943,9 @@ async def generate_blueprint_act(
         project.settings["treatment"] = treatment
         project.settings["treatment"]["act_summaries"] = {}
         project.settings["treatment"]["structure_type"] = structure_type
+        project.settings["treatment"]["total_scenes"] = (
+            getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
+        ) or payload.total_scenes
         if contract is not None:
             project.settings["blueprint_contract"] = contract.model_dump(mode="json")
             project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
@@ -1394,6 +2014,38 @@ async def generate_blueprint_act(
         else ""
     )
 
+    # Phase 2 signoff enforcement: standalone Act 3+ generation requires
+    # the S03 (storyboard blueprint) gate APPROVED. Batch-write passes
+    # enforce_signoffs=False because it generates its own treatment in-run.
+    if payload.act_number >= 3 and getattr(payload, "enforce_signoffs", True):
+        _signoffs = (project.settings or {}).get("gate_signoffs") or {}
+        _s03 = _signoffs.get("S03") if isinstance(_signoffs, dict) else None
+        if not (isinstance(_s03, dict) and _s03.get("action") == "APPROVE"):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Act {payload.act_number} generation blocked: S03 gate signoff "
+                    "required before Acts 3+ (approve the storyboard blueprint gate first)."
+                ),
+            )
+
+    _prior_scenes_payload: list[dict[str, Any]] = []
+    for _prow2 in (_prior_rows or []):
+        if int(getattr(_prow2, "act_number", 0) or 0) < payload.act_number:
+            _pm = getattr(_prow2, "scene_metadata", None) or {}
+            _pm = _pm if isinstance(_pm, dict) else {}
+            _prior_scenes_payload.append(
+                {
+                    "scene_number": int(getattr(_prow2, "scene_number", 0) or 0),
+                    "slugline": getattr(_prow2, "slugline", "") or "",
+                    "narrative_goal": getattr(_prow2, "narrative_goal", "") or "",
+                    "dialogue": str(_pm.get("dialogue") or ""),
+                    "speaking_character": str(_pm.get("speaking_character") or ""),
+                    "dialogue_lines": _pm.get("dialogue_lines") or [],
+                    "scene_metadata": dict(_pm),
+                }
+            )
+
     try:
         act_result = await writer.generate_act_scenes(
             act_number=payload.act_number,
@@ -1409,7 +2061,13 @@ async def generate_blueprint_act(
             prior_scene_mechanics=_prior_mech,
             prior_scene_locations=_prior_loc,
             previous_scenes_tail=_previous_scenes_tail,
+            prior_scenes=_prior_scenes_payload,
         )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=f"Polya AI Act {payload.act_number} generation timed out: {exc}",
+        ) from exc
     except ValueError as exc:
         if "Invalid act number" in str(exc):
             raise HTTPException(
@@ -1431,6 +2089,7 @@ async def generate_blueprint_act(
 
     scenes_data = act_result["scenes"]
     act_summary = act_result["act_summary"]
+    _act_scene_failures = list(act_result.get("scene_failures") or [])
     sw_rag_telemetry = list(act_result.get("rag_telemetry") or [])
 
     # Normalize scene targets & legacy cold-open tags before Polya Director batch shot planning
@@ -1442,14 +2101,16 @@ async def generate_blueprint_act(
     prepared_scenes: list[dict[str, Any]] = []
     for sc_info in scenes_data:
         s_num = sc_info["scene_number"]
-        if contract is not None:
-            act_dist = contract.screenwriter_config.freytag_act_distribution[payload.act_number - 1]
-            co_obj = contract.screenwriter_config.cold_open
-            duration_target = _determine_scene_duration(payload.act_number, payload.duration_mode)
-        elif cold_open_active and s_num in (1, 2, 3):
-            duration_target = 10.0
-        else:
-            duration_target = _determine_scene_duration(payload.act_number, payload.duration_mode)
+        # Q1: content-sized duration, always < 10s (never flat 10.0).
+        duration_target = derive_scene_duration_seconds(
+            dialogue_lines=sc_info.get("dialogue_lines") or [],
+            action_lines=sc_info.get("action_lines") or [],
+            narrative_goal=str(sc_info.get("narrative_goal") or ""),
+            dialogue=str(sc_info.get("dialogue") or ""),
+            beat=sc_info.get("scene_beat") if isinstance(sc_info.get("scene_beat"), dict) else None,
+            duration_mode=payload.duration_mode,
+            llm_duration_seconds=_llm_scene_duration(sc_info),
+        )
 
         pad = 3 if payload.total_scenes >= 100 else 2
         slugline = sc_info.get("slugline") or f"SCENE {str(s_num).zfill(pad)} - INT. LOCATION - NIGHT"
@@ -1537,13 +2198,27 @@ async def generate_blueprint_act(
                 shots_by_scene_num.get(int(_prep["scene_number"]), []), _lines
             )
 
-    # Clear existing scenes for this specific act in this project
-    await session.execute(
-        delete(SceneModel).where(
-            SceneModel.project_id == project.id,
-            SceneModel.act_number == payload.act_number,
+    # Clear existing scenes for this specific act in this project. On a
+    # partial act result, only the successfully regenerated scene numbers
+    # are replaced — stored scenes for failed numbers stay untouched so a
+    # failed retry can never destroy previously valid data, and each failed
+    # scene can be retried alone via generate-range.
+    if _act_scene_failures:
+        _kept_numbers = [int(s["scene_number"]) for s in prepared_scenes]
+        if _kept_numbers:
+            await session.execute(
+                delete(SceneModel).where(
+                    SceneModel.project_id == project.id,
+                    SceneModel.scene_number.in_(_kept_numbers),
+                )
+            )
+    else:
+        await session.execute(
+            delete(SceneModel).where(
+                SceneModel.project_id == project.id,
+                SceneModel.act_number == payload.act_number,
+            )
         )
-    )
 
     created_scenes: list[SceneModel] = []
     created_shots: list[ShotModel] = []
@@ -1558,7 +2233,11 @@ async def generate_blueprint_act(
             scene_number=s_num,
             slugline=sc_info["slugline"],
             narrative_goal=sc_info["narrative_goal"],
-            scene_metadata=dict(sc_info.get("scene_metadata") or {}),
+            scene_metadata={
+                **dict(sc_info.get("scene_metadata") or {}),
+                **({"scene_beat": sc_info["scene_beat"]} if isinstance(sc_info.get("scene_beat"), dict) else {}),
+                **({"micro_beat": sc_info["micro_beat"]} if sc_info.get("micro_beat") else {}),
+            },
             duration_target=sc_info["duration_target"],
             status=sc_info["scene_status"],
             created_at=now,
@@ -1598,7 +2277,8 @@ async def generate_blueprint_act(
         project.settings["treatment"]["act_summaries"] = {}
     if "act_fallbacks" not in project.settings["treatment"]:
         project.settings["treatment"]["act_fallbacks"] = {}
-    project.settings["treatment"]["act_summaries"][str(payload.act_number)] = act_summary
+    if not _act_scene_failures:
+        project.settings["treatment"]["act_summaries"][str(payload.act_number)] = act_summary
     project.settings["treatment"]["act_fallbacks"][str(payload.act_number)] = bool(
         act_result.get("used_fallback", False)
     )
@@ -1651,6 +2331,12 @@ async def generate_blueprint_act(
             "act_summary": act_summary,
             "total_saved_for_project": total_saved,
             "used_fallback": False,
+            "partial": bool(_act_scene_failures),
+            "complete": not _act_scene_failures,
+            "scene_failures": _act_scene_failures,
+            "failed_scenes": [
+                int(f.get("scene_number") or 0) for f in _act_scene_failures if isinstance(f, dict)
+            ],
             "generator_type": "polya_dual_agent_screenwriter_director",
             "rag_telemetry": combined_rag_telemetry,
             "beat_sheet_source": act_result.get("beat_sheet_source"),
@@ -1845,14 +2531,22 @@ async def evaluate_blueprint_screenplay(
         scenes_payload,
         beats=beats_from_payload(treatment) or None,
         contract=contract,
+        cast_names=_cast_names or None,
+        per_act_micro=True,
     )
 
     # Persist a compact summary (full evidence stays in the response).
+    from backend.app.domain.screenplay_evaluation import judge_calibrated as _judge_calibrated
+
     settings_dict["treatment"]["independent_evaluation"] = {
         "status": report.get("status"),
         "effective_score": report.get("effective_score"),
         "final_score": report.get("final_score"),
         "score_cap": report.get("score_cap"),
+        "calibrated": _judge_calibrated(),
+        "packet_coverage": report.get("packet_coverage"),
+        "per_act_micro": report.get("per_act_micro"),
+        "production_readiness": report.get("production_readiness"),
         "completeness_status": (report.get("completeness") or {}).get("status"),
         "dimensions": {
             name: dim.get("score")
@@ -1872,8 +2566,32 @@ async def batch_write_blueprint(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    # Holds the project lock for the whole staged run; the treatment/act
+    # handlers awaited below run in this same task and re-enter the lock
+    # as no-ops instead of deadlocking or returning HTTP 409.
+    with _project_generation_lock(project_id):
+        async with _tracked_generation(project_id, "batch-write"):
+            return await _batch_write_blueprint_impl(
+                project_id, payload, current_user, session
+            )
+
+
+async def _batch_write_blueprint_impl(
+    project_id: str,
+    payload: BlueprintBatchWriteRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
     """Full end-to-end staged generation: Phase A treatment followed by sequential Phase B Acts."""
     structure_type = payload.structure_type or "4_act"
+    if payload.total_scenes is None:
+        from backend.app.domain.blueprint_presets import derive_drama_scene_count
+
+        payload.total_scenes = derive_drama_scene_count(
+            premise=payload.premise or "",
+            genre_tone="",
+            structure_type=structure_type,
+        )
     bounds = get_act_bounds(payload.total_scenes, structure_type=structure_type)
     num_acts = len(bounds)
 
@@ -1910,6 +2628,7 @@ async def batch_write_blueprint(
             preset_id=payload.preset_id,
             user_overrides=payload.user_overrides,
             llm_config=payload.llm_config,
+            enforce_signoffs=False,
         )
         act_resp = await generate_blueprint_act(project_id, act_req, current_user, session)
         results.append(act_resp["data"])
@@ -1926,15 +2645,98 @@ async def batch_write_blueprint(
         )
     ).scalar() or 0
 
+    _batch_failures = [
+        {"act_number": r.get("act_number"), **f}
+        for r in results
+        for f in (r.get("scene_failures") or [])
+        if isinstance(f, dict)
+    ]
     return {
         "data": {
-            "message": f"Successfully completed {num_acts}-Act staged generation for {total_scenes_cnt} scenes.",
+            "message": (
+                f"Completed {num_acts}-Act staged generation for {total_scenes_cnt} scenes "
+                f"with {len(_batch_failures)} scene failure(s); retry those scenes via generate-range."
+                if _batch_failures
+                else f"Successfully completed {num_acts}-Act staged generation for {total_scenes_cnt} scenes."
+            ),
+            "partial": bool(_batch_failures),
+            "scene_failures": _batch_failures,
+            "failed_scenes": [
+                int(f["scene_number"]) for f in _batch_failures if f.get("scene_number")
+            ],
             "total_scenes": total_scenes_cnt,
             "total_shots": total_shots_cnt,
             "treatment": treatment_data,
             "acts": results,
         }
     }
+
+
+@router.post("/projects/{project_id}/blueprint/generation/cancel", status_code=status.HTTP_200_OK)
+async def cancel_blueprint_generation(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Cancel the in-flight blueprint generation for this project only.
+
+    Sets the run's cancel event (wakes engine LLM waits) and cancels
+    its owning task; other projects/runs are untouched. Idempotent:
+    with nothing running it reports the last known status.
+    """
+    await _resolve_project(project_id, session)
+    result = _cancel_generation(project_id)
+    return {"data": {"project_id": str(project_id), **result}}
+
+
+@router.get("/projects/{project_id}/blueprint/generation/status", status_code=status.HTTP_200_OK)
+async def blueprint_generation_status(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Last known generation status for this project (running/cancelled/...)."""
+    await _resolve_project(project_id, session)
+    return {"data": {"project_id": str(project_id), **_generation_status(project_id)}}
+
+
+@router.get("/projects/{project_id}/blueprint/generation/events")
+async def blueprint_generation_events(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """SSE stream of the per-project live generation log.
+
+    Sends a `snapshot` event with the current ring-buffer backlog, then a
+    `log` event per new entry; a `: heartbeat` comment every 7s keeps
+    proxies from idling the connection out. Polling the status endpoint
+    (which embeds the same snapshot under `log`) is equally supported.
+    """
+    await _resolve_project(project_id, session)
+    pid = str(project_id)
+    queue = genlog.subscribe(pid)
+
+    async def stream():
+        try:
+            snap = {"project_id": pid, **_generation_status(pid)}
+            yield "event: snapshot\ndata: " + json.dumps(snap) + "\n\n"
+            while True:
+                try:
+                    entry = await asyncio.wait_for(queue.get(), timeout=7)
+                    yield "event: log\ndata: " + json.dumps(entry) + "\n\n"
+                except asyncio.TimeoutError:
+                    yield ": heartbeat\n\n"
+        except asyncio.CancelledError:
+            raise
+        finally:
+            genlog.unsubscribe(pid, queue)
+
+    return StreamingResponse(
+        stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.post("/projects/{project_id}/blueprint/check-llm-connection", status_code=status.HTTP_200_OK)
@@ -2018,6 +2820,19 @@ async def generate_blueprint_range(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    with _project_generation_lock(project_id):
+        async with _tracked_generation(project_id, "generate-range"):
+            return await _generate_blueprint_range_impl(
+                project_id, payload, current_user, session
+            )
+
+
+async def _generate_blueprint_range_impl(
+    project_id: str,
+    payload: BlueprintGenerateRangeRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
     """Generate an inclusive scene range (max 15 scenes) across act boundaries."""
     if payload.batch_size is not None and not (1 <= payload.batch_size <= 15):
         raise HTTPException(
@@ -2087,11 +2902,29 @@ async def generate_blueprint_range(
     )
     active_style_family = get_style_family(active_style_code)
 
-    writer = PolyaScreenwriterEngine(**_engine_kwargs_from_llm_config(payload.llm_config))
+    writer = PolyaScreenwriterEngine(
+        **_scene_engine_kwargs_from_llm_config(payload.llm_config)
+    )
+    _attach_cancel_event(writer, project_id)
+    writer.generation_project_id = str(project_id)
+    genlog.emit(
+        str(project_id),
+        "range",
+        f"Mulai generate chunk Scene {payload.start_scene}–{payload.end_scene} "
+        f"dari {payload.total_scenes} scene",
+    )
     treatment_rag_telemetry: list[dict[str, Any]] = []
-    if not treatment:
+    if not treatment or is_treatment_stale_for_total(treatment, payload.total_scenes):
+        # Treatment intentionally ignores card llm_config overrides so
+        # phase routing stays verified; the range writer above keeps them.
+        # A saved treatment built for a different total is stale: its beat
+        # sheet covers only the old range, so regenerate it (existing
+        # scenes are kept; clear_existing is handled by the treatment
+        # endpoint, not here).
+        treatment_writer = PolyaScreenwriterEngine()
+        _attach_cancel_event(treatment_writer, project_id)
         try:
-            treatment = await writer.generate_master_treatment(
+            treatment = await treatment_writer.generate_master_treatment(
                 project_context=project_ctx,
                 title=project.title,
                 total_scenes=payload.total_scenes,
@@ -2102,6 +2935,10 @@ async def generate_blueprint_range(
             )
             treatment_rag_telemetry = list(treatment.get("rag_telemetry") or [])
         except Exception as exc:
+            logger.error(
+                "treatment generation failed project=%s: %s",
+                project_id, exc, exc_info=True,
+            )
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail=f"Polya AI Screenplay Treatment generation failed: {exc}",
@@ -2111,6 +2948,9 @@ async def generate_blueprint_range(
         project.settings["treatment"] = treatment
         project.settings["treatment"]["act_summaries"] = {}
         project.settings["treatment"]["structure_type"] = structure_type
+        project.settings["treatment"]["total_scenes"] = (
+            getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
+        ) or payload.total_scenes
         if contract is not None:
             project.settings["blueprint_contract"] = contract.model_dump(mode="json")
             project.settings["qc_gate_thresholds"] = contract.qc_thresholds.model_dump(mode="json")
@@ -2197,6 +3037,14 @@ async def generate_blueprint_range(
             prior_scene_mechanics=_prior_mech,
             prior_scene_locations=_prior_loc,
         )
+    except TimeoutError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            detail=(
+                f"Polya AI scene range {payload.start_scene}-{payload.end_scene} "
+                f"generation timed out: {exc}"
+            ),
+        ) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     except Exception as exc:
@@ -2207,6 +3055,27 @@ async def generate_blueprint_range(
 
     scenes_data = range_result.get("scenes") or []
     act_summary = range_result.get("act_summary") or ""
+    _range_scene_failures = list(range_result.get("scene_failures") or [])
+    if _range_scene_failures:
+        _fail_detail = "; ".join(
+            f"Scene {f.get('scene_number')}: {f.get('error')}"
+            for f in _range_scene_failures
+            if isinstance(f, dict)
+        )
+        genlog.emit(
+            str(project_id),
+            "screenwriter",
+            f"Screenwriter selesai sebagian: {len(scenes_data)} scene valid, "
+            f"gagal: {_fail_detail}",
+            level="warn",
+        )
+    else:
+        genlog.emit(
+            str(project_id),
+            "screenwriter",
+            f"Screenwriter selesai: {len(scenes_data)} scene lolos validasi kontrak",
+            level="success",
+        )
     sw_rag_telemetry = list(range_result.get("rag_telemetry") or [])
     _co_range_raw = (cold_open_cfg or {}).get("scene_range") or [1, 3]
     try:
@@ -2222,7 +3091,15 @@ async def generate_blueprint_range(
     for sc_info in scenes_data:
         s_num = int(sc_info["scene_number"])
         scene_act = int(sc_info.get("act_number") or _act_for_range(s_num))
-        duration_target = _determine_scene_duration(scene_act, payload.duration_mode)
+        duration_target = derive_scene_duration_seconds(
+            dialogue_lines=sc_info.get("dialogue_lines") or [],
+            action_lines=sc_info.get("action_lines") or [],
+            narrative_goal=str(sc_info.get("narrative_goal") or ""),
+            dialogue=str(sc_info.get("dialogue") or ""),
+            beat=sc_info.get("scene_beat") if isinstance(sc_info.get("scene_beat"), dict) else None,
+            duration_mode=payload.duration_mode,
+            llm_duration_seconds=_llm_scene_duration(sc_info),
+        )
         pad = 3 if payload.total_scenes >= 100 else 2
         slugline = sc_info.get("slugline") or f"SCENE {str(s_num).zfill(pad)} - INT. LOCATION - NIGHT"
         narrative_goal = sc_info.get("narrative_goal") or f"Act {scene_act} dramatic progression."
@@ -2257,6 +3134,31 @@ async def generate_blueprint_range(
     )
     shots_by_scene_num: dict[int, list[dict[str, Any]]] = director_plan["shots_by_scene"]
     dir_rag_telemetry = list(director_plan.get("rag_telemetry") or [])
+    _rag_statuses = [
+        str(t.get("status"))
+        for t in dir_rag_telemetry
+        if isinstance(t, dict) and t.get("status")
+    ]
+    _rag_hits = sum(
+        int(t.get("hits") or 0) for t in dir_rag_telemetry if isinstance(t, dict)
+    )
+    _rag_degraded = [s for s in _rag_statuses if not s.startswith("ok") and s != "empty"]
+    genlog.emit(
+        str(project_id),
+        "rag",
+        (
+            f"RAG retrieval: {_rag_degraded} (hits={_rag_hits}) — degraded, lanjut tanpa konteks KB"
+            if _rag_degraded
+            else f"RAG retrieval: ok (hits={_rag_hits})"
+        ),
+        level="warn" if _rag_degraded else "info",
+    )
+    genlog.emit(
+        str(project_id),
+        "director",
+        f"Director shot planning selesai: {sum(len(v) for v in shots_by_scene_num.values())} shot",
+        level="success",
+    )
     combined_rag_telemetry = treatment_rag_telemetry + sw_rag_telemetry + dir_rag_telemetry
 
     for _prep in prepared_scenes:
@@ -2292,7 +3194,11 @@ async def generate_blueprint_range(
                 scene_number=s_num,
                 slugline=sc_info["slugline"],
                 narrative_goal=sc_info["narrative_goal"],
-                scene_metadata=dict(sc_info.get("scene_metadata") or {}),
+                scene_metadata={
+                    **dict(sc_info.get("scene_metadata") or {}),
+                    **({"scene_beat": sc_info["scene_beat"]} if isinstance(sc_info.get("scene_beat"), dict) else {}),
+                    **({"micro_beat": sc_info["micro_beat"]} if sc_info.get("micro_beat") else {}),
+                },
                 duration_target=sc_info["duration_target"],
                 status=sc_info["scene_status"],
                 created_at=now,
@@ -2302,7 +3208,11 @@ async def generate_blueprint_range(
             scene.act_number = scene_act
             scene.slugline = sc_info["slugline"]
             scene.narrative_goal = sc_info["narrative_goal"]
-            scene.scene_metadata = dict(sc_info.get("scene_metadata") or {})
+            scene.scene_metadata = {
+                **dict(sc_info.get("scene_metadata") or {}),
+                **({"scene_beat": sc_info["scene_beat"]} if isinstance(sc_info.get("scene_beat"), dict) else {}),
+                **({"micro_beat": sc_info["micro_beat"]} if sc_info.get("micro_beat") else {}),
+            }
             scene.duration_target = sc_info["duration_target"]
             scene.status = sc_info["scene_status"]
             await session.execute(delete(ShotModel).where(ShotModel.scene_id == scene.id))
@@ -2336,7 +3246,7 @@ async def generate_blueprint_range(
         project.settings["treatment"] = treatment
     if "act_summaries" not in project.settings["treatment"]:
         project.settings["treatment"]["act_summaries"] = {}
-    if act_summary:
+    if act_summary and not _range_scene_failures:
         for _act_n in act_numbers:
             project.settings["treatment"]["act_summaries"][str(_act_n)] = act_summary
     _result_beats = range_result.get("scene_beat_sheet") or []
@@ -2355,6 +3265,13 @@ async def generate_blueprint_range(
         )
     flag_modified(project, "settings")
     await session.commit()
+    genlog.emit(
+        str(project_id),
+        "commit",
+        f"Database commit selesai: {len(touched_scenes)} scene, {len(created_shots)} shot "
+        f"tersimpan untuk Scene {payload.start_scene}–{payload.end_scene}",
+        level="success",
+    )
 
     for _touched_scene in touched_scenes:
         try:
@@ -2389,6 +3306,12 @@ async def generate_blueprint_range(
             "act_summary": act_summary,
             "model_provenance": model_provenance,
             "used_fallback": False,
+            "partial": bool(_range_scene_failures),
+            "complete": not _range_scene_failures,
+            "scene_failures": _range_scene_failures,
+            "failed_scenes": [
+                int(f.get("scene_number") or 0) for f in _range_scene_failures if isinstance(f, dict)
+            ],
             "generator_type": "polya_dual_agent_screenwriter_director",
             "rag_telemetry": combined_rag_telemetry,
             "beat_sheet_source": range_result.get("beat_sheet_source"),
@@ -2656,7 +3579,7 @@ async def import_blueprint_storyline(
                     slugline=slugline,
                     narrative_goal=scene["beat_goal"],
                     scene_metadata=import_metadata,
-                    duration_target=10.0,
+                    duration_target=9.0,
                     status="PLANNED",
                     created_at=now,
                 )
@@ -2906,7 +3829,7 @@ async def update_scene(
                     id=uuid.uuid4(),
                     scene_id=scene.id,
                     shot_number=1,
-                    duration_seconds=min(10.0, scene.duration_target or 10.0),
+                    duration_seconds=min(9.5, float(scene.duration_target or 9.0)),
                     camera_code=payload.camera_code or tmpl["camera_code"],
                     lens_code=tmpl["lens_code"],
                     comp_code=tmpl["comp_code"],
@@ -2975,14 +3898,12 @@ async def auto_split_scene(
         raise HTTPException(status_code=404, detail="Scene not found")
     await _ensure_scene_project_access(scene, current_user, session)
 
-    target_duration = min(
-        10.0,
-        float(
-            payload.target_duration
-            if (payload and payload.target_duration is not None)
-            else (scene.duration_target or 10.0)
-        ),
+    _raw_target = float(
+        payload.target_duration
+        if (payload and payload.target_duration is not None)
+        else (scene.duration_target or 9.0)
     )
+    target_duration, _target_clamped = resolve_dynamic_duration(_raw_target)
     coverage_style = payload.coverage_style if payload and payload.coverage_style else "classic_coverage"
     scene.duration_target = target_duration
 
@@ -3153,11 +4074,8 @@ async def calibrate_scene_dialogue(
         raise HTTPException(status_code=404, detail="Scene not found")
 
     raw_text = payload.raw_text.strip()
-    max_seconds = (
-        min(10.0, float(payload.max_seconds))
-        if payload.max_seconds > 0
-        else min(10.0, float(scene.duration_target or 10.0))
-    )
+    _raw_max = float(payload.max_seconds) if payload.max_seconds > 0 else float(scene.duration_target or 9.0)
+    max_seconds, _max_clamped = resolve_dynamic_duration(_raw_max)
 
     ctx_info = await _resolve_scene_speaker_and_style(
         scene=scene,

@@ -2,7 +2,7 @@ from typing import Any
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,7 +12,7 @@ from backend.app.domain.isolated_training_catalog import (
     effective_project_rag_style,
     effective_project_rag_techniques,
 )
-from backend.app.domain.screenwriter import PolyaScreenwriterEngine
+from backend.app.domain.screenwriter import PolyaScreenwriterEngine, resolve_dynamic_duration
 from backend.app.domain.time_segments import (
     cumulative_time_segments,
     is_oner_marker,
@@ -66,6 +66,20 @@ class TranspileRequest(BaseModel):
     model: str | None = Field(default=None, description="Model identifier e.g. ag/gemini-3.8-flash for 9Router")
     genre: str | None = Field(default=None, description="Optional cinematic genre for Director RAG")
     duration_seconds: float | None = Field(default=None, ge=1.0, le=10.0, description="Shot or scene duration in seconds (max 10.0)")
+
+    @field_validator("duration_seconds", mode="before")
+    @classmethod
+    def _clamp_duration(cls, value: Any) -> Any:
+        if isinstance(value, bool) or value is None:
+            return value
+        try:
+            numeric = float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return value
+        if numeric == 10.0:
+            resolved, _ = resolve_dynamic_duration(numeric)
+            return resolved
+        return value
     compile_mode: str = Field(default="single_block", description="single_block (default) | timecoded")
     time_segments: list[dict[str, Any]] | None = Field(
         default=None,
@@ -243,7 +257,7 @@ async def transpile_prompt(
         else (
             shot.duration_seconds
             if shot and shot.duration_seconds
-            else (scene.duration_target if scene and scene.duration_target else 10.0)
+            else (scene.duration_target if scene and scene.duration_target else 9.0)
         )
     )
 

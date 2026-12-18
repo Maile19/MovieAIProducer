@@ -227,6 +227,7 @@ export default function SceneDetailDrawer({
   const elapsedIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const toastTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const copyTimeoutRef = useRef<NodeJS.Timeout | null>(null);
+  const copyAllTimeoutRef = useRef<NodeJS.Timeout | null>(null);
   const batchCancelledRef = useRef<boolean>(false);
   const activeBatchJobIdsRef = useRef<string[]>([]);
   const isMountedRef = useRef<boolean>(true);
@@ -343,6 +344,11 @@ export default function SceneDetailDrawer({
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const [isDownloadingCopy, setIsDownloadingCopy] = useState(false);
+  // "Copy All" copies every compile variant (Single Block + both Time-Coded
+  // scopes) and downloads the scene/shot images in one action.
+  const [copiedAllPrompt, setCopiedAllPrompt] = useState(false);
+  const [copyAllFeedback, setCopyAllFeedback] = useState<string | null>(null);
+  const [isCopyingAll, setIsCopyingAll] = useState(false);
   const [compiledPromptText, setCompiledPromptText] = useState<string>("");
   const [isCompilingPrompt, setIsCompilingPrompt] = useState<boolean>(false);
   const [compiledMeta, setCompiledMeta] = useState<{
@@ -414,6 +420,8 @@ export default function SceneDetailDrawer({
     setAdvisorShotId("");
     setCopiedPrompt(false);
     setCopyFeedback(null);
+    setCopiedAllPrompt(false);
+    setCopyAllFeedback(null);
     setCopiedSegmentIndex(null);
 
     api.scenes
@@ -1404,6 +1412,187 @@ export default function SceneDetailDrawer({
         setCopiedPrompt(false);
         setCopyFeedback(null);
       }, 3500);
+    }
+  };
+
+  // Copies all three compile variants in one action: Single Block,
+  // Time-Coded (Scene Scope) and Time-Coded (Shot Scope). Only the
+  // currently selected variant lives in `compiledPromptText` state, so
+  // all three are re-fetched fresh via the same transpile payload the
+  // compile effect above uses (scene scope omits `shot_id` and spans the
+  // full scene; the other two target the advisor/first shot). Variants
+  // that fail or come back empty are labelled, never silently dropped.
+  // Afterwards the scene/shot preview images download with the same
+  // staggered blob helper as "1-Click Copy" (plus a direct-link fallback
+  // for CORS-blocked hosts).
+  const handleCopyAllPrompt = async () => {
+    if (isCopyingAll || isDownloadingCopy) return;
+    setIsCopyingAll(true);
+    setCopyAllFeedback(null);
+    if (copyAllTimeoutRef.current) clearTimeout(copyAllTimeoutRef.current);
+
+    try {
+      const targetShot =
+        sceneShots.find((s) => s.id === advisorShotId) || sceneShots[0];
+      const shotLabel = targetShot
+        ? `Shot ${targetShot.shot_number}`
+        : "first shot";
+
+      type CopyAllVariant = {
+        label: string;
+        compileMode: CompileMode;
+        scope: CompileScope | null;
+      };
+      const variants: CopyAllVariant[] = [
+        { label: "Single Block", compileMode: "single_block", scope: null },
+        {
+          label: "Time-Coded — Scene Scope",
+          compileMode: "timecoded",
+          scope: "scene",
+        },
+        {
+          label: `Time-Coded — Shot Scope (${shotLabel})`,
+          compileMode: "timecoded",
+          scope: "shot",
+        },
+      ];
+
+      // Same payload fields as the compile effect, per variant.
+      const basePayload = {
+        provider_target: compilerEngine,
+        project_id: scene.project_id,
+        scene_id: scene.id,
+        style_code: styleCode,
+        camera_code: cameraCode,
+        light_code: lightingCode,
+        slugline,
+        narrative_goal: narrativeGoal,
+        action_description: narrativeGoal,
+        dialogue: sceneDialogue || undefined,
+        transition_type: transitionType,
+        audio_lead_seconds: audioLeadSeconds,
+        is_non_verbal: isNonVerbal,
+      };
+
+      const settled = await Promise.allSettled(
+        variants.map((variant) => {
+          const sceneScopeTimecoded =
+            variant.compileMode === "timecoded" && variant.scope === "scene";
+          return api.transpile.transpilePrompt({
+            ...basePayload,
+            ...(!sceneScopeTimecoded && targetShot?.id
+              ? { shot_id: targetShot.id }
+              : {}),
+            duration_seconds: sceneScopeTimecoded
+              ? durationTarget
+              : (targetShot?.duration_seconds ?? durationTarget),
+            compile_mode: variant.compileMode,
+          });
+        })
+      );
+
+      const sections = variants.map((variant, index) => {
+        const res = settled[index];
+        let text =
+          res.status === "fulfilled"
+            ? (res.value?.data?.positive ||
+                res.value?.data?.positive_prompt ||
+                "")
+            : "";
+        // If the fetch for the currently displayed variant failed, fall
+        // back to the in-state compiled text instead of losing it.
+        const isCurrentVariant =
+          variant.compileMode === compileMode &&
+          (variant.scope === null || variant.scope === compileScope);
+        if (!text.trim() && isCurrentVariant) {
+          text = compiledPromptText || getEngineCompiledPrompt();
+        }
+        return {
+          label: variant.label,
+          text: text.trim() || "(no prompt generated yet)",
+        };
+      });
+      const readyCount = sections.filter(
+        (s) => s.text !== "(no prompt generated yet)"
+      ).length;
+
+      const sceneHeading = `Scene #${scene.scene_number
+        .toString()
+        .padStart(2, "0")} — ${slugline || `Scene ${scene.scene_number}`}`;
+      const combinedText = [
+        sceneHeading,
+        ...sections.map((s) => `===== ${s.label} =====\n${s.text}`),
+      ].join("\n\n");
+
+      let clipboardOk = true;
+      try {
+        await copyTextToClipboard(combinedText);
+      } catch (err) {
+        clipboardOk = false;
+        console.error("Copy All clipboard write failed:", err);
+      }
+
+      // Images: every shot preview (ordered), plus the scene keyframe
+      // when it is a distinct URL not already covered by a shot.
+      const resolution = resolveSceneAllDownloadTargets({
+        sceneNumber: scene.scene_number,
+        scenePreviewUrl: previewUrl,
+        shots: sceneShots,
+      });
+      const targets = [...resolution.targets];
+      const sceneUrl = previewUrl?.trim() || "";
+      if (sceneUrl && !targets.some((t) => t.url === sceneUrl)) {
+        targets.unshift({
+          url: sceneUrl,
+          filenameBase: `scene_${scene.scene_number}_preview`,
+        });
+      }
+      const uniqueTargets = targets.filter(
+        (t, idx, arr) => arr.findIndex((x) => x.url === t.url) === idx
+      );
+
+      let downloadedCount = 0;
+      let failedCount = 0;
+      if (uniqueTargets.length > 0) {
+        const result = await downloadMultipleImages(uniqueTargets, {
+          staggerMs: 450,
+          fallbackDirectLink: true,
+        });
+        downloadedCount = result.downloadedCount;
+        failedCount = result.failedCount;
+      }
+
+      let message = clipboardOk
+        ? `Copied All (${readyCount}/3 prompt variants)`
+        : "Prompts compiled, but clipboard copy failed — check browser permissions";
+      if (downloadedCount > 0) {
+        message += ` & ${downloadedCount} image${downloadedCount === 1 ? "" : "s"} downloaded`;
+      } else if (uniqueTargets.length > 0) {
+        message += " (image download failed — check browser permissions)";
+      } else {
+        message += " (no scene/shot images generated yet)";
+      }
+      if (failedCount > 0) {
+        message += ` (${failedCount} failed)`;
+      }
+
+      setCopyAllFeedback(message);
+      setCopiedAllPrompt(clipboardOk);
+      showToast(
+        clipboardOk && failedCount === 0 ? "completed" : "error",
+        message
+      );
+    } catch (err) {
+      console.warn("Copy All failed:", err);
+      const message = "Copy All failed — please try again";
+      setCopyAllFeedback(message);
+      showToast("error", message);
+    } finally {
+      setIsCopyingAll(false);
+      copyAllTimeoutRef.current = setTimeout(() => {
+        setCopiedAllPrompt(false);
+        setCopyAllFeedback(null);
+      }, 4000);
     }
   };
 
@@ -2484,10 +2673,11 @@ export default function SceneDetailDrawer({
                     <span>Dual-RAG Compiled Prompt:</span>
                     {isCompilingPrompt && <Loader2 className="w-3 h-3 animate-spin text-amber-400" />}
                   </span>
+                  <div className="flex items-center gap-3 shrink-0">
                   <button
                     type="button"
                     onClick={handleCopyPrompt}
-                    disabled={isDownloadingCopy}
+                    disabled={isDownloadingCopy || isCopyingAll}
                     title={(() => {
                       const dlRes = resolveSceneAllDownloadTargets({
                         sceneNumber: scene.scene_number,
@@ -2517,6 +2707,31 @@ export default function SceneDetailDrawer({
                       </>
                     )}
                   </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyAllPrompt}
+                    disabled={isCopyingAll || isDownloadingCopy}
+                    title="Copy Single Block + Time-Coded Scene & Shot Scope prompts and download all scene/shot images"
+                    className="flex items-center gap-1 text-amber-400 hover:text-amber-300 disabled:opacity-70"
+                  >
+                    {isCopyingAll ? (
+                      <>
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>Copying...</span>
+                      </>
+                    ) : copiedAllPrompt ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        <span className="text-emerald-400 font-bold">Copied All!</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3" />
+                        <span>Copy All</span>
+                      </>
+                    )}
+                  </button>
+                  </div>
                 </div>
                 {copyFeedback && (
                   <div
@@ -2525,6 +2740,15 @@ export default function SceneDetailDrawer({
                   >
                     <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     <span>{copyFeedback}</span>
+                  </div>
+                )}
+                {copyAllFeedback && (
+                  <div
+                    role="status"
+                    className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 text-[11px] flex items-center gap-1.5 animate-in fade-in duration-150"
+                  >
+                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>{copyAllFeedback}</span>
                   </div>
                 )}
                 {compileMode === "timecoded" &&

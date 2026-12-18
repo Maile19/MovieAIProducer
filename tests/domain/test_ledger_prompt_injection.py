@@ -51,9 +51,14 @@ def test_ledger_block_final_act_carry_without_window_overlap():
     assert "final act" in block.lower()
 
 
-def test_ledger_block_silent_for_early_act_without_overlap():
+def test_ledger_block_registry_visible_for_early_act_without_overlap():
+    # Phase 0 (user decision): the plant registry is ALWAYS on so early
+    # chunks establish canonical phrases instead of window-gated silence;
+    # mandatory payoff execution stays window-only.
     block = _build_ledger_prompt_block(ledger=LEDGER, act_number=1, chunk_start=1, chunk_end=5, num_acts=4)
-    assert block == ""
+    assert "REGISTRY" in block
+    assert "scorched 35mm film canister" in block
+    assert "MANDATORY PAYOFF EXECUTION" not in block
 
 
 def test_anti_repetition_block_forbids_recent_mechanic_and_stacked_location():

@@ -295,12 +295,14 @@ def test_complete_screenplay_passes_completeness_gate():
 def test_dynamic_duration_mapping_scales_dialogue():
     from backend.app.domain.screenwriter import _determine_scene_duration
 
-    assert _determine_scene_duration(1) == 10.0
-    assert _determine_scene_duration(1, "flat_5s") == 5.0
-    assert _determine_scene_duration(1, "dynamic") == 15.0
-    assert _determine_scene_duration(2, "dynamic") == 20.0
-    assert _determine_scene_duration(4, "dynamic") == 30.0
-    assert _determine_scene_duration(3, "unknown-mode") == 10.0
+    assert _determine_scene_duration(1) == 7.0
+    assert _determine_scene_duration(1, "flat_5s") == 7.0
+    assert _determine_scene_duration(1, "dynamic") == 7.0
+    assert _determine_scene_duration(2, "dynamic") == 8.0
+    assert _determine_scene_duration(4, "dynamic") == 9.0
+    assert _determine_scene_duration(3, "unknown-mode") == 8.5
+    for mode in ("flat_5s", "flat_10s", "flat_15s", "dynamic", None):
+        assert all(_determine_scene_duration(a, mode) < 10.0 for a in range(1, 6))
 
 
 def test_evidence_packet_contains_full_beats_dialogue_and_payoff_state():

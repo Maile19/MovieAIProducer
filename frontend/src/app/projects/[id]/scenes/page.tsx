@@ -16,7 +16,14 @@ import AIRenderProviderCard from "@/components/AIRenderProviderCard";
 import { api, Project, Scene, ProjectQCSummary, SceneRenderBatchStatus, ProvidersCatalog } from "@/lib/api";
 import { loadSceneRenderConfig, SceneRenderConfig } from "@/lib/videoRenderConfig";
 import {
+  STORYBOARD_SCALES,
+  isStoryboardScale,
+  parseStoredStoryboardScale,
+  storyboardScaleStorageKey,
+} from "@/lib/storyboardScale";
+import {
   Grid,
+  Layers,
   Film,
   BookOpen,
   ArrowLeft,
@@ -49,6 +56,43 @@ export default function ScenesStoryboardPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isBlueprintModalOpen, setIsBlueprintModalOpen] = useState(false);
+  // Storyboard scale must be confirmed BEFORE entering Blueprint Config so
+  // the blueprint initializes at the exact scale (no stale 50-scene retrofit).
+  const [pendingStoryboardScale, setPendingStoryboardScale] = useState<number | null>(null);
+  const storyboardScaleRef = useRef<HTMLDivElement | null>(null);
+
+  // Persist the confirmed scale per project so a reload/visit keeps the
+  // same selection (previously picker-only state reset to the saved
+  // treatment total or null). Storage failures (SSR/private mode) are
+  // non-fatal: the picker simply falls back to in-memory state.
+  const handleSelectStoryboardScale = useCallback(
+    (count: number) => {
+      setPendingStoryboardScale(count);
+      if (projectId) {
+        try {
+          localStorage.setItem(storyboardScaleStorageKey(projectId), String(count));
+        } catch {
+          // Storage unavailable — in-memory selection still applies.
+        }
+      }
+    },
+    [projectId]
+  );
+
+  useEffect(() => {
+    if (!projectId) return;
+    try {
+      const stored = parseStoredStoryboardScale(
+        localStorage.getItem(storyboardScaleStorageKey(projectId))
+      );
+      if (stored != null) {
+        // Never override an explicit pick made before hydration finished.
+        setPendingStoryboardScale((prev) => prev ?? stored);
+      }
+    } catch {
+      // Storage unavailable — fall back to saved treatment total below.
+    }
+  }, [projectId]);
   const [currentPage, setCurrentPage] = useState<number>(1);
   const [qcSummary, setQcSummary] = useState<ProjectQCSummary | null>(null);
   const [showContinuityAudit, setShowContinuityAudit] = useState(false);
@@ -257,8 +301,22 @@ export default function ScenesStoryboardPage() {
     }
   };
 
-  // Handle blueprint modal trigger
+  // Confirmed scale: explicit picker choice, else the saved treatment total
+  // when it is one of the supported scales.
+  const savedScale = ((project?.settings as any)?.treatment?.total_scenes as number | undefined) ?? null;
+  const confirmedStoryboardScale =
+    pendingStoryboardScale ??
+    (savedScale != null && isStoryboardScale(Number(savedScale))
+      ? Number(savedScale)
+      : null);
+  const needsStoryboardScale = scenes.length === 0 && confirmedStoryboardScale == null;
+
+  // Handle blueprint modal trigger (gated on pre-Blueprint scale selection)
   const handleOpenBlueprintModal = () => {
+    if (needsStoryboardScale) {
+      storyboardScaleRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      return;
+    }
     setIsBlueprintModalOpen(true);
   };
 
@@ -336,6 +394,17 @@ export default function ScenesStoryboardPage() {
   for (let a = 1; a <= totalActs; a++) {
     actCountMap[a] = scenes.filter((s) => (s.act_number || 1) === a).length;
   }
+
+  // Saved blueprint-contract act ratios (backend freytag distribution);
+  // the filter bar scales these to the planned total for act previews
+  // instead of inventing proportions. Null when no contract is saved.
+  const contractActRatios: number[] | null = (() => {
+    const dist = (project?.settings as any)?.blueprint_contract?.screenwriter_config
+      ?.freytag_act_distribution;
+    if (!Array.isArray(dist) || dist.length === 0) return null;
+    const ratios = dist.map((item: any) => Number(item?.ratio));
+    return ratios.every((r: number) => Number.isFinite(r) && r > 0) ? ratios : null;
+  })();
 
   // Filter scenes dynamically
   const filteredScenes = scenes.filter((s) => {
@@ -600,12 +669,59 @@ export default function ScenesStoryboardPage() {
         )}
 
         {/* =========================================================================
+         * Storyboard Scale — must be confirmed BEFORE Blueprint Config
+         * ========================================================================= */}
+        <div
+          ref={storyboardScaleRef}
+          className="p-3.5 rounded-xl bg-panel border border-border/90 space-y-2.5 shadow-sm"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="w-4 h-4 text-amber-400 shrink-0" />
+              <h2 className="font-cinzel text-xs sm:text-sm font-bold text-obsidian-primary uppercase tracking-wider">
+                Storyboard Scale
+              </h2>
+              <span className="text-[11px] text-obsidian-muted">
+                Select before Blueprint Config — the blueprint initializes at this exact scene count.
+              </span>
+            </div>
+            {confirmedStoryboardScale != null ? (
+              <span className="text-[11px] font-semibold text-emerald-300">
+                {confirmedStoryboardScale} scenes confirmed
+              </span>
+            ) : (
+              <span className="text-[11px] font-semibold text-amber-300">
+                Choose a scale to unlock Blueprint Config
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
+            {STORYBOARD_SCALES.map((count) => (
+              <button
+                key={count}
+                type="button"
+                onClick={() => handleSelectStoryboardScale(count)}
+                className={
+                  confirmedStoryboardScale === count
+                    ? "px-3 py-2 rounded-lg bg-amber-500/15 border border-amber-500 text-amber-300 text-xs font-bold transition-colors"
+                    : "px-3 py-2 rounded-lg bg-canvas border border-border text-obsidian-secondary hover:border-amber-500/40 text-xs font-bold transition-colors"
+                }
+              >
+                {count} Scenes
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* =========================================================================
          * Act Filter Bar & Blueprint Generation
          * ========================================================================= */}
         <ActFilterBar
           currentFilter={currentFilter}
           onChangeFilter={handleFilterChange}
           totalScenes={scenes.length}
+          plannedScenes={confirmedStoryboardScale}
+          contractActRatios={contractActRatios}
           actCounts={actCountMap}
           totalActs={totalActs}
           actsData={treatmentActs}
@@ -917,10 +1033,12 @@ export default function ScenesStoryboardPage() {
             <button
               type="button"
               onClick={handleOpenBlueprintModal}
-              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-bold text-xs flex items-center gap-2 transition-colors shadow-glow"
+              disabled={needsStoryboardScale}
+              title={needsStoryboardScale ? "Select a storyboard scale above first" : undefined}
+              className="px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas font-bold text-xs flex items-center gap-2 transition-colors shadow-glow disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Sparkles className="w-4 h-4" />
-              <span>Generate Blueprint</span>
+              <span>{needsStoryboardScale ? "Select Storyboard Scale First" : "Generate Blueprint"}</span>
             </button>
           </div>
         ) : (
@@ -1004,6 +1122,9 @@ export default function ScenesStoryboardPage() {
           existingScenesCount={scenes.length}
           presetDefaults={(project?.settings as any)?.preset_data?.storyboard_defaults}
           projectStyleCode={project?.target_style_code}
+          initialTotalScenes={confirmedStoryboardScale ?? 50}
+          storyboardScale={confirmedStoryboardScale ?? undefined}
+          onStoryboardScaleChange={handleSelectStoryboardScale}
         />
       </div>
     </AppShell>

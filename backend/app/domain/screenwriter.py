@@ -403,6 +403,7 @@ def _build_ledger_prompt_block(
     lines: list[str] = [
         "\n[ACTIVE PLANT-AND-PAYOFF LEDGER — HARD LOCK]",
         "The following plant(s) are ACTIVE for this chunk. Their canonical object phrase and payoff action are locked; do not rename, paraphrase away, or substitute synonyms for the object.",
+        "PLANT REGISTRY (always-on): every ledger plant is listed below with live status. Use canonical phrases VERBATIM in plant_phrases; never respawn a renamed variant of a registered plant.",
     ]
     any_active = False
     for entry in ledger:
@@ -412,9 +413,20 @@ def _build_ledger_prompt_block(
         window = [n for n in (target - 1, target, target + 1) if n >= 1] if target else []
         in_chunk = bool(window) and any(chunk_start <= n <= chunk_end for n in window)
         is_final_act = act_number >= num_acts
+        any_active = True
+        if target and chunk_end > window[-1]:
+            _status = "paid — do not respawn; echo only transformed if the beat demands it"
+        elif in_chunk:
+            _status = "IN WINDOW — mandatory payoff execution below"
+        elif target and chunk_start <= window[0]:
+            _status = "planted — establish/echo with canonical phrase, do not pay off yet"
+        else:
+            _status = "open"
+        lines.append(
+            f"- REGISTRY: \"{normalize_plant_phrase(plant_raw)}\" target Scene {target or '?'} [{_status}]"
+        )
         if not (in_chunk or is_final_act):
             continue
-        any_active = True
         canonical = normalize_plant_phrase(plant_raw)
         window_txt = f"Scenes {window[0]}-{window[-1]} (target Scene {target}, window +/-1)" if window else "target scene unspecified"
         lines.append(f"- PLANT (canonical phrase, use VERBATIM): \"{canonical}\"")
@@ -535,6 +547,71 @@ def _build_state_lock_block(
                 "PLANT IT EXPLICITLY in that scene (visible cue + plant_phrases entry) before it governs later stakes; an unplanted deadline is a defect."
             )
     return ("\n" + "\n".join(lines) + "\n") if lines else ""
+
+
+def build_rolling_story_state_block(
+    *,
+    prior_beats: list[Any],
+    prior_scenes: list[dict[str, Any]],
+    ledger: list[dict[str, Any]] | None = None,
+) -> str:
+    """Persistent rolling story-state for chunk prompts (Phase 2).
+
+    Carries what summaries lose: last exchange verbatim, recent information
+    reveals (who-knows-what), open plant deadlines, and the latest scene's
+    condition. Bounded (~1200 chars), deterministic.
+    """
+    lines: list[str] = ["\n[ROLLING STORY STATE — CARRY FORWARD, DO NOT RESET]"]
+    scenes = [s for s in (prior_scenes or []) if isinstance(s, dict)]
+    if scenes:
+        last = scenes[-1]
+        last_lines = last.get("dialogue_lines") or []
+        if last_lines and isinstance(last_lines[-1], dict):
+            lines.append(
+                f"Last exchange (Scene {last.get('scene_number')}): "
+                f"{last_lines[-1].get('speaker')}: {str(last_lines[-1].get('line') or '')[:160]}"
+            )
+        lines.append(
+            f"Latest scene situation (Scene {last.get('scene_number')}): {str(last.get('narrative_goal') or '')[:220]}"
+        )
+    reveals = [
+        f"Sc{b.scene_number}: {b.information_revealed}"
+        for b in (prior_beats or [])
+        if str(getattr(b, "information_revealed", "") or "").strip()
+    ]
+    if reveals:
+        lines.append("Established revelations (who knows what): " + "; ".join(reveals[-3:])[:500])
+    open_plants = []
+    for entry in ledger or []:
+        if isinstance(entry, dict) and str(entry.get("plant") or "").strip():
+            open_plants.append(f"'{normalize_plant_phrase(str(entry['plant']))}' payoff Sc{entry.get('payoff_scene') or '?'}")
+    if open_plants:
+        lines.append("Open plant deadlines: " + "; ".join(open_plants[:6]))
+    return "\n".join(lines) + "\n" if len(lines) > 1 else ""
+
+
+def build_relationship_block(matrix: list[Any] | None, *, chunk_text: str) -> str:
+    """Relationship-matrix rows touching this chunk's beats (cap 8, Phase 2)."""
+    if not matrix:
+        return ""
+    haystack = str(chunk_text or "").lower()
+    rows: list[str] = []
+    for entry in matrix:
+        if not isinstance(entry, dict):
+            continue
+        pair = str(entry.get("pair") or "")
+        if not pair:
+            continue
+        names = [tok.strip().lower() for tok in pair.replace("/", "-").split("-") if tok.strip()]
+        if names and not any(n and n in haystack for n in names):
+            continue
+        rows.append(
+            f"- {pair}: shared={entry.get('shared_want', '')} | competing={entry.get('competing_want', '')} | "
+            f"debt/promise={entry.get('debt_or_promise', '')} | secret={entry.get('secret_held', '')} | fracture={entry.get('fracture_condition', '')}"
+        )
+    if not rows:
+        return ""
+    return "\n[RELATIONSHIP STATE — FOCAL PAIRS IN THIS CHUNK]\n" + "\n".join(rows[:8]) + "\n"
 
 
 def _build_anti_repetition_block(
@@ -710,6 +787,130 @@ def _parse_chunk_scenes(
         except (ValueError, TypeError):
             continue
     return scenes_dict
+
+
+def _raw_scene_contract_errors(sc: Any) -> list[str]:
+    """Content-contract errors for one raw scene entry (before synthesis).
+
+    Required core fields must be present, correctly typed, and non-empty:
+    slugline, narrative_goal, and dialogue content (``dialogue`` text or at
+    least one non-empty ``dialogue_lines`` entry). Optional fields are only
+    type-checked when present. ``speaking_character`` stays optional because
+    the parser legitimately falls back to the chunk cast for SFX scenes.
+    """
+    if not isinstance(sc, dict):
+        return ["scene entry is not an object"]
+    errors: list[str] = []
+    for field in ("slugline", "narrative_goal"):
+        value = sc.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            errors.append(f"missing or empty {field}")
+        elif not isinstance(value, str):
+            errors.append(f"{field} must be a string")
+    _dialogue = sc.get("dialogue")
+    if _dialogue is not None and not isinstance(_dialogue, str):
+        errors.append("dialogue must be a string")
+    _lines = sc.get("dialogue_lines")
+    _has_line = bool(isinstance(_dialogue, str) and _dialogue.strip())
+    if _lines is not None:
+        if not isinstance(_lines, list):
+            errors.append("dialogue_lines must be a list")
+        else:
+            for _item in _lines:
+                if isinstance(_item, dict):
+                    _txt = _item.get("line") or _item.get("dialogue") or _item.get("text") or ""
+                elif isinstance(_item, str):
+                    _txt = _item
+                else:
+                    _txt = ""
+                if str(_txt).strip():
+                    _has_line = True
+                    break
+    if not _has_line:
+        errors.append("missing or empty dialogue (dialogue or dialogue_lines)")
+    for field in ("action_lines", "retention_mechanisms", "plant_phrases"):
+        value = sc.get(field)
+        if value is not None and not isinstance(value, list):
+            errors.append(f"{field} must be a list")
+    for field in ("speaking_character", "transition_intent", "visual_motif_cue", "payoff_action"):
+        value = sc.get(field)
+        if value is not None and not isinstance(value, str):
+            errors.append(f"{field} must be a string")
+    return errors
+
+
+def _parse_chunk_scenes_validated(
+    raw_scenes: Any,
+    *,
+    chunk_start: int,
+    chunk_end: int,
+    act_number: int,
+    fallback_character: str,
+) -> tuple[dict[int, dict[str, Any]], dict[int, str]]:
+    """Parse a chunk and split scenes into contract-valid vs per-scene errors.
+
+    Returns (valid_scenes, errors_by_scene_number). Invalid entries never
+    enter ``valid_scenes`` (so they cannot overwrite a scene that was valid
+    in an earlier attempt); duplicates after the first valid occurrence are
+    ignored. Scenes absent from the response are reported by the caller.
+    """
+    errors: dict[int, str] = {}
+    if not isinstance(raw_scenes, list):
+        return {}, {
+            n: "scenes is not a list" for n in range(chunk_start, chunk_end + 1)
+        }
+    valid_raw: list[Any] = []
+    seen: set[int] = set()
+    for sc in raw_scenes:
+        if not isinstance(sc, dict):
+            continue
+        try:
+            s_num = int(sc.get("scene_number", 0))
+        except (ValueError, TypeError):
+            continue
+        if not (chunk_start <= s_num <= chunk_end) or s_num in seen:
+            continue
+        seen.add(s_num)
+        contract_errors = _raw_scene_contract_errors(sc)
+        if contract_errors:
+            errors[s_num] = "; ".join(contract_errors)
+            continue
+        valid_raw.append(sc)
+    valid = _parse_chunk_scenes(
+        valid_raw,
+        chunk_start=chunk_start,
+        chunk_end=chunk_end,
+        act_number=act_number,
+        fallback_character=fallback_character,
+    )
+    for s_num in list(errors):
+        if s_num in valid:
+            del errors[s_num]
+    return valid, errors
+
+
+def _merge_valid_scenes(
+    target: dict[int, dict[str, Any]],
+    validated: dict[int, dict[str, Any]],
+) -> None:
+    """Merge contract-valid scenes without overwriting an existing valid one."""
+    for s_num, scene in validated.items():
+        target.setdefault(s_num, scene)
+
+
+def _scene_failure_records(
+    expected: list[int],
+    per_scene_errors: dict[int, str],
+    fallback_error: str,
+) -> list[dict[str, Any]]:
+    """One specific failure record per expected scene that is still missing."""
+    return [
+        {
+            "scene_number": n,
+            "error": per_scene_errors.get(n) or fallback_error,
+        }
+        for n in expected
+    ]
 
 
 def evaluate_master_blueprint_quality(treatment: dict[str, Any] | None, contract: Any = None, *, act_number: int | None = None, num_acts: int | None = None) -> dict[str, Any]:
@@ -933,21 +1134,216 @@ def build_blueprint_craft_block(
             lines.append(f"Micro-fluctuation plan: {getattr(sc, 'micro_fluctuation_plan', '')}")
             lines.append(f"Convergence motif mandate: {getattr(contract.transition_rules, 'recurring_motif_mandate', '')}")
     return "\n".join(str(x) for x in lines if str(x).strip())
-def _determine_scene_duration(act: int, duration_mode: str = "flat_10s") -> float:
-    """Scene duration by explicit mode.
+# --- Storyboard scale + dynamic duration (Screenwriter v6.1 Blue Screen) ----
+# Scale is selected BEFORE Blueprint Config opens; downstream stages honor the
+# exact selected count with contiguous 1..total numbering (get_act_bounds).
+STORYBOARD_SCALES: tuple[int, ...] = (50, 100, 200, 300, 400, 450)
+DEFAULT_STORYBOARD_SCALE = 50
 
-    flat_10s (default, backward compatible) and any unknown mode return a
-    uniform 10.0s. flat_5s returns 5.0s. dynamic gives longer late-act
-    scenes (15/20/20/30/30s) so dialogue depth and voice separation are
-    not capped by the 28-word micro-scene ceiling; the dialogue word cap
-    scales with duration via WPS in the act prompt.
+# Dynamic durations are ALWAYS strictly < 10s. A valid LLM-provided duration
+# (positive, < 10s) is preserved verbatim; missing/invalid/>=10s values are
+# clamped to a safe sub-10s value and flagged via logging.
+SCENE_DURATION_MAX_SECONDS = 9.5
+SCENE_DURATION_MIN_SECONDS = 6.0  # >5s floor: director splits >5s scenes into 2 shots (Q1 shot splitting)
+SCENE_DURATION_STRICT_MAX_SECONDS = 10.0  # exclusive upper bound
+SCENE_DURATION_CLAMP_SECONDS = 9.0  # deterministic fallback when LLM value is >=10s/invalid
+
+# Legacy flat modes (flat_5s/flat_10s/flat_15s) are deprecated: every mode
+# normalizes to "dynamic" so no caller can reintroduce a flat override.
+def normalize_duration_mode(duration_mode: Any = None) -> str:
+    """Normalize any duration mode to the sole supported mode: ``dynamic``."""
+    mode = str(duration_mode or "dynamic").strip().lower()
+    if mode != "dynamic":
+        logger.info("duration_mode_normalized_dynamic requested=%r", duration_mode)
+    return "dynamic"
+
+
+def normalize_storyboard_scale(value: Any, default: int = DEFAULT_STORYBOARD_SCALE) -> int:
+    """Snap ``value`` to the nearest supported storyboard scale.
+
+    Exact scale values pass through unchanged. Non-numeric or out-of-range
+    values fall back to ``default`` (itself snapped); in-range non-scale
+    values (legacy drama-derived counts) snap to the nearest scale so a
+    pre-Blueprint scale selection never leaks a stale 50-scene assumption.
     """
-    mode = str(duration_mode or "flat_10s").strip().lower()
-    if mode == "flat_5s":
-        return 5.0
-    if mode == "dynamic":
-        return {1: 15.0, 2: 20.0, 3: 20.0, 4: 30.0, 5: 30.0}.get(int(act or 1), 20.0)
-    return 10.0
+    def _snap(candidate: int) -> int:
+        return min(STORYBOARD_SCALES, key=lambda s: (abs(s - candidate), s))
+
+    try:
+        total = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        try:
+            total = int(default)
+        except (TypeError, ValueError):
+            total = DEFAULT_STORYBOARD_SCALE
+    if total in STORYBOARD_SCALES:
+        return total
+    return _snap(total)
+
+
+def is_treatment_stale_for_total(treatment: Any, total_scenes: Any) -> bool:
+    """True when a saved treatment was built for a different scene total.
+
+    Range/act generation reuses the saved treatment for beats and act
+    ranges; when the caller now requests a different total (e.g. resume
+    at 450 under a treatment built for 50), the stale treatment's beat
+    sheet covers only the old range. Callers regenerate the treatment
+    in that case. Missing/unparseable totals count as unknown (not
+    stale) so legacy treatments are not churned on every request.
+    """
+    if not isinstance(treatment, dict) or not treatment:
+        return False
+    try:
+        requested = int(total_scenes)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    try:
+        saved = int(treatment.get("total_scenes"))  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    return saved != requested
+
+
+BEAT_FILL_CHUNK_SCENES = 25
+
+
+def beat_fill_windows(
+    bounds: list[tuple[int, int]], chunk_size: int = BEAT_FILL_CHUNK_SCENES
+) -> list[tuple[int, int, int]]:
+    """Split act bounds into <=chunk_size scene windows (act, start, end).
+
+    One LLM call per act at 200-450 scenes asks for 50-112 beats at once
+    and routinely truncates (observed: 10-30 beats returned). Capping
+    each fill call at 25 beats keeps output within budget and localizes
+    retries to the affected window instead of the whole act.
+    """
+    size = max(1, int(chunk_size or BEAT_FILL_CHUNK_SCENES))
+    windows: list[tuple[int, int, int]] = []
+    for act_idx, (start, end) in enumerate(bounds, start=1):
+        cursor = int(start)
+        act_end = int(end)
+        while cursor <= act_end:
+            window_end = min(cursor + size - 1, act_end)
+            windows.append((act_idx, cursor, window_end))
+            cursor = window_end + 1
+    return windows
+
+
+def resolve_dynamic_duration(
+    raw_value: Any,
+    *,
+    fallback_seconds: float = SCENE_DURATION_CLAMP_SECONDS,
+) -> tuple[float, bool]:
+    """Resolve one LLM-provided dynamic duration to a strict ``< 10s`` value.
+
+    Returns ``(seconds, clamped)``. A positive value ``< 10`` is preserved
+    (rounded to 2dp, ``clamped=False``). Values ``>= 10``, missing, invalid,
+    or non-positive resolve to the clamped fallback (``9.0`` by default,
+    itself forced ``< 10``) with ``clamped=True`` so callers can log/flag.
+    """
+    fallback = round(min(max(float(fallback_seconds or SCENE_DURATION_CLAMP_SECONDS), 1.0), 9.9), 2)
+    if isinstance(raw_value, bool) or raw_value is None:
+        return fallback, True
+    try:
+        value = float(raw_value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return fallback, True
+    if math.isnan(value) or math.isinf(value) or value <= 0:
+        return fallback, True
+    if value >= SCENE_DURATION_STRICT_MAX_SECONDS:
+        logger.warning(
+            "scene_duration_clamped raw=%s resolved=%s reason=>=10s",
+            raw_value, fallback,
+        )
+        return fallback, True
+    return round(value, 2), False
+
+
+def _determine_scene_duration(act: int, duration_mode: Any = "dynamic") -> float:
+    """Dynamic per-act scene duration base, always strictly ``< 10s``.
+
+    Later acts carry slightly longer pacing bases (7.0s -> 9.0s) so dialogue
+    depth scales with act tension while every scene stays under 10s. Legacy
+    flat modes (``flat_5s``/``flat_10s``/``flat_15s``) and unknown modes
+    normalize to dynamic — no flat override is honored anymore.
+    """
+    normalize_duration_mode(duration_mode)
+    base = {1: 7.0, 2: 8.0, 3: 8.5, 4: 9.0, 5: 9.0}.get(int(act or 1), 8.0)
+    resolved, _clamped = resolve_dynamic_duration(base)
+    return resolved
+
+
+def derive_scene_duration_seconds(
+    *,
+    dialogue_lines: list[dict[str, Any]] | None = None,
+    action_lines: list[str] | None = None,
+    narrative_goal: str = "",
+    dialogue: str = "",
+    beat: Any = None,
+    duration_mode: Any = "dynamic",
+    llm_duration_seconds: Any = None,
+) -> float:
+    """Dynamic scene duration from Screenwriter v6.1 output, always ``< 10s``.
+
+    Priority: an explicit LLM-provided duration (``llm_duration_seconds``)
+    that is positive and ``< 10s`` is preserved verbatim; values ``>= 10s``
+    clamp to ``9.0s`` (logged). A beat's ``estimated_duration_seconds``
+    informs only the content floor (capped ``< 10s``). When no LLM duration
+    is supplied, size from actual
+    dialogue/action load at ~2.5 words/sec for speech and ~1.2
+    actions/sec, clamped to [6.0, 9.5]. Legacy flat modes normalize to
+    dynamic. Never returns a flat constant for non-empty scenes and never
+    returns ``>= 10.0``.
+    """
+    normalize_duration_mode(duration_mode)
+
+    # 1) Explicit LLM-provided duration (Screenwriter v6.1 Blue Screen scene
+    # output): preserve a positive <10s value verbatim; >=10s deterministically
+    # clamps to 9.0s (logged in resolve_dynamic_duration).
+    if llm_duration_seconds is not None and not isinstance(llm_duration_seconds, bool):
+        resolved, clamped = resolve_dynamic_duration(llm_duration_seconds)
+        if not clamped:
+            return resolved
+        try:
+            numeric = float(llm_duration_seconds)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            numeric = 0.0
+        if numeric >= SCENE_DURATION_STRICT_MAX_SECONDS:
+            return resolved
+        # Missing/invalid/non-positive: fall through to content sizing.
+
+    # 2) Content-sized fallback from generated dialogue/action load.
+    spoken_words = 0
+    for item in dialogue_lines or []:
+        if isinstance(item, dict):
+            spoken_words += len(str(item.get("line") or "").split())
+    if not spoken_words and dialogue:
+        spoken_words = len(str(dialogue).split())
+    action_count = len([a for a in (action_lines or []) if str(a).strip()])
+    goal_words = len(str(narrative_goal or "").split())
+    seconds = spoken_words / 2.5 + action_count * 0.8
+    if seconds <= 0:
+        seconds = max(2.0, goal_words / 8.0)
+    # Beat pacing (treatment plan) informs the floor only, capped <10s so
+    # long planned beats split via shots instead of exceeding the bound.
+    if beat is not None:
+        try:
+            if isinstance(beat, dict):
+                beat_seconds = float(beat.get("estimated_duration_seconds") or 0)
+            else:
+                beat_seconds = float(getattr(beat, "estimated_duration_seconds", 0) or 0)
+        except (TypeError, ValueError):
+            beat_seconds = 0.0
+        if beat_seconds >= SCENE_DURATION_STRICT_MAX_SECONDS:
+            logger.warning(
+                "beat_duration_clamped raw=%s resolved=<10s via content sizing",
+                beat_seconds,
+            )
+        if beat_seconds > 0:
+            seconds = max(seconds, min(beat_seconds, SCENE_DURATION_MAX_SECONDS) * 0.6)
+    cap = SCENE_DURATION_MAX_SECONDS
+    floor = SCENE_DURATION_MIN_SECONDS
+    return round(max(floor, min(cap, seconds)), 2)
 
 class ProjectNarrativeContext(BaseModel):
     """Complete narrative and aesthetic context extracted from SQLite."""
@@ -1004,14 +1400,51 @@ class CharacterStateData(BaseModel):
 
 
 class CharacterData(BaseModel):
-    """Character identity, narrative function, biometric prompt, and 5-state matrix."""
+    """Character identity, narrative function, biometric prompt, and 5-state matrix.
+
+    Naming derivation fields (role_in_story -> personality_traits ->
+    origin_or_setting/cultural_context -> name_rationale -> name) are
+    generated BEFORE the name so the name is derived from the character's
+    lakon, traits, and world context instead of anchored first.
+    """
 
     name: str
     role: str
+    role_in_story: str = ""
+    personality_traits: str = ""
+    origin_or_setting: str = ""
+    cultural_context: str = ""
+    name_rationale: str = ""
     narrative_summary: str = ""
     base_visual_prompt: str
     voice_dna_profile: str = ""
+    # Psychology card (Phase 2, additive): belief-level identity the v6.1
+    # pillars demand but the legacy schema had nowhere to store. Persisted
+    # via characters.sheet_metadata["psychology"] by the bible handlers;
+    # injected into chunk prompts by _format_cast_continuity_context.
+    want: str = ""
+    need: str = ""
+    misbelief: str = ""
+    wound_origin: str = ""
+    fear: str = ""
+    mask_vs_private_truth: str = ""
+    breaking_point: str = ""
+    cost_if_refuses: str = ""
+    moral_dilemma_seed: str = ""
+    voice_example_lines: list[str] = Field(default_factory=list)
     states: list[CharacterStateData] = Field(min_length=5, max_length=5)
+
+    def psychology_card(self) -> dict[str, Any]:
+        """Compact psychology payload for persistence/prompt injection."""
+        return {
+            "want": self.want, "need": self.need, "misbelief": self.misbelief,
+            "wound_origin": self.wound_origin, "fear": self.fear,
+            "mask_vs_private_truth": self.mask_vs_private_truth,
+            "breaking_point": self.breaking_point,
+            "cost_if_refuses": self.cost_if_refuses,
+            "moral_dilemma_seed": self.moral_dilemma_seed,
+            "voice_example_lines": list(self.voice_example_lines or []),
+        }
 
     @field_validator("role", mode="before")
     @classmethod
@@ -1027,6 +1460,51 @@ class CastEnsembleData(BaseModel):
 
     cast_rationale: str = ""
     characters: list[CharacterData] = Field(min_length=5, max_length=8)
+
+
+PSYCHOLOGY_CARD_FIELDS = (
+    "want", "need", "misbelief", "wound_origin", "fear",
+    "mask_vs_private_truth", "breaking_point", "cost_if_refuses",
+)
+
+
+def validate_psychology_cards(characters: list[dict[str, Any] | CharacterData]) -> dict[str, Any]:
+    """Deterministic psychology-card audit: completeness + distinctness.
+
+    Reports per-character missing fields and shared misbelief+strategy
+    collisions between protagonist/antagonist-class roles. Never raises —
+    callers surface warnings and let the human gate decide (cast
+    regeneration is human-gated per Q6).
+    """
+    rows: list[dict[str, Any]] = []
+    seen_beliefs: dict[str, str] = {}
+    collisions: list[str] = []
+    for char in characters or []:
+        if isinstance(char, CharacterData):
+            data = char.model_dump()
+            name = char.name
+        elif isinstance(char, dict):
+            data = char
+            name = str(char.get("name") or "")
+            psych = char.get("psychology") if isinstance(char.get("psychology"), dict) else {}
+            data = {**char, **{k: psych.get(k, char.get(k)) for k in PSYCHOLOGY_CARD_FIELDS}}
+        else:
+            data, name = {}, ""
+        missing = [f for f in PSYCHOLOGY_CARD_FIELDS if not str(data.get(f) or "").strip()]
+        rows.append({"name": name, "missing": missing, "complete": not missing})
+        belief = str(data.get("misbelief") or "").strip().lower()
+        if belief:
+            if belief in seen_beliefs and seen_beliefs[belief] != name:
+                collisions.append(f"{seen_beliefs[belief]} and {name} share misbelief")
+            seen_beliefs.setdefault(belief, name)
+    complete_count = sum(1 for r in rows if r["complete"])
+    return {
+        "characters": rows,
+        "complete_characters": complete_count,
+        "total_characters": len(rows),
+        "collisions": collisions,
+        "valid": complete_count == len(rows) and not collisions if rows else False,
+    }
 
 
 # ==============================================================================
@@ -1266,6 +1744,118 @@ def generate_unique_deterministic_seed(
 
 
 # ==============================================================================
+# Dynamic Character Naming Helpers (cross-project deduplication)
+# ==============================================================================
+
+_CHARACTER_NAME_HONORIFICS = {
+    "dr", "doctor", "mr", "mrs", "ms", "miss", "lord", "lady", "sir",
+    "dame", "prof", "professor", "rev", "reverend",
+}
+
+
+def character_name_key(name: str | None) -> str:
+    """Collision key for a character name.
+
+    Case-insensitive, whitespace/punctuation-insensitive, honorific-prefix
+    stripped, parenthetical suffixes dropped, token order ignored — so
+    ``"Dr. Jane Doe"``, ``"jane doe"``, ``"Doe, Jane"``, and ``"jane-doe"``
+    all collide as intended for duplicate detection.
+    """
+    cleaned = re.sub(r"\([^)]*\)", " ", str(name or ""))
+    tokens = re.findall(r"[a-z0-9]+", cleaned.casefold())
+    while tokens and tokens[0] in _CHARACTER_NAME_HONORIFICS:
+        tokens.pop(0)
+    return " ".join(sorted(tokens))
+
+
+def _character_name_keys(names: list[str] | None) -> set[str]:
+    return {character_name_key(n) for n in (names or []) if character_name_key(n)}
+
+
+def _already_used_names_block(names: list[str] | None, *, cap: int = 200) -> str:
+    """User-prompt block listing names the model must not reuse."""
+    seen: set[str] = set()
+    unique: list[str] = []
+    for raw in names or []:
+        display = " ".join(str(raw or "").split())
+        key = character_name_key(display)
+        if not display or not key or key in seen:
+            continue
+        seen.add(key)
+        unique.append(display)
+        if len(unique) >= cap:
+            break
+    if not unique:
+        return ""
+    listed = "\n".join(f"- {n}" for n in unique)
+    return (
+        "ALREADY-USED CHARACTER NAMES — DO NOT REUSE (cross-project registry; "
+        "any reuse, honorific change, or word-order variant counts as reuse):\n"
+        f"{listed}"
+    )
+
+
+def _find_colliding_characters(
+    names: list[str], forbidden_keys: set[str]
+) -> list[int]:
+    """Indices whose name key is forbidden or duplicates an earlier ensemble name."""
+    colliding: list[int] = []
+    seen: set[str] = set()
+    for idx, name in enumerate(names):
+        key = character_name_key(name)
+        if not key or key in forbidden_keys or key in seen:
+            colliding.append(idx)
+        elif key:
+            seen.add(key)
+    return colliding
+
+
+_FALLBACK_FIRST_NAMES = [
+    "Amara", "Baskara", "Citra", "Damar", "Elena", "Farhan", "Gita", "Hendra",
+    "Ines", "Jatmika", "Kirana", "Laras", "Milan", "Nadia", "Orlando", "Prameswari",
+    "Raka", "Salsabila", "Tomas", "Umi", "Vera", "Wulan", "Yusuf", "Zora",
+]
+_FALLBACK_LAST_NAMES = [
+    "Anindya", "Barus", "Cahyono", "Darmawan", "Erawati", "Firmansyah", "Gunawan",
+    "Hartanto", "Indrawan", "Juwita", "Kartika", "Lubis", "Mahesa", "Nugroho",
+    "Oktaviani", "Pratama", "Rahayu", "Saputra", "Tanuwijaya", "Utami",
+]
+
+
+def _fresh_fallback_character_name(
+    context: ProjectNarrativeContext | None,
+    forbidden_keys: set[str],
+) -> str:
+    """Deterministic-but-varied fallback name that avoids every forbidden key."""
+    seed_text = f"{getattr(context, 'title', '')}_{getattr(context, 'genre_tone', '')}"
+    base_hash = int(
+        hashlib.sha256(f"{seed_text}|{time.time_ns()}".encode()).hexdigest()[:8], 16
+    )
+    for attempt in range(2000):
+        mixed = base_hash + attempt * 7919
+        first = _FALLBACK_FIRST_NAMES[mixed % len(_FALLBACK_FIRST_NAMES)]
+        last = _FALLBACK_LAST_NAMES[(mixed >> 5) % len(_FALLBACK_LAST_NAMES)]
+        candidate = f"{first} {last}"
+        if character_name_key(candidate) not in forbidden_keys:
+            return candidate
+    return f"{_FALLBACK_FIRST_NAMES[base_hash % len(_FALLBACK_FIRST_NAMES)]} {_FALLBACK_LAST_NAMES[base_hash % len(_FALLBACK_LAST_NAMES)]}"
+
+
+def _rename_character_in_place(char: CharacterData, new_name: str) -> None:
+    """Rename a character and rewrite textual mentions of the old name."""
+    old_name = char.name
+    char.name = new_name
+    if old_name and old_name.casefold() != new_name.casefold():
+        for field_name in ("base_visual_prompt", "narrative_summary", "role_in_story"):
+            value = getattr(char, field_name, "") or ""
+            if old_name.casefold() in value.casefold():
+                replaced = re.sub(
+                    re.escape(old_name), new_name, value, flags=re.IGNORECASE
+                )
+                setattr(char, field_name, replaced)
+
+
+# ==============================================================================
 # Polya AI Screenwriter Engine
 # ==============================================================================
 
@@ -1288,21 +1878,20 @@ Your principles:
 5. Biometric Distinctiveness: Detail precise bone structure, jawline, eye color, skin texture, hairstyle, signature costume, and physical posture so characters can be visually locked for 50+ scenes.
 6. Studio Neutral Backdrop: Always end character base_visual_prompts with studio gray background framing: 'isolated on a flat seamless Neutral Matte Light-Medium Studio Gray (#D4D4D4) studio background, neutral studio illumination, zero environment props or color cast'.
 7. Strict JSON Only: Output strictly valid JSON conforming to the requested schema. No commentary, markdown prose, or preamble outside the JSON.
-8. Authentic & Contextual Naming: Character names, personas, and costumes MUST be 100% unique, freshly conceived, and culturally and aesthetically authentic to the specific universe and synopsis. Strictly avoid repeating generic stock names such as 'Kaelen', 'Thorne', 'Vane', 'Vance', 'Lyra', or 'Cipher'.
+8. Authentic & Contextual Naming: Character names, personas, and costumes MUST be 100% unique, freshly conceived, and culturally and aesthetically authentic to the specific universe and synopsis. Strictly avoid generic stock/trope names, and never reuse any name listed as already-used in the user prompt.
 
 NEGATIVE CONSTRAINTS (STRICT):
-1. Character MUST NOT address themselves by their own name in dialogue (e.g., if Ealdred speaks, he MUST NOT say "Ealdred Vance will not yield").
+1. Character MUST NOT address themselves by their own name in dialogue (a speaker must never say their own name as a vocative).
 2. Do NOT use meta-tokens or referential tokens like #RAG, 'segment X', 'handoff', 'previous scene', 'end-pose'.
 
 DEAD AIR HANDLING:
 - If a dialogue gap exceeds 4 seconds, you MUST insert a descriptive cue in brackets: [ACTION: <short physical camera action/camera movement> | SFX: <dominant environmental sound/effect>].
 - SFX/ACTION cues must be active, short (15-20 words), and contain active verbs.
 
-FACTION & ROLE LOCKING (STRICT):
-1. Fugitive/Protector Faction: 'Jareth Thorne', 'Orin Weaver-Born', 'Maren Kross', 'Kiran Brightshield', 'Soren Ashwood', 'Bram Hollowed'.
-2. Pursuer/Antagonist Faction: 'Vespera Vane'.
-3. NO ROLE DRIFT: Characters strictly forbidden from expressing Faction-opposite traits or goals.
-4. SELF-REFERENCE BLOCKLIST: Absolutely NO character (especially Orin Weaver-Born) may use their own title, nickname, or profession (e.g., 'weaver', 'knight') as a vocative.
+CAST & ROLE LOCKING (DYNAMIC, STRICT):
+1. Speaker names, roles, factions, and traits MUST come from the assigned cast provided in the prompt (which is loaded from the project's generated cast records). Never invent or substitute cast names outside that assigned ensemble when a cast is provided.
+2. NO ROLE DRIFT: Characters strictly forbidden from expressing traits or goals opposite to their assigned role/faction in the provided cast registry.
+3. SELF-REFERENCE BLOCKLIST: Absolutely NO character may use their own name, title, nickname, or profession as a vocative when speaking about themselves.
 
 CONTINUITY & ANTI-LOOPING (STRICT):
 1. PERSISTENT STATE TRACKING: Track object states (e.g., 'titan_core_stone'). If 'shattered' or 'destroyed', all references to breaking/activating it are forbidden.
@@ -1342,6 +1931,8 @@ class PolyaScreenwriterEngine:
         api_key: str | None = None,
         model: str | None = None,
         timeout: float | None = None,
+        batch_timeout: float | None = None,
+        cancel_event: asyncio.Event | None = None,
     ):
         settings = get_settings()
         # Per-request overrides: empty/blank strings mean "use .env defaults".
@@ -1362,46 +1953,117 @@ class PolyaScreenwriterEngine:
                 self.timeout = getattr(settings, "llm_timeout_seconds", 120.0)
         else:
             self.timeout = getattr(settings, "llm_timeout_seconds", 120.0)
+        # Batch deadline + cooperative cancellation (Agent 2): explicit
+        # arg wins, then LLM_BATCH_TIMEOUT_SECONDS, then settings.
+        if batch_timeout is not None:
+            self.batch_timeout = float(batch_timeout)
+        else:
+            _env_batch = os.environ.get("LLM_BATCH_TIMEOUT_SECONDS")
+            try:
+                self.batch_timeout = (
+                    float(_env_batch)
+                    if _env_batch
+                    else float(getattr(settings, "llm_batch_timeout_seconds", 900.0))
+                )
+            except (TypeError, ValueError):
+                self.batch_timeout = 900.0
+        self.cancel_event = cancel_event
         self.last_call_provenance: dict[str, Any] = {
             "phase": "default",
             "model": self.model,
             "temperature": 0.3,
             "attempts": 0,
         }
+        # Phase 1 token-budget ledger: one persisted row per successful
+        # LLM call (phase/model/prompt size/attempts). Callers copy it
+        # into treatment settings so generation cost is auditable.
+        self.token_ledger: list[dict[str, Any]] = []
 
     # Phase routing (recovery Phase 5): creative phases run pro-class models
     # at divergent temperatures; continuity checking and the independent
-    # judge run low-temperature. Phase "default" preserves the legacy
-    # screenwriter_llm_model + 0.3 behaviour for auxiliary paths (cast,
-    # world, rules). Failures raise with phase+model in the message and in
-    # last_call_provenance — a lower-capability model is never substituted.
+    # judge run low-temperature. Character/cast generation runs on the
+    # dedicated "character_cast" phase (temperature 0.88, NineRouter combo
+    # routing via screenwriter_model_character_cast or the explicit
+    # 50-Scene provider-card override). Failures raise with phase+model in
+    # the message and in last_call_provenance — a lower-capability model is
+    # never substituted (the single exception: flash-lite is forbidden for
+    # character naming by product rule, guarded in _phase_model below).
     PHASE_TEMPERATURES: dict[str, float] = {
         "treatment": 0.7,
+        # Per-act beat-sheet fill is strict structured planning: cooler
+        # than free treatment prose for tighter schema obedience.
+        "beat_sheet": 0.4,
         "act": 0.6,
         "scene": 0.5,
         "dialogue": 0.7,
         "continuity": 0.2,
         "judge": 0.15,
+        "director": 0.3,
+        "character_cast": 0.88,
         "default": 0.3,
     }
 
+    _PHASE_MODEL_FIELDS: dict[str, str] = {
+        "treatment": "screenwriter_model_treatment",
+        "beat_sheet": "screenwriter_model_beat_sheet",
+        "act": "screenwriter_model_act",
+        "scene": "screenwriter_model_scene",
+        "dialogue": "screenwriter_model_dialogue",
+        "continuity": "screenwriter_model_continuity",
+        "judge": "screenwriter_model_judge",
+        "director": "screenwriter_model_director",
+        "character_cast": "screenwriter_model_character_cast",
+    }
+
     def _phase_model(self, phase: str) -> str:
-        # Explicit per-request llm_config.model wins over phase routing for
-        # every phase of this request; otherwise route per phase as before.
-        if getattr(self, "_explicit_model_override", False):
-            return self.model
+        # Explicit per-request llm_config.model (the 50-Scene provider card)
+        # wins over phase routing for every phase of this request; otherwise
+        # route per phase as before.
         settings = get_settings()
-        field = {
-            "treatment": "screenwriter_model_treatment",
-            "act": "screenwriter_model_act",
-            "scene": "screenwriter_model_scene",
-            "dialogue": "screenwriter_model_dialogue",
-            "continuity": "screenwriter_model_continuity",
-            "judge": "screenwriter_model_judge",
-        }.get(phase)
-        if field:
-            return str(getattr(settings, field, "") or self.model)
-        return self.model
+        if getattr(self, "_explicit_model_override", False):
+            candidate = self.model
+        else:
+            field = self._PHASE_MODEL_FIELDS.get(phase)
+            if not field:
+                return self.model
+            candidate = str(getattr(settings, field, "") or "").strip()
+            if not candidate:
+                # beat_sheet defaults to empty = inherit treatment routing
+                # (preserves pre-audit behavior); configuring
+                # SCREENWRITER_MODEL_BEAT_SHEET (e.g. "muse") routes
+                # per-act fill independently.
+                if phase == "beat_sheet":
+                    candidate = str(
+                        getattr(settings, "screenwriter_model_treatment", "") or self.model
+                    )
+                else:
+                    candidate = self.model
+        # Product rule: character naming must never run on the flash-lite
+        # default. Redirect to the character_cast combo routing instead.
+        if phase == "character_cast" and "flash-lite" in (candidate or "").lower():
+            fallback = str(
+                getattr(settings, "screenwriter_model_character_cast", "") or ""
+            ).strip()
+            routed = fallback if fallback and "flash-lite" not in fallback.lower() else "geminis"
+            logger.warning(
+                "character_cast_flash_lite_guard candidate=%s routed=%s",
+                candidate,
+                routed,
+            )
+            return routed
+        return candidate
+
+    def _genlog(self, stage: str, message: str, level: str = "info") -> None:
+        """Emit a live-generation-log entry when a project_id was attached by the handler."""
+        project_id = getattr(self, "generation_project_id", None)
+        if not project_id:
+            return
+        try:
+            from backend.app.domain.generation_log import emit
+
+            emit(str(project_id), stage, message, level=level)
+        except Exception:
+            pass
 
     def _prompt_diagnostics(
         self,
@@ -1452,25 +2114,46 @@ class PolyaScreenwriterEngine:
         """Per-act LLM beat fill for large films (Phase 2 strict path).
 
         Called only when the treatment response omitted/truncated beats for
-        a film above the single-call beat limit. One corrective retry per
-        act with validation feedback; persistent failure raises — beats are
-        never silently replaced with a scaffold at production scale.
+        a film above the single-call beat limit. Fill runs per <=25-scene
+        window (not per whole act) with one merge-retry per window:
+        individually valid beats are kept across attempts and only
+        missing/defective scenes are re-requested. Persistent failure
+        raises — beats are never silently replaced with a scaffold at
+        production scale.
         """
         from backend.app.domain.scene_beat_sheet import (
             SceneBeat,
             beats_from_payload,
-            validate_beat_sheet,
+            capture_failed_beat_payload,
+            repair_beat_emotional_equality,
+            summarize_beat_payload,
+            validate_beats_for_range,
         )
 
         collected: list[SceneBeat] = []
-        for act_idx, (start, end) in enumerate(bounds, start=1):
+        _film_total = max((e for _s, e in bounds), default=0)
+        self._genlog(
+            "beat_sheet",
+            f"Beat sheet per-act fill dimulai untuk {len(bounds)} act "
+            f"(total {_film_total} scene, model {self._phase_model('beat_sheet')})…",
+        )
+        for act_idx, start, end in beat_fill_windows(bounds):
             act_info = next(
                 (a for a in (treatment.get("acts") or []) if isinstance(a, dict) and int(a.get("act_number") or 0) == act_idx),
                 {},
             )
             feedback = ""
             act_beats: list[SceneBeat] = []
+            _valid_by_number: dict[int, SceneBeat] = {}
+            payload: dict[str, Any] = {}
+            errors: list[str] = []
             for attempt in range(2):
+                self._genlog(
+                    "beat_sheet",
+                    f"Beat sheet Act {act_idx} (Scene {start}–{end}) — LLM call "
+                    f"attempt {attempt + 1}/2 (model {self._phase_model('beat_sheet')})…",
+                    level="warn" if attempt else "info",
+                )
                 prompt = (
                     f"Plan the scene beat sheet for Act {act_idx} (Scenes {start}-{end}) of '{treatment.get('title', 'Feature Film')}'.\n"
                     f"Logline: {treatment.get('logline', '')}\nTheme: {treatment.get('theme', '')}\n"
@@ -1478,12 +2161,17 @@ class PolyaScreenwriterEngine:
                     f"Plant/payoff ledger: {treatment.get('plant_and_payoff_map') or []}\n"
                     f"Cast:\n{cast_str[:1800]}\n"
                     + (f"{feedback}\n" if feedback else "")
-                    + f"Return STRICT JSON with scene_beat_sheet containing exactly Scenes {start}-{end}, "
-                    "each beat with scene_number, act_number, slugline, narrative_goal, dramatic_objective, "
+                    + f"Return STRICT JSON exactly in this shape: "
+                    f'{{"scene_beat_sheet": [{{"scene_number": {start}, "act_number": {act_idx}, …}}]}} '
+                    f"with exactly Scenes {start}-{end} (one beat per scene, in order). "
+                    "scene_number MUST be a plain integer (not \"Scene N\" text). "
+                    "Each beat needs scene_number, act_number, slugline, narrative_goal, dramatic_objective, "
                     "character_objective, conflict, obstacle, emotional_state_before, emotional_state_after "
                     "(different from before), information_revealed, decision_or_reversal, setup_references, "
                     "payoff_references (scenes inside the film range only), continuity_requirements, "
-                    "transition_to_next_scene, estimated_duration_seconds. Every scene must change the situation."
+                    "transition_to_next_scene, estimated_duration_seconds, previous_condition, new_condition, causal_parent_scene (scene_number-1 unless a setup scene truly causes it), status_change, misbelief_challenged, fear_triggered, price_paid, relationship_before, relationship_after, emotion_subject, tension_level (0-10), is_turning_point, micro_beat. Every scene must change the situation. "
+                    "Keep EVERY text field to ONE short sentence (max ~25 words): concise beats, no essays, "
+                    "no repeated prose — output budget goes to coverage, not verbosity."
                 )
                 payload = await self._call_llm(
                     [
@@ -1491,40 +2179,162 @@ class PolyaScreenwriterEngine:
                         {"role": "user", "content": prompt},
                     ],
                     retry_on_parse_error=True,
-                    phase="treatment",
+                    phase="beat_sheet",
+                    response_format={"type": "json_object"},
                 )
-                act_beats = [b for b in beats_from_payload(payload) if start <= b.scene_number <= end]
-                # Range-local validation for this act window.
-                errors: list[str] = []
-                numbers = sorted(b.scene_number for b in act_beats)
-                if numbers != list(range(start, end + 1)):
-                    errors.append(
-                        f"Act {act_idx} beats must cover scenes {start}-{end} exactly (got {len(act_beats)} beats)"
+                all_beats = beats_from_payload(payload)
+                _repaired = sum(
+                    1 for _b in all_beats
+                    if start <= _b.scene_number <= end and repair_beat_emotional_equality(_b)
+                )
+                if _repaired:
+                    logger.warning(
+                        "beat_emotional_repaired act=%s scenes=%d-%d count=%s",
+                        act_idx, start, end, _repaired,
                     )
-                for beat in act_beats:
-                    for field in ("narrative_goal", "dramatic_objective", "conflict", "obstacle", "information_revealed", "decision_or_reversal"):
-                        if not str(getattr(beat, field) or "").strip():
-                            errors.append(f"scene {beat.scene_number} beat missing {field}")
+                # Merge-retry partition: keep every individually valid beat
+                # across attempts; only missing/defective scenes remain for
+                # the bounded retry instead of regenerating the window.
+                _defect_errors: list[str] = []
+                for _b in all_beats:
+                    if not (start <= _b.scene_number <= end):
+                        continue
+                    _berrs = validate_beats_for_range(
+                        [_b],
+                        start=_b.scene_number,
+                        end=_b.scene_number,
+                        act_number=act_idx,
+                        total_scenes=_film_total or None,
+                    )
+                    if _berrs:
+                        _defect_errors.extend(_berrs)
+                    elif _b.scene_number not in _valid_by_number:
+                        _valid_by_number[_b.scene_number] = _b
+                act_beats = [
+                    _valid_by_number[s]
+                    for s in sorted(_valid_by_number)
+                    if start <= s <= end
+                ]
+                _missing = [
+                    s for s in range(start, end + 1) if s not in _valid_by_number
+                ]
+                errors = (
+                    ([f"beats missing scenes: {_missing[:20]}"] if _missing else [])
+                    + _defect_errors
+                )
+                if not act_beats and not all_beats:
+                    # Zero-extraction diagnostic (mirrors
+                    # validate_beats_for_range): the retry prompt and the
+                    # final failure must say WHY nothing was extracted, not
+                    # only which scenes are missing.
+                    errors.append(
+                        "no valid beats extracted from payload for this act "
+                        "(see beats_from_payload_empty / beat_sheet_postmortem diagnostics)"
+                    )
                 coverage = not errors
                 if coverage:
+                    self._genlog(
+                        "validation",
+                        f"Beat sheet Act {act_idx} (Scene {start}–{end}) lolos validasi "
+                        f"({len(act_beats)} beat, attempt {attempt + 1}/2)",
+                        level="success",
+                    )
                     break
+                summary = summarize_beat_payload(payload)
+                self._genlog(
+                    "validation",
+                    f"Validasi beat sheet Act {act_idx} gagal attempt {attempt + 1}/2: "
+                    + "; ".join(errors[:2])
+                    + f" (extracted scenes={summary['extracted_scene_numbers'][:10]}, "
+                    f"raw={summary['raw_candidate_count']}, dropped={summary['dropped_count']})",
+                    level="warn",
+                )
                 if attempt == 1:
+                    capture_failed_beat_payload(
+                        payload, act_number=act_idx, attempt=attempt + 1, errors=errors
+                    )
+                    logger.error(
+                        "beat_sheet_per_act_failed act=%s scenes=%d-%d attempts=2 model=%s "
+                        "errors=%s extracted_scenes=%s payload_summary=%s",
+                        act_idx, start, end, self._phase_model("beat_sheet"),
+                        errors[:4], summary["extracted_scene_numbers"][:20], summary,
+                    )
+                    self._genlog(
+                        "beat_sheet",
+                        f"Beat sheet Act {act_idx} gagal setelah retry: {'; '.join(errors[:2])}",
+                        level="error",
+                    )
                     raise RuntimeError(
                         f"Polya AI Screenwriter: beat sheet generation failed for Act {act_idx} "
                         f"after retry: {'; '.join(errors[:4])}"
                     )
                 feedback = "VALIDATION FAILED — fix every item:\n" + "\n".join(f"- {e}" for e in errors[:10])
-                logger.warning("beat_sheet_fill_retry act=%s errors=%s", act_idx, errors[:4])
+                logger.warning(
+                    "beat_sheet_fill_retry act=%s attempt=%s errors=%s extracted_scenes=%s",
+                    act_idx, attempt + 1, errors[:4], summary["extracted_scene_numbers"][:20],
+                )
+                self._genlog(
+                    "beat_sheet",
+                    f"Retry beat sheet Act {act_idx} — mengirim ulang dengan feedback validasi…",
+                    level="warn",
+                )
             collected.extend(act_beats)
+        self._genlog(
+            "beat_sheet",
+            f"Beat sheet per-act fill selesai ({len(collected)} beat untuk {_film_total} scene)",
+            level="success",
+        )
         return collected
+
+    def _batch_deadline(self, batch_timeout: float | None = None) -> float | None:
+        """Monotonic deadline for a whole batch, or None when disabled."""
+        timeout = self.batch_timeout if batch_timeout is None else float(batch_timeout)
+        return time.monotonic() + timeout if timeout and timeout > 0 else None
+
+    def _check_cancelled(self, phase: str, model: str, deadline: float | None = None) -> None:
+        if self.cancel_event is not None and self.cancel_event.is_set():
+            raise asyncio.CancelledError(f"LLM generation cancelled (phase={phase}, model={model})")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"LLM batch deadline exceeded (phase={phase}, model={model}): "
+                f"batch_timeout={self.batch_timeout:.0f}s"
+            )
+
+    async def _interruptible_sleep(
+        self, seconds: float, deadline: float | None, phase: str, model: str
+    ) -> None:
+        """Sleep that wakes immediately on cancel or batch-deadline expiry."""
+        wait_for = max(0.0, float(seconds))
+        if deadline is not None:
+            wait_for = min(wait_for, max(0.0, deadline - time.monotonic()))
+        if self.cancel_event is not None:
+            try:
+                await asyncio.wait_for(self.cancel_event.wait(), timeout=wait_for)
+            except asyncio.TimeoutError:
+                pass
+            else:
+                raise asyncio.CancelledError(f"LLM generation cancelled (phase={phase}, model={model})")
+        elif wait_for > 0:
+            await asyncio.sleep(wait_for)
+        self._check_cancelled(phase, model, deadline)
 
     async def _call_llm(
         self,
         messages: list[dict[str, str]],
         retry_on_parse_error: bool = True,
         phase: str = "default",
+        *,
+        _deadline: float | None = None,
+        batch_timeout: float | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Execute chat completion request with JSON format enforcement and 1x auto-retry."""
+        """Execute chat completion request with JSON syntax enforcement and 1x auto-retry.
+
+        This layer validates SYNTAX only: the response must parse to a JSON
+        object (``_clean_and_parse_json``). Content contract (required
+        fields, types, scene/beat coverage) is the caller's job, so a
+        parseable but schema-wrong payload returns here and fails there.
+        """
         url = f"{self.base_url.rstrip('/')}/chat/completions"
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -1541,21 +2351,83 @@ class PolyaScreenwriterEngine:
         payload = {
             "model": routed_model,
             "messages": messages,
-            "response_format": {"type": "json_object"},
+            # Structured-output format is caller-selectable; the safe
+            # default stays json_object because 9Router providers are
+            # heterogeneous (strict json_schema is rejected by some
+            # flash-lite channels). Per-act beat fill passes json_object
+            # explicitly and relies on prompt-shape + validation instead.
+            "response_format": response_format or {"type": "json_object"},
             "temperature": temperature,
             "max_tokens": 32768,
             "stream": False,
         }
 
+        # Batch deadline spans attempts AND the parse-repair recursion
+        # below, so retries can never multiply past it (Agent 2). Callers
+        # that loop over chunks pass one shared _deadline; a direct call
+        # gets its own deadline from batch_timeout/settings.
+        deadline = _deadline
+        if deadline is None and batch_timeout is None and self.batch_timeout and self.batch_timeout > 0:
+            # Only auto-deadline direct calls (no caller-supplied deadline):
+            # chunk loops pass _deadline explicitly for the whole batch.
+            deadline = self._batch_deadline()
+        elif deadline is None and batch_timeout is not None:
+            deadline = self._batch_deadline(batch_timeout)
+
         raw_content = ""
         attempts = 2
-        request_timeout = float(self.timeout)
         last_exc: Exception | None = None
+        resp = None
         for attempt in range(1, attempts + 1):
+            self._check_cancelled(phase, routed_model, deadline)
             self.last_call_provenance["attempts"] = attempt
+            # Per-attempt HTTP timeout, capped by the batch remainder.
+            request_timeout = float(self.timeout)
+            if deadline is not None:
+                request_timeout = min(request_timeout, max(0.001, deadline - time.monotonic()))
             try:
                 async with httpx.AsyncClient(timeout=request_timeout) as client:
-                    resp = await client.post(url, headers=headers, json=payload)
+                    post_task = asyncio.ensure_future(client.post(url, headers=headers, json=payload))
+                    waiters = {post_task}
+                    cancel_waiter = None
+                    if self.cancel_event is not None:
+                        cancel_waiter = asyncio.ensure_future(self.cancel_event.wait())
+                        waiters.add(cancel_waiter)
+                    try:
+                        done, _pending = await asyncio.wait(
+                            waiters, timeout=request_timeout, return_when=asyncio.FIRST_COMPLETED
+                        )
+                    except asyncio.CancelledError:
+                        post_task.cancel()
+                        raise
+                    finally:
+                        if cancel_waiter is not None:
+                            cancel_waiter.cancel()
+                    if cancel_waiter is not None and cancel_waiter in done and post_task not in done:
+                        post_task.cancel()
+                        raise asyncio.CancelledError(
+                            f"LLM generation cancelled (phase={phase}, model={routed_model})"
+                        )
+                    if post_task not in done:
+                        post_task.cancel()
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise TimeoutError(
+                                f"LLM batch deadline exceeded (phase={phase}, model={routed_model}): "
+                                f"attempt timeout {request_timeout:.1f}s"
+                            )
+                        # Plain per-attempt timeout: keep the pre-existing
+                        # transport-timeout retry behaviour below.
+                        raise httpx.ReadTimeout(
+                            f"LLM call timed out after {request_timeout:.1f}s",
+                            request=httpx.Request("POST", url),
+                        )
+                    resp = post_task.result()
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                # Batch deadline hit inside the wait above: never retry past it.
+                self._check_cancelled(phase, routed_model, deadline)
+                raise
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_exc = exc
                 logger.warning(
@@ -1563,7 +2435,7 @@ class PolyaScreenwriterEngine:
                     phase, routed_model, attempt, attempts, exc,
                 )
                 if attempt < attempts:
-                    await asyncio.sleep(2.0)
+                    await self._interruptible_sleep(2.0, deadline, phase, routed_model)
                     continue
                 raise RuntimeError(
                     f"Polya AI Screenwriter call failed (phase={phase}, model={routed_model}): {type(exc).__name__}: {exc}"
@@ -1581,7 +2453,7 @@ class PolyaScreenwriterEngine:
                         "Polya AI LLM transient HTTP %s phase=%s model=%s (attempt %s/%s); retrying in %.0fs.",
                         resp.status_code, phase, routed_model, attempt, attempts, _sleep,
                     )
-                    await asyncio.sleep(_sleep)
+                    await self._interruptible_sleep(_sleep, deadline, phase, routed_model)
                     continue
                 raise RuntimeError(
                     f"Polya AI LLM returned HTTP {resp.status_code} (phase={phase}, model={routed_model}): {resp.text[:300]}"
@@ -1604,25 +2476,54 @@ class PolyaScreenwriterEngine:
 
         parsed = self._clean_and_parse_json(raw_content)
         if parsed is not None:
+            try:
+                from backend.app.domain.blueprint_domains import estimate_tokens as _est_tokens
+
+                _prompt_chars = sum(len(str(m.get("content") or "")) for m in messages if isinstance(m, dict))
+                self.token_ledger.append(
+                    {
+                        "phase": phase,
+                        "model": routed_model,
+                        "prompt_chars": _prompt_chars,
+                        "estimated_tokens": _est_tokens("x" * _prompt_chars),
+                        "response_chars": len(raw_content or ""),
+                        "attempts": int(self.last_call_provenance.get("attempts") or 1),
+                    }
+                )
+            except Exception:
+                pass  # telemetry must never break generation
             return parsed
 
-        # Auto-retry 1x if parse failed
+        # Auto-retry 1x if JSON syntax parse failed. The repair prompt names
+        # the specific syntax failure so the model fixes that, not a guess.
         if retry_on_parse_error:
-            logger.warning("Polya AI returned invalid JSON. Attempting 1x structured repair retry.")
+            _syntax_reason = (
+                "the response was empty"
+                if not raw_content or not raw_content.strip()
+                else "the response was not parseable JSON"
+            )
+            logger.warning("Polya AI returned invalid JSON (%s). Attempting 1x structured repair retry.", _syntax_reason)
             repair_messages = list(messages)
             repair_messages.append({"role": "assistant", "content": raw_content})
             repair_messages.append({
                 "role": "user",
-                "content": "Your previous output was not valid JSON. Fix formatting immediately and output STRICT valid JSON only with no trailing commas or commentary.",
+                "content": f"Your previous output failed JSON syntax validation: {_syntax_reason}. Fix formatting immediately and output STRICT valid JSON only with no trailing commas or commentary.",
             })
-            return await self._call_llm(repair_messages, retry_on_parse_error=False, phase=phase)
+            return await self._call_llm(
+                repair_messages, retry_on_parse_error=False, phase=phase, _deadline=deadline,
+                response_format=response_format,
+            )
 
         raise ValueError(
             f"Could not parse valid JSON from Polya AI response (phase={phase}, model={routed_model}): {raw_content[:400]}"
         )
 
     def _clean_and_parse_json(self, raw_str: str) -> dict[str, Any] | None:
-        """Strip markdown fences, trailing commas, and parse JSON safely."""
+        """JSON SYNTAX check only: strip fences/trailing commas, parse, require dict.
+
+        A non-None result means "parseable", never "content-valid" — callers
+        must still run their scene/beat content contract over the payload.
+        """
         text = raw_str.strip()
         if text.startswith("```"):
             lines = text.splitlines()
@@ -1722,8 +2623,17 @@ class PolyaScreenwriterEngine:
         context: ProjectNarrativeContext,
         preferred_count: int | None = None,
         additional_notes: str | None = None,
+        forbidden_names: list[str] | None = None,
     ) -> CastEnsembleData:
-        """Generate a complete ensemble of 5 to 8 characters with 5 dynamic states per character."""
+        """Generate a complete ensemble of 5 to 8 characters with 5 dynamic states per character.
+
+        Characterization fields (role_in_story, personality_traits,
+        origin_or_setting, cultural_context, name_rationale) are generated
+        BEFORE ``name`` so each name is derived from the character's lakon,
+        traits, and world/cultural context. ``forbidden_names`` carries the
+        cross-project already-used registry; collisions trigger at most one
+        targeted retry, then a fresh fallback rename.
+        """
         count_instruction = (
             f"Generate exactly {preferred_count} characters as requested."
             if preferred_count and 5 <= preferred_count <= 8
@@ -1741,6 +2651,8 @@ class PolyaScreenwriterEngine:
             context,
             roles=["PROTAGONIST", "ANTAGONIST", "MENTOR/ALLY", "SHADOW/WILDCARD"],
         )
+        forbidden_keys = _character_name_keys(forbidden_names)
+        used_names_block = _already_used_names_block(forbidden_names)
 
         user_prompt = f"""PROJECT PRODUCTION BIBLE & NARRATIVE CONTEXT:
 - Film Title: {context.title}
@@ -1757,6 +2669,7 @@ class PolyaScreenwriterEngine:
 - Production Continuity Rules: {', '.join(context.continuity_rules) if context.continuity_rules else 'Standard Cinematic Rules'}
 - Additional Showrunner Notes: {additional_notes or 'None'}
 {voice_rag_block}
+{used_names_block}
 CASTING & CHARACTER DESIGN MANDATE:
 1. {count_instruction}
 2. Exactly 1 character must have role: "PROTAGONIST" (the primary point-of-view hero).
@@ -1769,18 +2682,37 @@ CASTING & CHARACTER DESIGN MANDATE:
    - State 3: Crisis / Battle Damaged
    - State 4: Severe Psychological Fracture
    - State 5: Climax / Metamorphosis
-7. DIVERSE & AUTHENTIC NAMING: Character names must be fresh, creative, and culturally/aesthetically authentic to '{context.title}' and its setting. Do not reuse generic archetype names.
+7. CHARACTERIZATION BEFORE NAMING (STRICT FIELD ORDER): For every character, first establish who they are, in this order: role + role_in_story (dramatic function and arc), personality_traits (core desire, flaw, secret, temperament), character_summary, origin_or_setting (culture/origin/faction/era/class inside this world), cultural_context (the naming tradition, language, phonology, and honorific rules of that origin). ONLY THEN write name_rationale (one sentence explaining why the name you are about to choose fits this role, these traits, and this cultural context), and ONLY AFTER name_rationale write name.
+8. DYNAMIC NAMING: Each name must be freshly derived from its own characterization and cultural_context — never copied from a stock list, archetype template, or the already-used names above. Names inside one ensemble must be phonetically distinct (no shared distinctive first or last element). Honorifics (titles) only when origin/role warrants them. A name already established INSIDE the synopsis itself may be kept for continuity; all other names must be newly coined for this production.
+9. If the already-used block above is empty, still coin every name fresh for this production's world and era; do not fall back to generic fantasy-stock naming.
+10. PSYCHOLOGY CARD (every character, before states): want (external goal), need (internal truth they resist), misbelief (the lie they believe), wound_origin (one concrete past event), fear (what the misbelief protects), mask_vs_private_truth (public mask vs private truth that produces contradictory choices), breaking_point (specific condition that breaks them), cost_if_refuses, moral_dilemma_seed, and voice_example_lines (exactly 2 short canonical lines in this character's voice — diction/tactics, not acoustic description). Protagonist and antagonist misbeliefs MUST differ.
 
-OUTPUT SCHEMA (Return strictly this JSON structure):
+OUTPUT SCHEMA (Return strictly this JSON structure, fields in exactly this order per character):
 {{
   "cast_rationale": "2-3 sentences explaining why this ensemble creates peak narrative tension for this film.",
   "characters": [
     {{
-      "name": "Culturally authentic character name matching setting",
       "role": "PROTAGONIST | ANTAGONIST | DEUTERAGONIST | MENTOR | ALLY | FOIL | CATALYST",
+      "role_in_story": "Specific dramatic function and arc of this character in the synopsis",
+      "personality_traits": "Core desire, flaw, secret, and temperament in one concise sentence",
+      "character_summary": "1-2 sentences summarizing who this character is in the story.",
+      "origin_or_setting": "Culture/origin/faction/era/class of this character inside the world",
+      "cultural_context": "Naming tradition: language, phonology, and honorific rules for that origin",
+      "name_rationale": "One sentence: why the name chosen next fits this role, these traits, and this cultural context",
+      "name": "Freshly derived character name matching role, traits, and cultural context",
       "narrative_summary": "1-2 sentences on their specific narrative function in the synopsis.",
       "base_visual_prompt": "Continuous single paragraph biometric prompt ending with studio gray backdrop.",
       "voice_dna_profile": "Vocal timbre, pitch, cadence, and acoustic texture tailored to this character persona.",
+      "want": "External goal this character pursues",
+      "need": "Internal truth/need they resist",
+      "misbelief": "The lie they believe drives their choices",
+      "wound_origin": "One concrete past event that formed the misbelief",
+      "fear": "What the misbelief protects them from",
+      "mask_vs_private_truth": "Public mask vs private truth",
+      "breaking_point": "Specific condition that breaks them",
+      "cost_if_refuses": "What refusing the arc costs them",
+      "moral_dilemma_seed": "Recurring moral dilemma for this character",
+      "voice_example_lines": ["canonical line one in this voice", "canonical line two in this voice"],
       "states": [
         {{
           "state_number": 1,
@@ -1827,8 +2759,45 @@ OUTPUT SCHEMA (Return strictly this JSON structure):
             {"role": "user", "content": user_prompt},
         ]
 
-        raw_json = await self._call_llm(messages)
-        return self._normalize_cast_ensemble(raw_json, context)
+        raw_json = await self._call_llm(messages, phase="character_cast")
+        ensemble = self._normalize_cast_ensemble(
+            raw_json, context, forbidden_keys=forbidden_keys
+        )
+        colliding = _find_colliding_characters(
+            [c.name for c in ensemble.characters], forbidden_keys
+        )
+        if colliding:
+            # At most ONE targeted retry naming the conflicting names.
+            conflicting = [ensemble.characters[i].name for i in colliding]
+            correction = (
+                "NAME COLLISION CORRECTION: the previous attempt reused "
+                f"already-used name(s): {', '.join(conflicting)}. "
+                "Regenerate the full ensemble JSON in the same schema and "
+                "field order, keeping each character's role, traits, and "
+                "origin, but coin completely fresh names for the colliding "
+                "characters (and do not reuse any already-used name anywhere)."
+            )
+            retry_messages = messages + [{"role": "user", "content": correction}]
+            retry_json = await self._call_llm(
+                retry_messages, phase="character_cast"
+            )
+            ensemble = self._normalize_cast_ensemble(
+                retry_json, context, forbidden_keys=forbidden_keys
+            )
+            colliding = _find_colliding_characters(
+                [c.name for c in ensemble.characters], forbidden_keys
+            )
+            if colliding:
+                taken = forbidden_keys | {
+                    character_name_key(c.name)
+                    for idx, c in enumerate(ensemble.characters)
+                    if idx not in colliding
+                }
+                for idx in colliding:
+                    fresh = _fresh_fallback_character_name(context, taken)
+                    _rename_character_in_place(ensemble.characters[idx], fresh)
+                    taken.add(character_name_key(fresh))
+        return ensemble
 
     async def generate_one_character(
         self,
@@ -1836,8 +2805,14 @@ OUTPUT SCHEMA (Return strictly this JSON structure):
         sibling_characters: list[dict[str, Any]],
         preferred_role: str | None = None,
         custom_directive: str | None = None,
+        forbidden_names: list[str] | None = None,
     ) -> CharacterData:
-        """Generate exactly 1 new complementary ensemble character adhering to sibling anti-duplication."""
+        """Generate exactly 1 new complementary ensemble character adhering to sibling anti-duplication.
+
+        Effective forbidden set = sibling names (this project) union
+        ``forbidden_names`` (cross-project registry); collisions trigger at
+        most one targeted retry, then a fresh fallback rename.
+        """
         siblings_summary = "\n".join(
             f"- {c.get('name')} (Role: {c.get('role')}): {c.get('base_prompt', '')[:120]}..."
             for c in sibling_characters
@@ -1851,6 +2826,11 @@ OUTPUT SCHEMA (Return strictly this JSON structure):
         env_str = f"\n- World Key Environments: {context.environments_summary}" if context.environments_summary else ""
         prop_str = f"\n- World Hero Props: {context.props_summary}" if context.props_summary else ""
         voice_rag_block = await self._fetch_voice_rag_block(context, roles=preferred_role or "SUPPORTING")
+        sibling_names = [str(c.get("name") or "") for c in sibling_characters]
+        forbidden_keys = _character_name_keys(sibling_names) | _character_name_keys(forbidden_names)
+        used_names_block = _already_used_names_block(
+            [n for n in (forbidden_names or []) if character_name_key(n) not in _character_name_keys(sibling_names)]
+        )
 
         user_prompt = f"""PROJECT PRODUCTION BIBLE & NARRATIVE CONTEXT:
 - Film Title: {context.title}
@@ -1860,20 +2840,28 @@ OUTPUT SCHEMA (Return strictly this JSON structure):
 - Master Visual Style Code: {context.master_style_code} ({context.style_name}){dna_str}
 - World Setting: {context.world_setting}{env_str}{prop_str}
 {voice_rag_block}
+{used_names_block}
 EXISTING SIBLING CAST IN ENSEMBLE (ANTI-DUPLICATION REGISTRY):
 {siblings_summary}
 
 MANDATE FOR THIS SINGLE CHARACTER:
 1. Create exactly 1 brand new, distinct character that complements the existing cast.
-2. STRICT ANTI-DUPLICATION: DO NOT reuse any sibling character names, do not duplicate existing roles, and ensure strong visual contrast (contrasting age, silhouette, face structure, wardrobe palette).
+2. STRICT ANTI-DUPLICATION: DO NOT reuse any sibling character names or any already-used name above (honorific/word-order variants count as reuse), do not duplicate existing roles, and ensure strong visual contrast (contrasting age, silhouette, face structure, wardrobe palette).
 3. Preferred Role: {preferred_role or 'A vital supporting role (DEUTERAGONIST, MENTOR, ALLY, FOIL, or CATALYST) needed by the synopsis'}.
 4. Additional Showrunner Directive: {custom_directive or 'None'}.
 5. Must include base_visual_prompt ending with '#D4D4D4' studio backdrop directive and exactly 5 dynamic states (#State 01 to #State 05).
+6. CHARACTERIZATION BEFORE NAMING (STRICT FIELD ORDER): Establish role_in_story, personality_traits (desire/flaw/secret/temperament), character_summary, origin_or_setting, and cultural_context (naming tradition of that origin) FIRST; then name_rationale explaining why the name chosen next fits them; ONLY THEN write name, freshly derived from that characterization.
 
-OUTPUT SCHEMA (Return strictly this JSON object):
+OUTPUT SCHEMA (Return strictly this JSON object, fields in exactly this order):
 {{
-  "name": "Unique Name",
   "role": "PROTAGONIST | ANTAGONIST | DEUTERAGONIST | MENTOR | ALLY | FOIL | CATALYST",
+  "role_in_story": "Specific dramatic function and arc of this character in the synopsis",
+  "personality_traits": "Core desire, flaw, secret, and temperament in one concise sentence",
+  "character_summary": "1-2 sentences summarizing who this character is in the story.",
+  "origin_or_setting": "Culture/origin/faction/era/class of this character inside the world",
+  "cultural_context": "Naming tradition: language, phonology, and honorific rules for that origin",
+  "name_rationale": "One sentence: why the name chosen next fits this role, these traits, and this cultural context",
+  "name": "Freshly derived unique name matching role, traits, and cultural context",
   "narrative_summary": "1-2 sentences on their specific narrative function.",
   "base_visual_prompt": "Continuous single paragraph biometric prompt ending with studio gray backdrop.",
   "voice_dna_profile": "Vocal timbre, pitch, cadence, and acoustic texture.",
@@ -1897,8 +2885,32 @@ OUTPUT SCHEMA (Return strictly this JSON object):
             {"role": "user", "content": user_prompt},
         ]
 
-        raw_json = await self._call_llm(messages)
-        return self._normalize_single_character(raw_json, context, default_role=preferred_role or "SUPPORTING")
+        raw_json = await self._call_llm(messages, phase="character_cast")
+        char_data = self._normalize_single_character(
+            raw_json, context, default_role=preferred_role or "SUPPORTING",
+            forbidden_keys=forbidden_keys,
+        )
+        if character_name_key(char_data.name) in forbidden_keys:
+            # At most ONE targeted retry naming the conflicting name.
+            correction = (
+                "NAME COLLISION CORRECTION: the previous attempt reused "
+                f"already-used name '{char_data.name}'. Regenerate the same "
+                "character JSON in the same schema and field order, keeping "
+                "the role, traits, and origin, but coin a completely fresh "
+                "name derived from name_rationale and cultural_context."
+            )
+            retry_json = await self._call_llm(
+                messages + [{"role": "user", "content": correction}],
+                phase="character_cast",
+            )
+            char_data = self._normalize_single_character(
+                retry_json, context, default_role=preferred_role or "SUPPORTING",
+                forbidden_keys=forbidden_keys,
+            )
+            if character_name_key(char_data.name) in forbidden_keys:
+                fresh = _fresh_fallback_character_name(context, forbidden_keys)
+                _rename_character_in_place(char_data, fresh)
+        return char_data
 
     async def regenerate_single_character(
         self,
@@ -1907,8 +2919,14 @@ OUTPUT SCHEMA (Return strictly this JSON object):
         sibling_characters: list[dict[str, Any]],
         preserve_role: bool = True,
         custom_directive: str | None = None,
+        forbidden_names: list[str] | None = None,
     ) -> CharacterData:
-        """Regenerate an existing character with anti-duplication against siblings and avoidance of old version."""
+        """Regenerate an existing character with anti-duplication against siblings and avoidance of old version.
+
+        Effective forbidden set = sibling names + the replaced name's key +
+        ``forbidden_names`` (cross-project registry); collisions trigger at
+        most one targeted retry, then a fresh fallback rename.
+        """
         siblings_summary = "\n".join(
             f"- {c.get('name')} (Role: {c.get('role')}): {c.get('base_prompt', '')[:120]}..."
             for c in sibling_characters
@@ -1926,6 +2944,19 @@ OUTPUT SCHEMA (Return strictly this JSON object):
         env_str = f"\n- World Key Environments: {context.environments_summary}" if context.environments_summary else ""
         prop_str = f"\n- World Hero Props: {context.props_summary}" if context.props_summary else ""
         voice_rag_block = await self._fetch_voice_rag_block(context, roles=current_role)
+        sibling_names = [
+            str(c.get("name") or "")
+            for c in sibling_characters
+            if str(c.get("id")) != str(target_character.get("id"))
+        ]
+        forbidden_keys = (
+            _character_name_keys(sibling_names)
+            | _character_name_keys(forbidden_names)
+            | _character_name_keys([current_name])
+        )
+        used_names_block = _already_used_names_block(
+            [n for n in (forbidden_names or []) if character_name_key(n) not in _character_name_keys(sibling_names + [current_name])]
+        )
 
         user_prompt = f"""PROJECT PRODUCTION BIBLE & NARRATIVE CONTEXT:
 - Film Title: {context.title}
@@ -1935,6 +2966,7 @@ OUTPUT SCHEMA (Return strictly this JSON object):
 - Master Visual Style Code: {context.master_style_code} ({context.style_name}){dna_str}
 - World Setting: {context.world_setting}{env_str}{prop_str}
 {voice_rag_block}
+{used_names_block}
 TARGET CHARACTER TO REGENERATE & REPLACE:
 - Current Name to Replace: {current_name}
 - Current Role: {current_role}
@@ -1947,14 +2979,21 @@ SIBLING CHARACTERS IN SAME PROJECT (ANTI-DUPLICATION REGISTRY):
 MANDATE FOR REGENERATION:
 1. Design a completely fresh, exciting new concept for this character slot.
 2. DO NOT simply reuse the previous name '{current_name}' or repeat the exact previous visual concept.
-3. STRICT ANTI-DUPLICATION: DO NOT collide with sibling characters in name, role, or biometric traits.
+3. STRICT ANTI-DUPLICATION: DO NOT collide with sibling characters in name, role, or biometric traits, and do not reuse any already-used name above (honorific/word-order variants count as reuse).
 4. Additional Showrunner Directive: {custom_directive or 'None'}.
 5. Must include base_visual_prompt ending with '#D4D4D4' studio backdrop directive and exactly 5 dynamic states (#State 01 to #State 05).
+6. CHARACTERIZATION BEFORE NAMING (STRICT FIELD ORDER): Establish role_in_story, personality_traits (desire/flaw/secret/temperament), character_summary, origin_or_setting, and cultural_context (naming tradition of that origin) FIRST; then name_rationale explaining why the brand-new name chosen next fits them; ONLY THEN write name, freshly derived from that characterization.
 
-OUTPUT SCHEMA (Return strictly this JSON object):
+OUTPUT SCHEMA (Return strictly this JSON object, fields in exactly this order):
 {{
-  "name": "New Fresh Name",
   "role": "{current_role if preserve_role else 'PROTAGONIST | ANTAGONIST | DEUTERAGONIST | MENTOR | ALLY | FOIL | CATALYST'}",
+  "role_in_story": "Specific dramatic function and arc of this character in the synopsis",
+  "personality_traits": "Core desire, flaw, secret, and temperament in one concise sentence",
+  "character_summary": "1-2 sentences summarizing who this character is in the story.",
+  "origin_or_setting": "Culture/origin/faction/era/class of this character inside the world",
+  "cultural_context": "Naming tradition: language, phonology, and honorific rules for that origin",
+  "name_rationale": "One sentence: why the brand-new name chosen next fits this role, these traits, and this cultural context",
+  "name": "Brand-new fresh name derived from role, traits, and cultural context (never the replaced name)",
   "narrative_summary": "1-2 sentences on their specific narrative function.",
   "base_visual_prompt": "Continuous single paragraph biometric prompt ending with studio gray backdrop.",
   "voice_dna_profile": "Vocal timbre, pitch, cadence, and acoustic texture.",
@@ -1972,9 +3011,33 @@ OUTPUT SCHEMA (Return strictly this JSON object):
             {"role": "user", "content": user_prompt},
         ]
 
-        raw_json = await self._call_llm(messages)
+        raw_json = await self._call_llm(messages, phase="character_cast")
         expected_role = current_role if preserve_role else "SUPPORTING"
-        return self._normalize_single_character(raw_json, context, default_role=expected_role)
+        char_data = self._normalize_single_character(
+            raw_json, context, default_role=expected_role,
+            forbidden_keys=forbidden_keys,
+        )
+        if character_name_key(char_data.name) in forbidden_keys:
+            # At most ONE targeted retry naming the conflicting name.
+            correction = (
+                "NAME COLLISION CORRECTION: the previous attempt reused "
+                f"already-used name '{char_data.name}'. Regenerate the same "
+                "character JSON in the same schema and field order, keeping "
+                "the role, traits, and origin, but coin a completely fresh "
+                "name derived from name_rationale and cultural_context."
+            )
+            retry_json = await self._call_llm(
+                messages + [{"role": "user", "content": correction}],
+                phase="character_cast",
+            )
+            char_data = self._normalize_single_character(
+                retry_json, context, default_role=expected_role,
+                forbidden_keys=forbidden_keys,
+            )
+            if character_name_key(char_data.name) in forbidden_keys:
+                fresh = _fresh_fallback_character_name(context, forbidden_keys)
+                _rename_character_in_place(char_data, fresh)
+        return char_data
 
     async def generate_world_prop_variations(
         self,
@@ -2166,8 +3229,15 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         self,
         raw_json: dict[str, Any],
         context: ProjectNarrativeContext,
+        forbidden_keys: set[str] | None = None,
     ) -> CastEnsembleData:
-        """Validate, sanitize, and enforce 5 to 8 characters with 5 states each."""
+        """Validate, sanitize, and enforce 5 to 8 characters with 5 states each.
+
+        Intra-ensemble name duplicates are renamed here via the fresh
+        fallback (avoiding ``forbidden_keys`` + already-assigned names);
+        collisions against the cross-project forbidden set are detected by
+        the caller, which owns the single targeted LLM retry.
+        """
         chars_raw = raw_json.get("characters")
         if not isinstance(chars_raw, list) or len(chars_raw) < 5:
             # If root is directly a list
@@ -2199,6 +3269,7 @@ OUTPUT SCHEMA (STRICT valid JSON only):
                 item,
                 context,
                 default_role="PROTAGONIST" if idx == 0 else "SUPPORTING",
+                forbidden_keys=forbidden_keys,
             )
             if char_data.role == "PROTAGONIST":
                 has_protagonist = True
@@ -2211,6 +3282,21 @@ OUTPUT SCHEMA (STRICT valid JSON only):
             normalized_chars[0].role = "PROTAGONIST"
         if not has_antagonist and len(normalized_chars) > 1:
             normalized_chars[1].role = "ANTAGONIST"
+
+        # Enforce intra-ensemble name uniqueness (normalized keys): later
+        # duplicates of an already-assigned name get a fresh fallback name.
+        taken_keys = set(forbidden_keys or set())
+        assigned_keys: set[str] = set()
+        for char in normalized_chars:
+            key = character_name_key(char.name)
+            if key and key in assigned_keys:
+                fresh = _fresh_fallback_character_name(
+                    context, taken_keys | assigned_keys
+                )
+                _rename_character_in_place(char, fresh)
+                key = character_name_key(fresh)
+            if key:
+                assigned_keys.add(key)
 
         # Final bounds check
         if len(normalized_chars) < 5:
@@ -2228,18 +3314,29 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         item: dict[str, Any],
         context: ProjectNarrativeContext,
         default_role: str = "SUPPORTING",
+        forbidden_keys: set[str] | None = None,
     ) -> CharacterData:
-        """Sanitize a single character object and guarantee 5 states."""
-        name = str(item.get("name") or "").strip()
-        if not name or name.lower().startswith("character "):
-            ctx_hash = int(hashlib.sha256((context.title + context.genre_tone + str(time.time_ns())).encode()).hexdigest()[:6], 16)
-            syllables = ["Cael", "Rian", "Dara", "Zephyr", "Aura", "Kiran", "Talon", "Vesper", "Soran", "Mira", "Ren", "Tariq"]
-            surnames = ["Voss", "Sanjaya", "Zhao", "Novak", "Lin", "Darma", "Chen", "Sterling", "Kovacs", "Reyes"]
-            name = f"{syllables[ctx_hash % len(syllables)]} {surnames[(ctx_hash >> 3) % len(surnames)]}"
+        """Sanitize a single character object and guarantee 5 states.
+
+        A missing/placeholder name is replaced by a fresh fallback that
+        avoids ``forbidden_keys``. An LLM-provided name that collides with
+        the forbidden set is kept here so the caller can run its single
+        targeted retry (renaming silently would hide the collision).
+        """
+        name = " ".join(str(item.get("name") or "").split())
+        if not name or name.casefold().startswith("character ") or name.casefold() == "character":
+            name = _fresh_fallback_character_name(context, forbidden_keys or set())
 
         role = str(item.get("role") or default_role).strip().upper()
+        role_in_story = str(item.get("role_in_story") or "").strip()
+        personality_traits = str(item.get("personality_traits") or "").strip()
+        origin_or_setting = str(item.get("origin_or_setting") or "").strip()
+        cultural_context = str(item.get("cultural_context") or "").strip()
+        name_rationale = str(item.get("name_rationale") or "").strip()
         narrative_summary = str(
-            item.get("narrative_summary")
+            item.get("character_summary")
+            or item.get("narrative_summary")
+            or role_in_story
             or f"{name} plays a vital dramatic function in '{context.title}'."
         ).strip()
 
@@ -2307,6 +3404,11 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         return CharacterData(
             name=name,
             role=role,
+            role_in_story=role_in_story,
+            personality_traits=personality_traits,
+            origin_or_setting=origin_or_setting,
+            cultural_context=cultural_context,
+            name_rationale=name_rationale,
             narrative_summary=narrative_summary,
             base_visual_prompt=base_prompt,
             voice_dna_profile=voice_dna,
@@ -2361,6 +3463,11 @@ OUTPUT SCHEMA (STRICT valid JSON only):
                     or ""
                 )
                 existing["voice_dna_profile"] = c.get("voice_dna_profile") or existing.get("voice_dna_profile") or ""
+                _psych = c.get("psychology") if isinstance(c.get("psychology"), dict) else {}
+                for _pk in ("want", "need", "misbelief", "wound_origin", "fear", "mask_vs_private_truth", "breaking_point", "cost_if_refuses", "moral_dilemma_seed", "voice_example_lines"):
+                    _pv = _psych.get(_pk, c.get(_pk))
+                    if _pv:
+                        existing[_pk] = _pv
                 existing["base_prompt"] = c.get("base_prompt") or c.get("base_visual_prompt") or existing.get("base_prompt") or ""
                 states = c.get("states") or []
                 if states:
@@ -2407,6 +3514,16 @@ OUTPUT SCHEMA (STRICT valid JSON only):
                 parts.append(f"Psychology: {bio[:320]}")
             if voice_dna:
                 parts.append(f"Voice DNA: {voice_dna[:360]}")
+            _psych_bits = [
+                f"{k}={str(entry.get(k) or '')[:110]}"
+                for k in ("want", "need", "misbelief")
+                if str(entry.get(k) or "").strip()
+            ]
+            if _psych_bits:
+                parts.append("Psychology card: " + "; ".join(_psych_bits))
+            _examples = entry.get("voice_example_lines") or []
+            if _examples:
+                parts.append("Voice examples (match diction/tactics, do not copy verbatim): " + " / ".join(str(x)[:110] for x in list(_examples)[:2]))
 
             raw_states = entry.get("states") or []
             if raw_states:
@@ -2518,7 +3635,8 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         system_prompt = (
             "You are Polya AI — Hollywood Master Screenwriter, Character Architect, and Biometric Concept Designer.\n"
             "Generate structured JSON strictly adhering to the film universe, Voice DNA discipline, and visual style family.\n"
-            "Do NOT reuse generic stock names such as Kaelen, Thorne, Vane, Vance, Lyra, or Cipher.\n"
+            "Do NOT reuse generic stock/trope names or any name listed as already-used in the user prompt.\n"
+            "Establish role, traits, and origin BEFORE naming; derive the name from name_rationale + cultural_context.\n"
             "Output strictly valid JSON without markdown or commentary."
         )
 
@@ -2539,21 +3657,55 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         )
         if sw_voice_block:
             user_prompt += f"\n{sw_voice_block}\n"
+        used_names_block = _already_used_names_block(existing_names)
+        if used_names_block:
+            user_prompt += f"\n{used_names_block}\n"
         user_prompt += (
-            "\nRequirements:\n"
-            "1. 'name': Contextually authentic character name fitting the film title and universe.\n"
-            "2. 'role_suggestion': One of 'Protagonist', 'Antagonist', 'Deuteragonist', 'Mentor', or 'Supporting'.\n"
-            "3. 'archetype_and_bio': 2-3 sentences detailing dramatic role, core flaw/desire, psychological subtext, and narrative function.\n"
-            "4. 'voice_dna_profile': Concise vocal & speech fingerprint (speaking tempo/wps, lexical register, emotional tell, verbal tic or silence habit).\n"
-            "5. 'base_visual_prompt': Detailed biometric visual prompt (exact age, ethnicity, facial bone structure, eyes, skin texture, hair, posture, signature costume) ending with 'isolated on a flat seamless Neutral Matte Light-Medium Studio Gray (#D4D4D4) studio background, even softbox lighting, zero environment props or color cast' in one continuous paragraph without raw newlines.\n"
-            "6. Output strictly valid flat JSON with keys: 'name', 'role_suggestion', 'archetype_and_bio', 'voice_dna_profile', 'base_visual_prompt'."
+            "\nRequirements (characterization BEFORE naming, in this order):\n"
+            "1. 'role_in_story': Dramatic function and arc of this character in the story.\n"
+            "2. 'personality_traits': Core desire, flaw, secret, and temperament in one concise sentence.\n"
+            "3. 'origin_or_setting': Culture/origin/faction/era/class of this character inside the world; reuse the draft's origin when the draft already defines one.\n"
+            "4. 'cultural_context': Naming tradition (language, phonology, honorific rules) of that origin.\n"
+            "5. 'name_rationale': One sentence explaining why the name chosen next fits the role, traits, and cultural context.\n"
+            "6. 'name': Freshly derived character name generated AFTER the fields above; never reuse an already-used name (honorific/word-order variants count as reuse).\n"
+            "7. 'role_suggestion': One of 'Protagonist', 'Antagonist', 'Deuteragonist', 'Mentor', or 'Supporting'.\n"
+            "8. 'archetype_and_bio': 2-3 sentences detailing dramatic role, core flaw/desire, psychological subtext, and narrative function.\n"
+            "9. 'voice_dna_profile': Concise vocal & speech fingerprint (speaking tempo/wps, lexical register, emotional tell, verbal tic or silence habit).\n"
+            "10. 'base_visual_prompt': Detailed biometric visual prompt (exact age, ethnicity, facial bone structure, eyes, skin texture, hair, posture, signature costume) ending with 'isolated on a flat seamless Neutral Matte Light-Medium Studio Gray (#D4D4D4) studio background, even softbox lighting, zero environment props or color cast' in one continuous paragraph without raw newlines.\n"
+            "11. Output strictly valid flat JSON with keys in this order: 'role_in_story', 'personality_traits', 'origin_or_setting', 'cultural_context', 'name_rationale', 'name', 'role_suggestion', 'archetype_and_bio', 'voice_dna_profile', 'base_visual_prompt'."
         )
 
         messages = [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ]
-        return await self._call_llm(messages, retry_on_parse_error=True)
+        result = await self._call_llm(
+            messages, retry_on_parse_error=True, phase="character_cast"
+        )
+        # Cross-project dedup: at most ONE targeted retry on collision;
+        # a still-colliding name is dropped so the endpoint's collision-
+        # avoiding procedural fallback supplies a fresh one.
+        forbidden_keys = _character_name_keys(existing_names)
+        result_name = str((result or {}).get("name") or "").strip()
+        if result_name and character_name_key(result_name) in forbidden_keys:
+            correction = (
+                "NAME COLLISION CORRECTION: the previous attempt reused "
+                f"already-used name '{result_name}'. Regenerate the same JSON "
+                "in the same key order, keeping role, traits, and origin, but "
+                "coin a completely fresh name derived from name_rationale "
+                "and cultural_context."
+            )
+            retry_result = await self._call_llm(
+                messages + [{"role": "user", "content": correction}],
+                retry_on_parse_error=True,
+                phase="character_cast",
+            )
+            retry_name = str((retry_result or {}).get("name") or "").strip()
+            if retry_name and character_name_key(retry_name) not in forbidden_keys:
+                result = retry_result
+            elif isinstance(result, dict):
+                result = {k: v for k, v in result.items() if k != "name"}
+        return result
 
     async def suggest_character_state(
         self,
@@ -3288,12 +4440,55 @@ OUTPUT SCHEMA (Return STRICT valid JSON only):
             act_labels_list = struct_cfg["act_labels"]
 
         # Format cast context with Voice DNA + 5-State emotional arcs
-        cast_str, _ = self._format_cast_continuity_context(
+        cast_str, _cast_names_t = self._format_cast_continuity_context(
             project_context=project_context,
             characters=characters,
             act_number=None,
             total_acts=num_acts,
         )
+
+        # Q6 premise authority: deterministic reconciliation BEFORE treatment.
+        # Premise is authoritative for core identity; a missing protagonist
+        # blocks treatment with requires_human_review (full cast regeneration
+        # is human-gated, never automatic). Ghost/place mismatches are
+        # recorded in the report without blocking.
+        from backend.app.domain.blueprint_presets import reconcile_premise_cast
+
+        _cast_summaries_t: dict[str, str] = {}
+        _raw_cast_t: list[dict[str, Any]] = []
+        if isinstance(project_context, dict):
+            _raw_cast_t = list(project_context.get("cast_characters") or [])
+        elif project_context is not None:
+            _raw_cast_t = list(getattr(project_context, "cast_characters", []) or [])
+        _raw_cast_t += [c for c in (characters or []) if isinstance(c, dict)]
+        for _c in _raw_cast_t:
+            if str(_c.get("name") or "").strip():
+                _cast_summaries_t[str(_c["name"])] = str(
+                    _c.get("narrative_summary") or _c.get("narrative_profile") or ""
+                )
+        _premise_cast_report = reconcile_premise_cast(
+            film_premise, list(_cast_names_t or []), _cast_summaries_t
+        )
+        _protagonist = _premise_cast_report.get("premise_protagonist") or ""
+        if (
+            _premise_cast_report.get("requires_human_review")
+            and _protagonist
+            and _protagonist in (_premise_cast_report.get("missing_from_cast") or [])
+        ):
+            raise RuntimeError(
+                "Polya AI Screenwriter: premise-cast reconciliation failed — premise "
+                f"protagonist '{_protagonist}' is missing from the cast "
+                f"(missing={_premise_cast_report.get('missing_from_cast')}, "
+                f"ghosts={_premise_cast_report.get('ghost_names')}). "
+                "Full cast regeneration is human-gated (Q6): regenerate or repair "
+                "the cast against the premise, then retry treatment."
+            )
+        if _premise_cast_report.get("requires_human_review"):
+            logger.warning(
+                "premise_cast_reconciliation_review missing=%s ghosts=%s",
+                _premise_cast_report.get("missing_from_cast"),
+                _premise_cast_report.get("ghost_names"),
+            )
 
         cold_open_inst = ""
         if contract is not None and contract.screenwriter_config.cold_open.enabled:
@@ -3387,8 +4582,38 @@ Scene Boundaries ({num_acts} Acts):
         # the selected blueprint craft block + project context above.
         rag_telemetry: list[dict[str, Any]] = []
 
+        # Payload economics (2026-12-17 audit): above the single-call beat
+        # threshold a full beat sheet cannot fit one treatment response
+        # (observed: 1,724 completion tokens for a >60-scene film), so the
+        # treatment call must NOT demand it — beats are filled per act by
+        # _generate_beat_sheet_per_act. At/below the threshold the single
+        # call still carries the beat sheet, with concise-field guidance.
+        from backend.app.domain.scene_beat_sheet import BEAT_SHEET_LLM_MAX_SINGLE_CALL
+
+        _large_film = total_scenes > BEAT_SHEET_LLM_MAX_SINGLE_CALL
+        if _large_film:
+            _beat_requirement = (
+                f"SCENE BEAT SHEET REQUIREMENT: do NOT include scene_beat_sheet beats in this response — "
+                f"return \"scene_beat_sheet\": [] (empty). For this {total_scenes}-scene film the beat "
+                f"sheet is generated per act in a follow-up step; spend your output budget on title, "
+                f"logline, theme, dramatic_premise, acts, plant_and_payoff_map and the plan fields."
+            )
+            _beat_example = "[]"
+        else:
+            _beat_requirement = (
+                f"SCENE BEAT SHEET REQUIREMENT: scene_beat_sheet MUST contain exactly one beat per scene "
+                f"from 1 to {total_scenes}, in order, each with every field filled. Every scene must have a "
+                f"distinct dramatic objective, conflict, obstacle, emotional shift (before != after), "
+                f"information revealed, and decision or reversal. Payoff references must point at scenes "
+                f"inside 1..{total_scenes}. Scenes that merely restate the previous scene are a defect. "
+                f"Keep EVERY beat text field to ONE short sentence (max ~25 words) — concise beats, no essays."
+            )
+            _beat_example = """[
+    {"scene_number": 1, "act_number": 1, "slugline": "INT. LOCATION - NIGHT", "narrative_goal": "One-sentence dramatic action for this scene (no wardrobe description)", "dramatic_objective": "What must change because this scene happens", "character_objective": "What the lead character wants in this scene", "conflict": "Opposing force in this scene", "obstacle": "Concrete obstacle preventing success", "emotional_state_before": "Start emotion", "emotional_state_after": "End emotion (must differ)", "information_revealed": "New information for the audience", "decision_or_reversal": "Decision or reversal ending the scene", "setup_references": [], "payoff_references": [], "continuity_requirements": [], "transition_to_next_scene": "How consequence carries into the next scene", "estimated_duration_seconds": 8, "previous_condition": "Situation at scene start", "new_condition": "Changed situation at scene end", "causal_parent_scene": 0, "status_change": "What irreversibly changed", "misbelief_challenged": "Belief tested this scene", "dilemma_options": ["Option A and its cost", "Option B and its cost"], "dilemma_chosen": "Option A and its cost", "price_paid": "Concrete price paid", "tension_level": 5, "micro_beat": "Smallest turn beat"}
+  ]"""
+
         prompt += f"""
-SCENE BEAT SHEET REQUIREMENT: scene_beat_sheet MUST contain exactly one beat per scene from 1 to {total_scenes}, in order, each with every field filled. Every scene must have a distinct dramatic objective, conflict, obstacle, emotional shift (before != after), information revealed, and decision or reversal. Payoff references must point at scenes inside 1..{total_scenes}. Scenes that merely restate the previous scene are a defect.
+{_beat_requirement}
 Return a strictly valid JSON object matching this schema:
 {{
   "title": "{film_title}",
@@ -3404,45 +4629,102 @@ Return a strictly valid JSON object matching this schema:
   "plant_and_payoff_map": [
     {{"plant": "Cold-open anchor (symbol/object/motif/conflict)", "payoff": "Where/how it pays off emotionally/thematically", "payoff_scene": 1}}
   ],
-  "scene_beat_sheet": [
-    {{"scene_number": 1, "act_number": 1, "slugline": "INT. LOCATION - NIGHT", "narrative_goal": "One-sentence dramatic action for this scene (no wardrobe description)", "dramatic_objective": "What must change because this scene happens", "character_objective": "What the lead character wants in this scene", "conflict": "Opposing force in this scene", "obstacle": "Concrete obstacle preventing success", "emotional_state_before": "Start emotion", "emotional_state_after": "End emotion (must differ)", "information_revealed": "New information for the audience", "decision_or_reversal": "Decision or reversal ending the scene", "setup_references": [], "payoff_references": [], "continuity_requirements": [], "transition_to_next_scene": "How consequence carries into the next scene", "estimated_duration_seconds": 10}}
-  ],
+  "scene_beat_sheet": {_beat_example},
   "fair_play_twist_plan": "Fair-play twist: planted re-readable clues (Acts 1-2) converging in Act 3, resolved by protagonist active choice",
   "micro_fluctuation_plan": "Micro-rhythm variation every 2-4 scenes: tension / organic comedy-irony / intimacy / complication",
-  "want_vs_need": "Protagonist WANT vs NEED tension driving the arc"
+  "want_vs_need": "Protagonist WANT vs NEED tension driving the arc",
+  "relationship_matrix": [
+    {{"pair": "CharacterA-CharacterB", "shared_want": "what they jointly pursue", "competing_want": "where they collide", "debt_or_promise": "owed/proised", "secret_held": "secret between them", "fracture_condition": "what would break the bond"}}
+  ]
 }}"""
 
         qc_evaluation: dict[str, Any] = {}
         parsed: dict[str, Any] = {}
+        _contract_feedback = ""
         for attempt in range(2):
             attempt_prompt = prompt
             if _blueprint_qc_gate(qc_evaluation):
                 attempt_prompt = prompt + "\n\n" + _blueprint_qc_feedback(qc_evaluation)
+            if _contract_feedback:
+                attempt_prompt = prompt + "\n\n" + _contract_feedback
             messages = [
                 {"role": "system", "content": SCREENWRITER_BLUEPRINT_SYSTEM_PROMPT},
                 {"role": "user", "content": attempt_prompt},
             ]
+            self._genlog(
+                "treatment",
+                f"Memulai panggilan LLM treatment utama (attempt {attempt + 1}/2, "
+                f"model {self._phase_model('treatment')}, {total_scenes} scene)…",
+                level="warn" if attempt else "info",
+            )
             try:
                 parsed = await self._call_llm(messages, retry_on_parse_error=True, phase="treatment")
             except Exception as exc:
-                logger.error("Polya AI Master Treatment LLM execution error: %s", exc)
+                logger.error("Polya AI Master Treatment LLM execution error: %s", exc, exc_info=True)
+                self._genlog(
+                    "treatment",
+                    f"LLM treatment gagal attempt {attempt + 1}/2: {exc}",
+                    level="error",
+                )
                 raise RuntimeError(
                     f"Polya AI Screenwriter: Master Story Treatment generation failed due to LLM error: {exc}. "
                     f"Strict LLM Mode prevented mock data fallback."
                 ) from exc
 
-            if not parsed or not isinstance(parsed, dict) or "acts" not in parsed:
-                raise RuntimeError(
-                    "Polya AI Screenwriter: LLM returned invalid or malformed treatment JSON. "
-                    "Strict LLM Mode prevented mock data fallback. Please retry."
+            # Content contract (syntax already passed in _call_llm): acts
+            # must be a list of exactly num_acts objects, each with non-empty
+            # dramatic_goal and key_beat. Violations get ONE bounded retry
+            # with the specific errors in the prompt, then fail Strict.
+            _contract_errors: list[str] = []
+            if not parsed or not isinstance(parsed, dict):
+                _contract_errors.append("treatment response is not a JSON object")
+                parsed_acts = []
+            elif "acts" not in parsed:
+                _contract_errors.append("treatment missing 'acts'")
+                parsed_acts = []
+            elif not isinstance(parsed.get("acts"), list):
+                _contract_errors.append("'acts' must be a list")
+                parsed_acts = []
+            else:
+                parsed_acts = parsed.get("acts", [])
+                if len(parsed_acts) != num_acts:
+                    _contract_errors.append(
+                        f"LLM returned {len(parsed_acts)} acts but {num_acts} acts were required for {struct_label}"
+                    )
+                for _idx, _item in enumerate(parsed_acts, start=1):
+                    if not isinstance(_item, dict):
+                        _contract_errors.append(f"act {_idx} is not an object")
+                        continue
+                    for _field in ("dramatic_goal", "key_beat"):
+                        _val = _item.get(_field)
+                        if not isinstance(_val, str) or not _val.strip():
+                            _contract_errors.append(f"act {_idx} missing or empty {_field}")
+            if _contract_errors:
+                self._genlog(
+                    "validation",
+                    f"Validasi kontrak treatment gagal attempt {attempt + 1}/2: "
+                    + "; ".join(_contract_errors[:3]),
+                    level="warn",
                 )
-
-            parsed_acts = parsed.get("acts", [])
-            if len(parsed_acts) != num_acts:
-                raise RuntimeError(
-                    f"Polya AI Screenwriter: LLM returned {len(parsed_acts)} acts but {num_acts} acts were required for {struct_label}. "
-                    f"Strict LLM Mode prevented mock data fallback. Please retry."
+                if attempt == 1:
+                    logger.error(
+                        "treatment_contract_failed attempt=%s errors=%s",
+                        attempt + 1, _contract_errors[:6],
+                    )
+                    raise RuntimeError(
+                        "Polya AI Screenwriter: LLM returned invalid treatment content "
+                        f"after retry: {'; '.join(_contract_errors[:6])}. "
+                        "Strict LLM Mode prevented mock data fallback. Please retry."
+                    )
+                _contract_feedback = (
+                    "VALIDATION FAILED — fix every item:\n"
+                    + "\n".join(f"- {e}" for e in _contract_errors[:10])
                 )
+                logger.warning(
+                    "treatment_contract_retry attempt=%s errors=%s",
+                    attempt + 1, _contract_errors[:4],
+                )
+                continue
 
             # Normalize act boundaries to exact contract bounds
             for idx, act_item in enumerate(parsed_acts):
@@ -3454,8 +4736,24 @@ Return a strictly valid JSON object matching this schema:
             qc_evaluation = evaluate_master_blueprint_quality(parsed, contract)
             failing = _blueprint_qc_gate(qc_evaluation)
             if not failing:
+                self._genlog(
+                    "validation",
+                    f"Treatment lolos kontrak + blueprint QC gate "
+                    f"(score {qc_evaluation.get('score')}/100, attempt {attempt + 1}/2)",
+                    level="success",
+                )
                 break
+            self._genlog(
+                "validation",
+                f"Blueprint QC gate gagal attempt {attempt + 1}/2 "
+                f"(score {qc_evaluation.get('score')}/100): {', '.join(failing)}",
+                level="warn",
+            )
             if attempt == 1:
+                logger.error(
+                    "treatment_qc_failed score=%s failing=%s",
+                    qc_evaluation.get("score"), failing,
+                )
                 raise RuntimeError(
                     f"Polya AI Screenwriter: Master Story Treatment failed the blueprint quality gate "
                     f"(score {qc_evaluation.get('score')}/100, minimum {BLUEPRINT_QC_MIN_SCORE}); "
@@ -3475,6 +4773,7 @@ Return a strictly valid JSON object matching this schema:
         from backend.app.domain.scene_beat_sheet import (
             BEAT_SHEET_LLM_MAX_SINGLE_CALL,
             beats_from_payload,
+            causal_chain_audit,
             derive_beat_scaffold,
             validate_beat_sheet,
         )
@@ -3488,6 +4787,12 @@ Return a strictly valid JSON object matching this schema:
         _beat_source = "llm_treatment"
         if _beat_errors:
             if total_scenes > BEAT_SHEET_LLM_MAX_SINGLE_CALL:
+                self._genlog(
+                    "beat_sheet",
+                    f"Treatment tidak membawa beat sheet lengkap ({'; '.join(_beat_errors[:2])}) "
+                    f"— lanjut per-act fill untuk {total_scenes} scene…",
+                    level="warn",
+                )
                 _beats = await self._generate_beat_sheet_per_act(
                     parsed, bounds=bounds, contract=contract, cast_str=cast_str
                 )
@@ -3496,6 +4801,10 @@ Return a strictly valid JSON object matching this schema:
                     _beats, total_scenes=total_scenes, act_bounds=bounds
                 )
                 if _beat_errors:
+                    logger.error(
+                        "beat_sheet_final_validation_failed total_scenes=%s errors=%s",
+                        total_scenes, _beat_errors[:4],
+                    )
                     raise RuntimeError(
                         "Polya AI Screenwriter: scene beat sheet failed validation after "
                         f"per-act fill: {'; '.join(_beat_errors[:4])}"
@@ -3513,8 +4822,29 @@ Return a strictly valid JSON object matching this schema:
                     "beat_sheet_derived_scaffold total_scenes=%s errors=%s",
                     total_scenes, _beat_errors[:3],
                 )
+                self._genlog(
+                    "beat_sheet",
+                    f"Beat sheet diturunkan via scaffold deterministik "
+                    f"(total {total_scenes} scene): {'; '.join(_beat_errors[:2])}",
+                    level="warn",
+                )
         parsed["scene_beat_sheet"] = [b.model_dump(mode="json") for b in _beats]
         parsed["beat_sheet_source"] = _beat_source
+        _causal_audit = causal_chain_audit(
+            _beats,
+            act_bounds=bounds,
+            ledger=list(parsed.get("plant_and_payoff_map") or []),
+        )
+        parsed["causal_chain_audit"] = _causal_audit
+        if _causal_audit.get("strict_errors"):
+            raise RuntimeError(
+                "Polya AI Screenwriter: causal chain validation failed: "
+                + "; ".join(_causal_audit["strict_errors"][:4])
+            )
+        parsed["premise_cast_reconciliation"] = _premise_cast_report
+        _rel_matrix = parsed.get("relationship_matrix") if isinstance(parsed.get("relationship_matrix"), list) else []
+        parsed["relationship_matrix"] = [r for r in _rel_matrix if isinstance(r, dict)][:8]
+        parsed["token_ledger"] = list(self.token_ledger)
         parsed["story_bible"] = {
             "central_question": str(parsed.get("dramatic_premise") or ""),
             "want_vs_need": str(parsed.get("want_vs_need") or ""),
@@ -3815,6 +5145,59 @@ Return a strictly valid JSON object matching this schema:
     # Phase B: Act-by-Act Screenplay Generation (Strict LLM Mode)
     # ==========================================================================
 
+    async def _rewrite_one_scene(
+        self,
+        scene: dict[str, Any],
+        beat: Any,
+        feedback: str,
+        *,
+        fallback_character: str,
+        deadline: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Bounded targeted rewrite for ONE defective scene (Q2: max 2
+        attempts per scene, never whole-act regeneration). Returns the
+        replacement scene dict, or None when the rewrite is still invalid
+        (caller keeps the original and records the defect)."""
+        number = int(scene.get("scene_number") or 0)
+        prompt = (
+            f"Rewrite exactly ONE scene: Scene {number}.\n"
+            f"Beat: goal={getattr(beat, 'narrative_goal', '')} | objective={getattr(beat, 'dramatic_objective', '')} | "
+            f"decision={getattr(beat, 'decision_or_reversal', '')} | condition {getattr(beat, 'previous_condition', '')} -> {getattr(beat, 'new_condition', '')}\n"
+            f"Current defective scene: slugline={scene.get('slugline')} goal={scene.get('narrative_goal')} dialogue={scene.get('dialogue')}\n"
+            f"Defect to fix: {feedback}\n"
+            "Keep the scene number, slugline location, and cast. Fix ONLY the defect: keep spoken dialogue within the word cap, "
+            "stage the beat's decision visibly, never recite theme or plant phrases aloud. "
+            'Return STRICT JSON: {"scenes": [<one scene object with scene_number, slugline, narrative_goal, speaking_character, dialogue, dialogue_lines, action_lines>]}'
+        )
+        for _attempt in range(2):
+            try:
+                res = await self._call_llm(
+                    [
+                        {"role": "system", "content": SCREENWRITER_BLUEPRINT_SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                    retry_on_parse_error=True,
+                    phase="scene",
+                    _deadline=deadline,
+                )
+            except (asyncio.CancelledError, TimeoutError):
+                raise
+            except Exception:
+                return None
+            if not isinstance(res, dict):
+                return None
+            validated, errors = _parse_chunk_scenes_validated(
+                res.get("scenes"),
+                chunk_start=number,
+                chunk_end=number,
+                act_number=int(scene.get("act_number") or getattr(beat, "act_number", 1) or 1),
+                fallback_character=fallback_character,
+            )
+            if number in validated and number not in errors:
+                return validated[number]
+            prompt += "\nPrevious rewrite still invalid — fix and return the same one-scene JSON."
+        return None
+
     async def generate_act_scenes(
         self,
         act_number: int,
@@ -3823,7 +5206,7 @@ Return a strictly valid JSON object matching this schema:
         project_context: ProjectNarrativeContext | dict[str, Any] | None = None,
         previous_act_summaries: dict[int, str] | None = None,
         characters: list[dict[str, Any]] | None = None,
-        duration_mode: str = "flat_10s",
+        duration_mode: str = "dynamic",
         cold_open_30s: dict[str, Any] | None = None,
         premise: str = "",
         structure_type: str = "4_act",
@@ -3832,6 +5215,9 @@ Return a strictly valid JSON object matching this schema:
         prior_scene_locations: dict[int, str] | None = None,
         previous_scenes_tail: str = "",
         _qc_feedback: str = "",
+        batch_timeout_seconds: float | None = None,
+        cancel_event: asyncio.Event | None = None,
+        prior_scenes: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Phase B: Generate scenes for a single Act strictly via LLM with selected-blueprint injection, context chaining, and QC gate."""
@@ -3839,6 +5225,20 @@ Return a strictly valid JSON object matching this schema:
 
         if treatment is None:
             treatment = {}
+        # Batch deadline + cancellation (Agent 2), same contract as
+        # generate_scene_range: explicit args, then kwargs aliases, then
+        # the engine-level cancel_event/batch_timeout.
+        if cancel_event is None:
+            cancel_event = kwargs.get("cancel_event") or self.cancel_event
+        if cancel_event is not None:
+            self.cancel_event = cancel_event
+        _act_batch_timeout = batch_timeout_seconds
+        if _act_batch_timeout is None:
+            _act_batch_timeout = kwargs.get("batch_timeout_seconds", kwargs.get("timeout_seconds"))
+        _act_batch_deadline = self._batch_deadline(
+            float(_act_batch_timeout) if _act_batch_timeout is not None else None
+        )
+        self._check_cancelled("scene", self._phase_model("scene"), _act_batch_deadline)
 
         contract: BlueprintRuntimeContract | None = None
         if isinstance(blueprint_contract, BlueprintRuntimeContract):
@@ -3873,7 +5273,7 @@ Return a strictly valid JSON object matching this schema:
             co_obj = contract.screenwriter_config.cold_open
             cold_open_cfg = co_obj.model_dump(mode="json")
             cold_open_active = bool(co_obj.enabled and not (co_obj.scene_range[1] < start_scene or co_obj.scene_range[0] > end_scene))
-            scene_duration = _determine_scene_duration(act_number, duration_mode)
+            scene_duration = min(_determine_scene_duration(act_number, duration_mode), SCENE_DURATION_MAX_SECONDS)
         else:
             st_type = treatment.get("structure_type") or structure_type or "4_act"
             bounds = get_act_bounds(total_scenes, structure_type=st_type)
@@ -3889,14 +5289,16 @@ Return a strictly valid JSON object matching this schema:
                 or treatment.get("preset_data", {}).get("storyboard_defaults", {}).get("cold_open_30s")
             )
             cold_open_active = bool(act_number == 1 and cold_open_cfg and cold_open_cfg.get("enabled"))
-            scene_duration = _determine_scene_duration(act_number, duration_mode)
+            scene_duration = min(_determine_scene_duration(act_number, duration_mode), SCENE_DURATION_MAX_SECONDS)
 
         # Phase 2: resolve the scene beat sheet (plan of record). LLM beats
         # from the treatment win; legacy treatments get a recorded scaffold.
         from backend.app.domain.scene_beat_sheet import (
             beats_for_range,
             beats_from_payload,
+            causal_chain_audit,
             derive_beat_scaffold,
+            normalize_plant_phrases,
         )
 
         _all_beats = beats_from_payload(treatment)
@@ -3955,8 +5357,15 @@ Return a strictly valid JSON object matching this schema:
             curr = next_curr + 1
 
         all_generated_scenes: list[dict[str, Any]] = []
+        # Cross-act ledger seed (Phase 0): stored prior-act scenes feed the
+        # continuity ledger even though they are not part of this act output.
+        _ledger_seed_scenes: list[dict[str, Any]] = [
+            s for s in (prior_scenes or kwargs.get("prior_scenes") or []) if isinstance(s, dict)
+        ]
         _chunk_diagnostics: list[dict[str, Any]] = []
+        _scene_failures: dict[int, str] = {}
         act_summary = ""
+        _chunk_summaries: list[str] = []
         recent_scenes_handover: list[dict[str, Any]] = []
 
         if contract is not None:
@@ -4054,7 +5463,7 @@ Return a strictly valid JSON object matching this schema:
             if _db_block:
                 # Phase 3: budgeted act profile (2.6k chars) replaces the
                 # verbatim 31k block; per-scene beats carry the detail.
-                _act_block_text = phase_blueprint_block(_manifest, phase="act")
+                _act_block_text = phase_blueprint_block(_manifest, phase="act", act_number=act_number)
                 blueprint_block = f"\n[MASTER BLUEPRINT (ACTIVE DB)]\n{_act_block_text}\n"
             act_blocks = [
                 b for b in contract.retention_blocks
@@ -4090,6 +5499,7 @@ Return a strictly valid JSON object matching this schema:
                 )
 
         for chunk_idx, (c_start, c_end) in enumerate(chunks):
+            self._check_cancelled("scene", self._phase_model("scene"), _act_batch_deadline)
             chunk_scenes_needed = c_end - c_start + 1
 
             cold_open_instruction = ""
@@ -4182,8 +5592,21 @@ Scenes 1 through 3 MUST serve as a high-velocity 30-second Cold Open hook montag
             _beats_block = render_beats_for_chunk(_chunk_beats)
             _ledger_render = render_continuity_ledger(
                 build_continuity_ledger(
-                    all_generated_scenes, treatment=treatment, beats=_act_beats
+                    _ledger_seed_scenes + all_generated_scenes, treatment=treatment, beats=_act_beats
                 )
+            )
+            # Rolling story-state (Phase 2): who-knows-what + last exchange
+            # verbatim + open plants, replacing summaries-only handover.
+            _story_state_block = build_rolling_story_state_block(
+                prior_beats=[b for b in _all_beats if b.scene_number < c_start],
+                prior_scenes=_ledger_seed_scenes + all_generated_scenes,
+                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+            )
+            _rel_block = build_relationship_block(
+                treatment.get("relationship_matrix") or [],
+                chunk_text=" ".join(
+                    f"{b.narrative_goal} {b.character_objective} {b.conflict}" for b in _chunk_beats
+                ),
             )
             _locks_block = _build_state_lock_block(
                 prior_beats=[b for b in _all_beats if b.scene_number < c_start],
@@ -4207,12 +5630,13 @@ Style Writing Directives: {sw_writing_summary}
 Current Act: {act_title}
 Act Dramatic Goal: {act_goal}
 Key Dramatic Beat: {key_beat}
-Target Scene Duration: {scene_duration} seconds per scene ({duration_tier}).
+Target Scene Duration: under 10 seconds per scene, sized to each scene's dialogue/action load ({duration_tier}); split action across shots, never stretch a thin beat.
 
 Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence and active #State wear/wardrobe):
 {cast_str}
 {cold_open_instruction}{blueprint_block}{_beats_block}
 {_ledger_render}
+{_story_state_block}{_rel_block}
 {_locks_block}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
 PERSISTENT CONTEXT FROM PREVIOUS ACTS:
 {context_str}
@@ -4241,14 +5665,14 @@ For each scene provide:
 - plant_phrases (literal object phrases planted or referenced, copied VERBATIM (exact words, same order) from the ACTIVE PLANT-AND-PAYOFF LEDGER block above — never a synonym, shortened variant, or generic single word like "seal")
 - payoff_action (when this scene is in the payoff window: the literal action executing the payoff with the SAME canonical plant phrase + payoff verb from the ledger, e.g. "shatters the fractured obsidian seal bearing the crown insignia to free the dragon"; symbolic echoes do NOT count; otherwise "")
 - speaking_character (name of character speaking from active cast, or 'None' for non-verbal/SFX)
-- dialogue (pacing-calibrated spoken line reflecting speaker's Voice DNA, or [SFX: ...] atmospheric cue)
+- dialogue (pacing-calibrated spoken line reflecting speaker's Voice DNA, or [SFX: ...] atmospheric cue). NEVER speak canonical plant phrases or theme statements aloud unless the line is a literal in-world speech act (reading an inscription aloud); subtext carries theme, characters do not recite it.
 - dialogue_lines (REQUIRED when two or more characters speak in the scene: list of {{"speaker": name, "line": spoken line}} exchanges in speaking order, MINIMUM 3 lines, alternating/reacting speakers, each line within the word cap and in that speaker's Voice DNA with subtext; every party to the conflict speaks and reacts at least once. A confrontation, negotiation, or revelation scene MUST NOT be a single-speaker monologue — the other party answers. speaking_character/dialogue remain the first line for compatibility.)
 - transition_intent (brief editorial transition cue: J_CUT / L_CUT / MATCH_CUT / HARD_CUT + audio/visual bridge)
 - visual_motif_cue (recurring prop/sensory motif anchor if applicable)
 
 BLUEPRINT FIDELITY: Follow the [MASTER BLUEPRINT (ACTIVE DB)] block above in full — it is the sole dramaturgy source for this generation.
 {_qc_block}
-- Scene target duration: {scene_duration}s.
+- Scene target duration: under 10s, sized to content (short dialogue = short scene).
 {dialogue_rule_line}
 
 Return valid JSON in this exact structure:
@@ -4280,15 +5704,44 @@ Return valid JSON in this exact structure:
             scenes_dict: dict[int, dict[str, Any]] = {}
             missing_scenes = list(range(c_start, c_end + 1))
             chunk_malformed = False
+            chunk_errors: dict[int, str] = {}
+            chunk_fallback_error = (
+                f"scene not returned in Act {act_number} chunk Scenes {c_start}-{c_end}"
+            )
             for chunk_attempt in range(CHUNK_SCENE_RETRY_MAX + 1):
+                self._check_cancelled("scene", self._phase_model("scene"), _act_batch_deadline)
                 try:
-                    chunk_res = await self._call_llm(messages, retry_on_parse_error=True, phase="scene")
+                    chunk_res = await self._call_llm(
+                        messages, retry_on_parse_error=True, phase="scene", _deadline=_act_batch_deadline
+                    )
+                except (asyncio.CancelledError, TimeoutError):
+                    raise
                 except Exception as exc:
-                    logger.error("Polya AI chunk LLM error (Scenes %d-%d): %s", c_start, c_end, exc)
-                    raise RuntimeError(
-                        f"Polya AI Screenwriter: Generation failed for Act {act_number} Chunk (Scenes {c_start}-{c_end}) "
-                        f"due to LLM error: {exc}. Strict LLM Mode prevented mock data fallback. Please retry this act."
-                    ) from exc
+                    # Transient/transport failure after _call_llm's own
+                    # retries: bounded directed retry with backoff, then a
+                    # per-scene failure record — valid scenes already in
+                    # scenes_dict (and earlier chunks) are kept.
+                    chunk_fallback_error = f"LLM error: {exc}"
+                    logger.warning(
+                        "Polya AI chunk LLM error (Scenes %d-%d attempt %d/%d): %s",
+                        c_start, c_end, chunk_attempt + 1, CHUNK_SCENE_RETRY_MAX + 1, exc,
+                    )
+                    missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
+                    if not missing_scenes or chunk_attempt >= CHUNK_SCENE_RETRY_MAX:
+                        break
+                    await self._interruptible_sleep(
+                        1.0 * (chunk_attempt + 1), _act_batch_deadline, "scene", self._phase_model("scene")
+                    )
+                    retry_prompt = prompt + (
+                        f"\n\nCHUNK RETRY (attempt {chunk_attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
+                        f"the previous LLM call failed with: {exc}. "
+                        f"Return valid JSON in the exact same structure as above, with a \"scenes\" list "
+                        f"containing ONLY the missing scene(s) {missing_scenes} "
+                        f"(scene_number values must be exactly {missing_scenes}). "
+                        "Do not repeat scenes that were already returned."
+                    )
+                    messages = [messages[0], {"role": "user", "content": retry_prompt}]
+                    continue
 
                 if (
                     not chunk_res
@@ -4297,18 +5750,32 @@ Return valid JSON in this exact structure:
                     or not isinstance(chunk_res.get("scenes"), list)
                 ):
                     chunk_malformed = True
+                    chunk_fallback_error = (
+                        "response missing 'scenes' list"
+                        if isinstance(chunk_res, dict)
+                        else "response is not a JSON object"
+                    )
                 else:
                     chunk_malformed = False
                     if chunk_res.get("act_summary"):
-                        act_summary = chunk_res["act_summary"]
-                    scenes_dict.update(
-                        _parse_chunk_scenes(
-                            chunk_res.get("scenes"),
-                            chunk_start=c_start,
-                            chunk_end=c_end,
-                            act_number=act_number,
-                            fallback_character=char_names[0],
-                        )
+                        _cs_text = str(chunk_res["act_summary"]).strip()
+                        if _cs_text and _cs_text not in _chunk_summaries:
+                            _chunk_summaries.append(_cs_text)
+                        act_summary = " ".join(_chunk_summaries)
+                    _validated, _attempt_errors = _parse_chunk_scenes_validated(
+                        chunk_res.get("scenes"),
+                        chunk_start=c_start,
+                        chunk_end=c_end,
+                        act_number=act_number,
+                        fallback_character=char_names[0],
+                    )
+                    # Only contract-valid scenes merge; an invalid retry
+                    # entry can never overwrite a valid earlier scene.
+                    _merge_valid_scenes(scenes_dict, _validated)
+                    for _num, _err in _attempt_errors.items():
+                        chunk_errors[_num] = _err
+                    chunk_fallback_error = (
+                        f"scene not returned in Act {act_number} chunk Scenes {c_start}-{c_end}"
                     )
                 missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
                 if not missing_scenes:
@@ -4316,6 +5783,10 @@ Return valid JSON in this exact structure:
                 if chunk_attempt >= CHUNK_SCENE_RETRY_MAX:
                     break
                 wanted_scenes = missing_scenes or list(range(c_start, c_end + 1))
+                _feedback_lines = "\n".join(
+                    f"- scene {_num}: {chunk_errors.get(_num, chunk_fallback_error)}"
+                    for _num in wanted_scenes
+                )
                 logger.warning(
                     "Polya AI chunk retry %d/%d Act %s Scenes %d-%d missing=%s malformed=%s",
                     chunk_attempt + 1,
@@ -4328,11 +5799,12 @@ Return valid JSON in this exact structure:
                 )
                 retry_prompt = prompt + (
                     f"\n\nCHUNK RETRY (attempt {chunk_attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
-                    f"the previous response was missing scene(s) {wanted_scenes} "
-                    f"(missing scenes: {', '.join(str(num) for num in wanted_scenes)}). "
+                    "VALIDATION FAILED — fix every item:\n"
+                    f"{_feedback_lines}\n"
                     "Return valid JSON in the exact same structure as above, with a \"scenes\" list "
                     f"containing ONLY the missing scene(s) {wanted_scenes}. "
                     f"scene_number values must be exactly {wanted_scenes}. "
+                    "Each scene needs a non-empty slugline, narrative_goal, and dialogue/dialogue_lines. "
                     "Do not repeat scenes that were already returned."
                 )
                 messages = [
@@ -4341,22 +5813,73 @@ Return valid JSON in this exact structure:
                 ]
 
             if missing_scenes:
-                if chunk_malformed and not scenes_dict:
-                    raise RuntimeError(
-                        f"Polya AI Screenwriter: Act {act_number} Chunk (Scenes {c_start}-{c_end}) returned malformed JSON. "
-                        f"Strict LLM Mode prevented mock data fallback. Please retry this act."
-                    )
-                raise RuntimeError(
-                    f"Polya AI Screenwriter: LLM omitted scene numbers {missing_scenes} in Act {act_number} "
-                    f"(Scenes {c_start}-{c_end}). Strict LLM Mode prevented mock fallback injection. Please retry this act."
+                # Partial chunk: keep the valid scenes, record each failed
+                # scene with its specific error, and continue with the next
+                # chunk instead of discarding the whole act. Callers persist
+                # the successes and can retry only the failed scene numbers
+                # via generate-range. Strict mode still forbids mock data:
+                # failed scenes are absent, never fabricated.
+                for _record in _scene_failure_records(missing_scenes, chunk_errors, chunk_fallback_error):
+                    _scene_failures[int(_record["scene_number"])] = str(_record["error"])
+                logger.error(
+                    "Polya AI act chunk partial Act %s Scenes %d-%d kept=%s failed=%s",
+                    act_number, c_start, c_end, sorted(scenes_dict), missing_scenes,
                 )
 
-            chunk_scenes_output = [scenes_dict[num] for num in range(c_start, c_end + 1)]
+            chunk_scenes_output = [scenes_dict[num] for num in sorted(scenes_dict)]
             # Phase 2: bind each generated scene to its planned beat.
             for _sc in chunk_scenes_output:
                 _beat = _beats_by_number.get(int(_sc.get("scene_number") or 0))
                 if _beat is not None:
                     _sc["scene_beat"] = _beat.model_dump(mode="json")
+                    _sc["micro_beat"] = str(_beat.micro_beat or _beat.transition_to_next_scene or "")
+            # Phase 0/1: canonicalize plant phrases against the ledger, flag
+            # variants and plant-phrase leakage into goal/dialogue (warn-grade
+            # metadata; text is never silently rewritten here).
+            _active_ledger = _extract_active_ledger(treatment or {}, blueprint_contract)
+            for _sc in chunk_scenes_output:
+                _meta0 = _sc.get("scene_metadata") if isinstance(_sc.get("scene_metadata"), dict) else {}
+                _canon, _variants = normalize_plant_phrases(_meta0.get("plant_phrases") or [], _active_ledger)
+                if _canon != list(_meta0.get("plant_phrases") or []):
+                    _meta0 = dict(_meta0)
+                    _meta0["plant_phrases"] = _canon
+                    _sc["scene_metadata"] = _meta0
+                if _variants:
+                    _meta0 = dict(_sc.get("scene_metadata") or {})
+                    _meta0["plant_phrase_variants"] = _variants
+                    _sc["scene_metadata"] = _meta0
+                _canon_set = {c.lower() for c in _canon}
+                _goal_low = str(_sc.get("narrative_goal") or "").lower()
+                _dlg_low = str(_sc.get("dialogue") or "").lower()
+                if any(c and (c in _goal_low or c in _dlg_low) for c in _canon_set):
+                    _meta1 = dict(_sc.get("scene_metadata") or {})
+                    _meta1["plant_phrase_leakage"] = True
+                    _sc["scene_metadata"] = _meta1
+            # Phase 1 targeted rewrite (Q2): word-cap or missing-payoff
+            # defects are rewritten per scene (max 2 attempts inside the
+            # helper) instead of regenerating the whole act.
+            if spoken_allowed and max_words > 0:
+                for _r_idx, _sc in enumerate(chunk_scenes_output):
+                    _spoken = sum(len(str(x.get("line") or "").split()) for x in (_sc.get("dialogue_lines") or []) if isinstance(x, dict))
+                    if not _spoken and str(_sc.get("dialogue") or "").strip():
+                        _spoken = len(str(_sc.get("dialogue") or "").split())
+                    _r_beat = _beats_by_number.get(int(_sc.get("scene_number") or 0))
+                    _r_feedback = ""
+                    if _spoken > max_words:
+                        _r_feedback = f"spoken dialogue is {_spoken} words, exceeding the {max_words}-word cap for this scene duration; shorten lines while keeping subtext and alternating speakers"
+                    elif _r_beat is not None and _r_beat.payoff_references and not (_sc.get("scene_metadata") or {}).get("payoff_targets"):
+                        _r_feedback = "this is a payoff-window scene but no payoff_action was staged; stage the payoff verb on the canonical plant object"
+                    if _r_feedback and _r_beat is not None:
+                        _fixed = await self._rewrite_one_scene(
+                            _sc, _r_beat, _r_feedback,
+                            fallback_character=char_names[0] if char_names else "Protagonist",
+                            deadline=_act_batch_deadline,
+                        )
+                        if _fixed is not None:
+                            _fixed["scene_beat"] = _r_beat.model_dump(mode="json")
+                            _fixed["micro_beat"] = str(_r_beat.micro_beat or "")
+                            chunk_scenes_output[_r_idx] = _fixed
+                            scenes_dict[int(_fixed.get("scene_number") or 0)] = _fixed
             _chunk_diagnostics.append(
                 self._prompt_diagnostics("scene", prompt, contract, retry_count=chunk_idx)
             )
@@ -4381,7 +5904,16 @@ Return valid JSON in this exact structure:
             act_number=act_number,
             num_acts=num_acts,
         )
-        failing = _blueprint_qc_gate(qc_evaluation)
+        # Partial act: the QC regeneration below would discard kept valid
+        # scenes, so it only runs on a complete act. Partial results are
+        # returned with per-scene failures for targeted retry instead.
+        _is_partial_act = bool(_scene_failures)
+        failing = [] if _is_partial_act else _blueprint_qc_gate(qc_evaluation)
+        if _is_partial_act:
+            logger.warning(
+                "act_partial_result act=%s kept=%d failed=%s",
+                act_number, len(all_generated_scenes), sorted(_scene_failures),
+            )
         if failing:
             if not _qc_feedback:
                 return await self.generate_act_scenes(
@@ -4416,12 +5948,25 @@ Return valid JSON in this exact structure:
             "scenes_count": len(all_generated_scenes),
             "act_summary": act_summary,
             "used_fallback": False,
+            "partial": _is_partial_act,
+            "complete": not _is_partial_act,
+            "scene_failures": [
+                {"scene_number": n, "error": _scene_failures[n]}
+                for n in sorted(_scene_failures)
+            ],
+            "failed_scenes": sorted(_scene_failures),
             "scenes": all_generated_scenes,
             "rag_telemetry": rag_telemetry,
             "blueprint_quality": qc_evaluation,
             "scene_beat_sheet": [b.model_dump(mode="json") for b in _act_beats],
             "beat_sheet_source": _beat_sheet_source,
             "prompt_diagnostics": _chunk_diagnostics,
+            "token_ledger": list(self.token_ledger),
+            "causal_chain_audit": causal_chain_audit(
+                _all_beats,
+                act_bounds=bounds,
+                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+            ),
             "model_provenance": dict(self.last_call_provenance),
             "dramatic_integrity": evaluate_dramatic_integrity(
                 all_generated_scenes,
@@ -4439,12 +5984,14 @@ Return valid JSON in this exact structure:
         treatment: dict[str, Any] | None = None,
         project_context: ProjectNarrativeContext | dict[str, Any] | None = None,
         characters: list[dict[str, Any]] | None = None,
-        duration_mode: str = "flat_10s",
+        duration_mode: str = "dynamic",
         structure_type: str = "4_act",
         blueprint_contract: Any = None,
         previous_scenes_tail: str = "",
         prior_scene_mechanics: dict[int, list[str]] | None = None,
         prior_scene_locations: dict[int, str] | None = None,
+        batch_timeout_seconds: float | None = None,
+        cancel_event: asyncio.Event | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Generate an arbitrary scene range via the same chunked LLM path as acts.
@@ -4452,7 +5999,10 @@ Return valid JSON in this exact structure:
         Sub-chunks at <=6 scenes per LLM call (mirroring generate_act_scenes:
         ledger lock, anti-repetition, cold-open mandate only on overlap,
         dialogue contract, phase blueprint block, beat sheet). A chunk that
-        returns the wrong scene count gets one repair retry, then raises.
+        fails its content contract gets bounded directed retries with the
+        specific validation errors in the prompt; scenes still missing
+        after that are returned as per-scene failures (partial result)
+        while valid scenes are kept.
         Cross-batch continuity comes from previous_scenes_tail plus
         prior_scene_mechanics / prior_scene_locations of stored scenes.
         """
@@ -4480,6 +6030,19 @@ Return valid JSON in this exact structure:
         if prior_scene_locations is None:
             prior_scene_locations = kwargs.get("prior_scene_locations")
         _cold_open_kw = kwargs.get("cold_open_30s")
+        # Batch deadline + cancellation (Agent 2): explicit args win, then
+        # kwargs aliases, then the engine-level cancel_event/batch_timeout.
+        if cancel_event is None:
+            cancel_event = kwargs.get("cancel_event") or self.cancel_event
+        if cancel_event is not None:
+            self.cancel_event = cancel_event
+        _batch_timeout = batch_timeout_seconds
+        if _batch_timeout is None:
+            _batch_timeout = kwargs.get("batch_timeout_seconds", kwargs.get("timeout_seconds"))
+        _batch_deadline = self._batch_deadline(
+            float(_batch_timeout) if _batch_timeout is not None else None
+        )
+        self._check_cancelled("scene", self._phase_model("scene"), _batch_deadline)
 
         contract: BlueprintRuntimeContract | None = None
         if isinstance(blueprint_contract, BlueprintRuntimeContract):
@@ -4518,6 +6081,8 @@ Return valid JSON in this exact structure:
             _idx for _idx, (_bs, _be) in enumerate(bounds, start=1) if _bs <= end_scene and start_scene <= _be
         )
 
+        from backend.app.domain.scene_beat_sheet import causal_chain_audit
+
         _all_beats = beats_from_payload(treatment)
         _beat_sheet_source = "llm_treatment" if _all_beats else "derived_scaffold"
         if not _all_beats:
@@ -4555,7 +6120,7 @@ Return valid JSON in this exact structure:
                     "refusing to generate scenes without the selected blueprint."
                 )
             if _db_block:
-                blueprint_block = f"\n[MASTER BLUEPRINT (ACTIVE DB)]\n{phase_blueprint_block(_manifest, phase='act')}\n"
+                blueprint_block = f"\n[MASTER BLUEPRINT (ACTIVE DB)]\n{phase_blueprint_block(_manifest, phase='act', act_number=_act_for(start_scene))}\n"
             _range_blocks = [
                 b for b in contract.retention_blocks
                 if b.enabled and (b.act_number in act_numbers or start_scene <= b.scene_anchor <= end_scene)
@@ -4627,11 +6192,13 @@ Return valid JSON in this exact structure:
         all_generated_scenes: list[dict[str, Any]] = []
         _chunk_diagnostics: list[dict[str, Any]] = []
         _chunk_summaries: list[str] = []
+        _scene_failures: dict[int, str] = {}
         recent_scenes_handover: list[dict[str, Any]] = []
 
         for chunk_idx, (c_start, c_end) in enumerate(chunks):
+            self._check_cancelled("scene", self._phase_model("scene"), _batch_deadline)
             chunk_act = _act_for(c_start)
-            chunk_duration = _determine_scene_duration(chunk_act, duration_mode)
+            chunk_duration = min(_determine_scene_duration(chunk_act, duration_mode), SCENE_DURATION_MAX_SECONDS)
             chunk_max_words = max_words
             if contract is not None and spoken_allowed:
                 chunk_max_words = max(4, int(round(chunk_duration * wps_max)))
@@ -4710,6 +6277,17 @@ Scenes in the cold-open range MUST serve as a high-velocity 30-second Cold Open 
             _ledger_render = render_continuity_ledger(
                 build_continuity_ledger(all_generated_scenes, treatment=treatment, beats=_range_beats)
             )
+            _story_state_block = build_rolling_story_state_block(
+                prior_beats=[b for b in _range_beats if b.scene_number < c_start],
+                prior_scenes=list(all_generated_scenes),
+                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+            )
+            _rel_block = build_relationship_block(
+                treatment.get("relationship_matrix") or [],
+                chunk_text=" ".join(
+                    f"{b.narrative_goal} {b.character_objective} {b.conflict}" for b in _chunk_beats
+                ),
+            )
             _locks_block = _build_state_lock_block(
                 prior_beats=[b for b in _all_beats if b.scene_number < c_start],
                 prior_scenes=list(all_generated_scenes),
@@ -4743,6 +6321,7 @@ Active Cast Ensemble & Act Continuity (preserve each speaker's Voice DNA cadence
 Scene beats for this chunk (follow each beat exactly):
 {_beat_lines}
 {_ledger_render}
+{_story_state_block}{_rel_block}
 {_locks_block}{act_retention_lines}{transition_contract_block}{dialogue_contract_block}{ledger_block}{anti_rep_block}
 PERSISTENT CONTEXT FROM PREVIOUS SCENES:
 {previous_scenes_tail}
@@ -4796,57 +6375,158 @@ Return valid JSON in this exact structure:
             ]
             scenes_dict: dict[int, dict[str, Any]] = {}
             missing_scenes = list(range(c_start, c_end + 1))
-            for attempt in range(2):
+            chunk_errors: dict[int, str] = {}
+            chunk_fallback_error = (
+                f"scene not returned in range chunk Scenes {c_start}-{c_end}"
+            )
+            self._genlog(
+                "screenwriter",
+                f"LLM call chunk Scene {c_start}–{c_end} (attempt 1/{CHUNK_SCENE_RETRY_MAX + 1})…",
+            )
+            for attempt in range(CHUNK_SCENE_RETRY_MAX + 1):
+                self._check_cancelled("scene", self._phase_model("scene"), _batch_deadline)
+                if attempt > 0:
+                    self._genlog(
+                        "screenwriter",
+                        f"Repair-retry LLM call chunk Scene {c_start}–{c_end} "
+                        f"(attempt {attempt + 1}/{CHUNK_SCENE_RETRY_MAX + 1})…",
+                        level="warn",
+                    )
                 try:
-                    chunk_res = await self._call_llm(messages, retry_on_parse_error=True, phase="scene")
+                    chunk_res = await self._call_llm(
+                        messages, retry_on_parse_error=True, phase="scene", _deadline=_batch_deadline
+                    )
+                except (asyncio.CancelledError, TimeoutError):
+                    raise
                 except Exception as exc:
-                    raise RuntimeError(
-                        f"Polya AI Screenwriter: Generation failed for scene range chunk (Scenes {c_start}-{c_end} of {total_scenes} total scenes) "
-                        f"due to LLM error: {exc}. Strict LLM Mode prevented mock data fallback."
-                    ) from exc
+                    # Bounded directed retry with backoff (same contract as
+                    # generate_act_scenes); exhausted failures become
+                    # per-scene records below, valid scenes are kept.
+                    chunk_fallback_error = f"LLM error: {exc}"
+                    logger.warning(
+                        "range chunk LLM error scenes=%d-%d attempt=%d/%d: %s",
+                        c_start, c_end, attempt + 1, CHUNK_SCENE_RETRY_MAX + 1, exc,
+                    )
+                    self._genlog(
+                        "screenwriter",
+                        f"LLM error chunk Scene {c_start}–{c_end} attempt {attempt + 1}: {exc}",
+                        level="warn",
+                    )
+                    missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
+                    if not missing_scenes or attempt >= CHUNK_SCENE_RETRY_MAX:
+                        break
+                    await self._interruptible_sleep(
+                        1.0 * (attempt + 1), _batch_deadline, "scene", self._phase_model("scene")
+                    )
+                    retry_prompt = prompt + (
+                        f"\n\nREPAIR RETRY (attempt {attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
+                        f"the previous LLM call failed with: {exc}. "
+                        f"Return valid JSON in the exact same structure as above, with a \"scenes\" list "
+                        f"containing ONLY the missing scene(s) {missing_scenes} "
+                        f"for Scene {c_start} to Scene {c_end} of {total_scenes} total scenes "
+                        f"(scene_number values must be exactly {missing_scenes}). "
+                        "Do not repeat scenes that were already returned."
+                    )
+                    messages = [messages[0], {"role": "user", "content": retry_prompt}]
+                    continue
                 if isinstance(chunk_res, dict) and isinstance(chunk_res.get("scenes"), list):
                     if chunk_res.get("act_summary"):
                         _cs = str(chunk_res["act_summary"]).strip()
                         if _cs and _cs not in _chunk_summaries:
                             _chunk_summaries.append(_cs)
-                    scenes_dict.update(
-                        _parse_chunk_scenes(
-                            chunk_res.get("scenes"),
-                            chunk_start=c_start,
-                            chunk_end=c_end,
-                            act_number=chunk_act,
-                            fallback_character=fallback_character,
-                        )
+                    _validated, _attempt_errors = _parse_chunk_scenes_validated(
+                        chunk_res.get("scenes"),
+                        chunk_start=c_start,
+                        chunk_end=c_end,
+                        act_number=chunk_act,
+                        fallback_character=fallback_character,
                     )
+                    _merge_valid_scenes(scenes_dict, _validated)
+                    for _num, _err in _attempt_errors.items():
+                        chunk_errors[_num] = _err
+                        logger.warning(
+                            "range chunk contract validation failed scene=%d chunk=%d-%d "
+                            "attempt=%d field_errors=%s",
+                            _num, c_start, c_end, attempt + 1, _err,
+                        )
+                    chunk_fallback_error = (
+                        f"scene not returned in range chunk Scenes {c_start}-{c_end}"
+                    )
+                elif isinstance(chunk_res, dict):
+                    chunk_fallback_error = "response missing 'scenes' list"
+                else:
+                    chunk_fallback_error = "response is not a JSON object"
                 missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
                 if not missing_scenes:
                     break
-                if attempt == 0:
-                    logger.warning(
-                        "range_chunk_repair_retry scenes=%d-%d missing=%s", c_start, c_end, missing_scenes,
-                    )
-                    retry_prompt = prompt + (
-                        f"\n\nREPAIR RETRY: the previous response was missing scene(s) {missing_scenes} "
-                        f"for Scene {c_start} to Scene {c_end} of {total_scenes} total scenes. "
-                        "Return valid JSON in the exact same structure as above, with a \"scenes\" list "
-                        f"containing ONLY the missing scene(s) {missing_scenes}. "
-                        f"scene_number values must be exactly {missing_scenes}. "
-                        "Do not repeat scenes that were already returned."
-                    )
-                    messages = [messages[0], {"role": "user", "content": retry_prompt}]
-            if missing_scenes:
-                raise RuntimeError(
-                    f"Polya AI Screenwriter: scene range chunk (Scenes {c_start}-{c_end} of {total_scenes} total scenes) "
-                    f"returned {len(scenes_dict)} of {c_end - c_start + 1} scenes after repair retry (missing {missing_scenes}). "
-                    "Strict LLM Mode blocked incomplete output. Please retry this range."
+                if attempt >= CHUNK_SCENE_RETRY_MAX:
+                    break
+                _feedback_lines = "\n".join(
+                    f"- scene {_num}: {chunk_errors.get(_num, chunk_fallback_error)}"
+                    for _num in missing_scenes
                 )
-            chunk_scenes_output = [scenes_dict[num] for num in range(c_start, c_end + 1)]
+                _field_errors = {
+                    _num: chunk_errors.get(_num, chunk_fallback_error)
+                    for _num in missing_scenes
+                }
+                logger.warning(
+                    "range_chunk_repair_retry scenes=%d-%d missing=%s field_errors=%s",
+                    c_start, c_end, missing_scenes, _field_errors,
+                )
+                self._genlog(
+                    "validation",
+                    f"Validasi kontrak gagal chunk Scene {c_start}–{c_end}: "
+                    + "; ".join(
+                        f"Scene {_num}: {_err}" for _num, _err in _field_errors.items()
+                    )
+                    + f" — repair-retry attempt {attempt + 1}",
+                    level="warn",
+                )
+                retry_prompt = prompt + (
+                    f"\n\nREPAIR RETRY (attempt {attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
+                    "VALIDATION FAILED — fix every item:\n"
+                    f"{_feedback_lines}\n"
+                    f"Return valid JSON in the exact same structure as above, with a \"scenes\" list "
+                    f"containing ONLY the missing scene(s) {missing_scenes} "
+                    f"for Scene {c_start} to Scene {c_end} of {total_scenes} total scenes. "
+                    f"scene_number values must be exactly {missing_scenes}. "
+                    "Each scene needs a non-empty slugline, narrative_goal, and dialogue/dialogue_lines. "
+                    "Do not repeat scenes that were already returned."
+                )
+                messages = [messages[0], {"role": "user", "content": retry_prompt}]
+            if missing_scenes:
+                # Partial chunk: valid scenes are kept and returned for
+                # persistence; failed scenes carry specific errors and can
+                # be retried alone via a single-scene generate-range call.
+                # Strict mode still forbids mock data for failed scenes.
+                for _record in _scene_failure_records(missing_scenes, chunk_errors, chunk_fallback_error):
+                    _scene_failures[int(_record["scene_number"])] = str(_record["error"])
+                logger.error(
+                    "range chunk partial scenes=%d-%d kept=%s failed=%s",
+                    c_start, c_end, sorted(scenes_dict), missing_scenes,
+                )
+            if missing_scenes:
+                self._genlog(
+                    "validation",
+                    f"Chunk Scene {c_start}–{c_end} sebagian: lolos {sorted(scenes_dict)}, "
+                    f"gagal {missing_scenes}",
+                    level="warn",
+                )
+            else:
+                self._genlog(
+                    "validation",
+                    f"Chunk Scene {c_start}–{c_end} lolos validasi kontrak "
+                    f"({len(scenes_dict)} scene)",
+                    level="success",
+                )
+            chunk_scenes_output = [scenes_dict[num] for num in sorted(scenes_dict)]
             for _sc in chunk_scenes_output:
                 _num = int(_sc.get("scene_number") or 0)
                 _sc["act_number"] = _act_for(_num)
                 _beat = _beats_by_number.get(_num)
                 if _beat is not None:
                     _sc["scene_beat"] = _beat.model_dump(mode="json")
+                    _sc["micro_beat"] = str(_beat.micro_beat or _beat.transition_to_next_scene or "")
             _chunk_diagnostics.append(self._prompt_diagnostics("scene", prompt, contract, retry_count=chunk_idx))
             all_generated_scenes.extend(chunk_scenes_output)
             recent_scenes_handover = list(chunk_scenes_output)
@@ -4869,9 +6549,22 @@ Return valid JSON in this exact structure:
             "act_numbers": act_numbers,
             "act_summary": act_summary,
             "used_fallback": False,
+            "partial": bool(_scene_failures),
+            "complete": not _scene_failures,
+            "scene_failures": [
+                {"scene_number": n, "error": _scene_failures[n]}
+                for n in sorted(_scene_failures)
+            ],
+            "failed_scenes": sorted(_scene_failures),
             "beat_sheet_source": _beat_sheet_source,
             "scene_beat_sheet": [b.model_dump(mode="json") for b in _range_beats],
             "prompt_diagnostics": _chunk_diagnostics,
+            "token_ledger": list(self.token_ledger),
+            "causal_chain_audit": causal_chain_audit(
+                _all_beats,
+                act_bounds=bounds,
+                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
+            ),
             "model_provenance": dict(self.last_call_provenance),
             "diagnostics": {
                 "chunks": [{"start_scene": s, "end_scene": e} for s, e in chunks],
@@ -4879,6 +6572,11 @@ Return valid JSON in this exact structure:
                 "model_provenance": dict(self.last_call_provenance),
                 "beat_sheet_source": _beat_sheet_source,
                 "act_numbers": act_numbers,
+                "partial": bool(_scene_failures),
+                "scene_failures": [
+                    {"scene_number": n, "error": _scene_failures[n]}
+                    for n in sorted(_scene_failures)
+                ],
             },
         }
 

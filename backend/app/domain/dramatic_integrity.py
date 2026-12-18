@@ -21,7 +21,7 @@ from typing import Any
 from backend.app.domain.master_screenwriter_blueprint import (
     validate_payoff_window,
 )
-from backend.app.domain.scene_beat_sheet import SceneBeat
+from backend.app.domain.scene_beat_sheet import SceneBeat, validate_causal_chain
 
 _WORD_RE = re.compile(r"[a-z0-9']+")
 _SLUG_RE = re.compile(r"^\s*(INT\.|EXT\.)\s+.+\s*-\s*.+$", re.IGNORECASE)
@@ -116,17 +116,92 @@ def _check_repetition(scenes: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def _check_dialogue_similarity(scenes: list[dict[str, Any]]) -> dict[str, Any]:
+_ON_THE_NOSE_PATTERNS = (
+    "the map is", "truth is", "the truth is", "this is about", "the lesson is",
+    "we must learn", "in the end, we", "free will", "true north",
+)
+
+
+def detect_on_the_nose_lines(
+    scenes: list[dict[str, Any]],
+    *,
+    thesis_words: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Dialogue lines that recite theme instead of dramatizing it (warning-grade)."""
+    words = [str(w).lower() for w in (thesis_words or []) if str(w).strip()]
+    hits: list[dict[str, Any]] = []
+    for sc in scenes:
+        number = int(sc.get("scene_number") or 0)
+        texts: list[str] = []
+        if str(sc.get("dialogue") or "").strip():
+            texts.append(str(sc["dialogue"]))
+        for item in sc.get("dialogue_lines") or []:
+            if isinstance(item, dict) and str(item.get("line") or "").strip():
+                texts.append(str(item["line"]))
+        for text in texts:
+            low = text.lower()
+            if any(p in low for p in _ON_THE_NOSE_PATTERNS):
+                hits.append({"scene": number, "line": text[:140], "reason": "theme recitation"})
+            elif words and sum(1 for w in words if w in low) >= 3 and len(_words(text)) <= 22:
+                hits.append({"scene": number, "line": text[:140], "reason": "thesis keyword cluster"})
+    return hits[:25]
+
+
+def _voice_distinctness(scenes: list[dict[str, Any]]) -> dict[str, Any]:
+    """Per-speaker average line length spread; homogenized voices flag warn."""
+    lengths: dict[str, list[int]] = {}
+    for sc in scenes:
+        for item in sc.get("dialogue_lines") or []:
+            if isinstance(item, dict):
+                speaker = str(item.get("speaker") or "").strip()
+                line = str(item.get("line") or "")
+                if speaker and line.strip():
+                    lengths.setdefault(speaker, []).append(len(_words(line)))
+        if not (sc.get("dialogue_lines") or []) and str(sc.get("dialogue") or "").strip():
+            speaker = str(sc.get("speaking_character") or "").strip()
+            if speaker:
+                lengths.setdefault(speaker, []).append(len(_words(str(sc["dialogue"]))))
+    averages = {k: round(sum(v) / len(v), 2) for k, v in lengths.items() if v}
+    homogenized = False
+    if len(averages) >= 3:
+        lo, hi = min(averages.values()), max(averages.values())
+        homogenized = lo > 0 and (hi / lo) < 1.15
+    return {"speaker_average_words": averages, "homogenized": homogenized}
+
+
+def _check_dialogue_similarity(
+    scenes: list[dict[str, Any]],
+    *,
+    treatment: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     found = detect_repetitions(scenes)
     dupes = found["exact_dialogue_duplicates"]
     violations = [
         f"identical dialogue in scenes {d['scenes'][0]} and {d['scenes'][1]}" for d in dupes[:15]
     ]
+    thesis_src = " ".join(
+        str((treatment or {}).get(k) or "") for k in ("theme", "want_vs_need")
+    )
+    thesis_words = [w for w in _words(thesis_src) if len(w) >= 5]
+    on_the_nose = detect_on_the_nose_lines(scenes, thesis_words=thesis_words)
+    for hit in on_the_nose[:5]:
+        violations.append(
+            f"scene {hit['scene']} dialogue recites theme ({hit['reason']}): '{hit['line']}'"
+        )
+    voice = _voice_distinctness(scenes)
+    if voice["homogenized"]:
+        violations.append(
+            "speaker voices homogenized: average line lengths within 15% across "
+            f"{len(voice['speaker_average_words'])} speakers {voice['speaker_average_words']}"
+        )
+    penalty = 12 * len(dupes) + 3 * len(on_the_nose) + (5 if voice["homogenized"] else 0)
     return {
-        "status": "pass" if not dupes else "warn",
-        "score": max(0, 100 - 12 * len(dupes)),
+        "status": "pass" if penalty == 0 else "warn",
+        "score": max(0, 100 - penalty),
         "violations": violations,
         "duplicate_count": len(dupes),
+        "on_the_nose": on_the_nose,
+        "voice_distinctness": voice,
     }
 
 
@@ -136,7 +211,15 @@ def _check_setup_payoff(
 ) -> dict[str, Any]:
     ledger = [e for e in ((treatment or {}).get("plant_and_payoff_map") or []) if isinstance(e, dict)]
     if not ledger:
-        return {"status": "pass", "score": 100, "violations": [], "unresolved": [], "detail": []}
+        # Fail-open closure: an absent ledger means payoff closure is
+        # unscored, never a free 100.
+        return {
+            "status": "skipped",
+            "score": None,
+            "violations": ["no plant_and_payoff_map supplied; payoff closure unscored"],
+            "unresolved": [],
+            "detail": [],
+        }
     def _scene_text(s: dict[str, Any]) -> str:
         parts = [str(s.get("narrative_goal") or ""), str(s.get("dialogue") or ""), str(s.get("slugline") or "")]
         _lines = s.get("dialogue_lines") or []
@@ -288,10 +371,12 @@ def evaluate_dramatic_integrity(
             ],
         }
     else:
+        # Fail-open closure: without a cast register, speaker consistency
+        # cannot be scored — unscored, never a free pass.
         checks["character_consistency"] = {
-            "status": "pass" if all(str(s.get("speaking_character") or "").strip() for s in scene_list if str(s.get("dialogue") or "").strip()) else "warn",
-            "score": 100 if scene_list else 0,
-            "violations": [],
+            "status": "skipped",
+            "score": None,
+            "violations": ["no cast register supplied; character consistency unscored"],
         }
     checks["dramatic_conflict"] = (
         {"status": "skipped", "score": None, "violations": ["no beat sheet supplied; conflict unscored"]}
@@ -339,9 +424,34 @@ def evaluate_dramatic_integrity(
         }
     )
     checks["setup_payoff"] = _check_setup_payoff(scene_list, treatment)
-    checks["dialogue_similarity"] = _check_dialogue_similarity(scene_list)
+    checks["dialogue_similarity"] = _check_dialogue_similarity(scene_list, treatment=treatment)
     checks["narrative_continuity"] = _check_continuity(scene_list)
     checks["act_structure"] = _check_act_structure(scene_list, treatment)
+    # Causal chain (v2): strict on boundary/turning/payoff beats.
+    if not beats:
+        checks["causal_chain"] = {
+            "status": "skipped",
+            "score": None,
+            "violations": ["no beat sheet supplied; causal chain unscored"],
+        }
+    else:
+        _bounds: list[tuple[int, int]] = []
+        for _a in (treatment or {}).get("acts") or []:
+            if isinstance(_a, dict):
+                try:
+                    _bounds.append((int(_a.get("start_scene") or 0), int(_a.get("end_scene") or 0)))
+                except (TypeError, ValueError):
+                    continue
+        _ledger_entries = [e for e in ((treatment or {}).get("plant_and_payoff_map") or []) if isinstance(e, dict)]
+        _chain_errors = validate_causal_chain(
+            beats, act_bounds=[b for b in _bounds if b[0] >= 1] or None, ledger=_ledger_entries or None
+        )
+        checks["causal_chain"] = {
+            "status": "pass" if not _chain_errors else "warn",
+            "score": max(0, 100 - 10 * len(_chain_errors)),
+            "violations": _chain_errors[:15],
+            "error_count": len(_chain_errors),
+        }
 
     scored = [c["score"] for c in checks.values() if isinstance(c.get("score"), (int, float))]
     overall = round(sum(scored) / len(scored)) if scored else 0
@@ -413,8 +523,33 @@ def evaluate_screenplay_completeness(
             )
     beat_numbers = {b.scene_number for b in beats} if beats else set()
     missing_beats = [n for n in present_numbers if beats and n not in beat_numbers]
+    # Fail-open closure: when a beat sheet IS supplied (every production
+    # caller post-Phase-2 does), generated scenes without beats block
+    # COMPLETE. Legacy beats=None callers keep the pre-existing contract
+    # (completeness judged without a beat sheet) for compatibility.
+    beats_supplied = beats is not None
     gaps = [i for i in range(1, (present_numbers[-1] + 1) if present_numbers else 1) if i not in set(present_numbers)]
-    complete = bool(total) and not missing_scenes and not missing_acts and not payoff_violations and not gaps
+    # Payoff EXECUTION (Phase 0): listed plants whose payoff window passed
+    # without a payoff in the generated scenes block completion.
+    payoff_execution_violations: list[str] = []
+    if scene_list and (treatment or {}).get("plant_and_payoff_map"):
+        _payoff_check = _check_setup_payoff(scene_list, treatment)
+        for _entry in _payoff_check.get("unresolved") or []:
+            _reason = str(_entry.get("reason") or "")
+            if _reason == "payoff_scene_out_of_range":
+                continue  # already covered by payoff_violations above
+            payoff_execution_violations.append(
+                f"plant payoff not executed in window: {_entry}"
+            )
+    complete = (
+        bool(total)
+        and not missing_scenes
+        and not missing_acts
+        and not payoff_violations
+        and not payoff_execution_violations
+        and not missing_beats
+        and not gaps
+    )
     return {
         "complete": complete,
         "status": "COMPLETE" if complete else "PARTIAL_DRAFT",
@@ -425,7 +560,9 @@ def evaluate_screenplay_completeness(
         "missing_scenes_count": len(missing_scenes),
         "numbering_gaps": gaps[:50],
         "payoff_violations": payoff_violations,
+        "payoff_execution_violations": payoff_execution_violations[:20],
         "missing_beats": missing_beats[:50],
+        "beats_supplied": beats_supplied,
         "final_act_present": (max(required_acts) in present_acts) if required_acts else False,
         "score_cap": 100 if complete else 59,
     }
@@ -460,6 +597,33 @@ def build_continuity_ledger(
             plants.setdefault(str(phrase), []).append(number)
     beats_by_number = {b.scene_number: b for b in beats} if beats else {}
     integrity = _check_setup_payoff(scene_list, treatment)
+    # Always-on plant registry (Phase 0): every ledger entry with canonical
+    # phrase, target, and live status so chunk prompts never window-gate a
+    # plant out of existence.
+    _last = max([int(s.get("scene_number") or 0) for s in scene_list], default=0)
+    _by_plant: dict[str, dict[str, Any]] = {}
+    for _detail in integrity.get("detail") or []:
+        if isinstance(_detail, dict):
+            _by_plant[str(_detail.get("plant") or "")] = _detail
+    plant_registry: list[dict[str, Any]] = []
+    for _entry in [e for e in ((treatment or {}).get("plant_and_payoff_map") or []) if isinstance(e, dict)]:
+        _plant_txt = str(_entry.get("plant") or "")
+        try:
+            _target = int(_entry.get("payoff_scene") or 0)
+        except (TypeError, ValueError):
+            _target = 0
+        _detail = _by_plant.get(_plant_txt) or {}
+        if _target and _target <= _last and _detail.get("status") == "PASS":
+            _status = "paid"
+        elif _target and _target < _last:
+            _status = "overdue"
+        elif _target and _last >= _target - 1:
+            _status = "in_window"
+        else:
+            _status = "planted"
+        plant_registry.append(
+            {"plant": _plant_txt, "payoff": str(_entry.get("payoff") or ""), "payoff_scene": _target, "status": _status}
+        )
     return {
         "scenes_generated": len(scene_list),
         "last_scene": max([int(s.get("scene_number") or 0) for s in scene_list], default=0),
@@ -475,12 +639,18 @@ def build_continuity_ledger(
             b.scene_number: b.emotional_state_after for b in (beats or []) if b.emotional_state_after
         },
         "unresolved_payoffs": integrity.get("unresolved") or [],
+        "plant_registry": plant_registry,
         "beats_available": sorted(beats_by_number),
     }
 
 
-def render_continuity_ledger(ledger: dict[str, Any], *, max_chars: int = 1800) -> str:
-    """Compact ledger rendering for chunk prompts (most recent state last)."""
+def render_continuity_ledger(ledger: dict[str, Any], *, max_chars: int = 4000) -> str:
+    """Compact ledger rendering for chunk prompts (most recent state last).
+
+    Phase 0: renders ALL registered plants with status (was first-6 only),
+    the last 8 decisions (was 4), and emotional_after state (computed but
+    previously never rendered). Budget raised 1800 -> 4000 chars.
+    """
     if not ledger or not ledger.get("scenes_generated"):
         return ""
     lines = ["[CONTINUITY LEDGER — ESTABLISHED STATE, DO NOT CONTRADICT]"]
@@ -488,14 +658,29 @@ def render_continuity_ledger(ledger: dict[str, Any], *, max_chars: int = 1800) -
     chars = ledger.get("characters_last_seen") or {}
     if chars:
         lines.append("Characters last seen: " + ", ".join(f"{k} (Sc{v})" for k, v in list(chars.items())[-8:]))
+    registry = ledger.get("plant_registry") or []
+    if registry:
+        lines.append(
+            "Plant registry (canonical — use verbatim, never respawn variants): "
+            + "; ".join(
+                f"'{e.get('plant')}' target Sc{e.get('payoff_scene')} [{e.get('status')}]"
+                for e in registry[:12] if isinstance(e, dict)
+            )
+        )
     plants = ledger.get("plants_referenced") or {}
     if plants:
-        lines.append("Plants referenced: " + "; ".join(f"'{k}' in Scenes {v[:4]}" for k, v in list(plants.items())[:6]))
+        lines.append("Plants referenced: " + "; ".join(f"'{k}' in Scenes {v[:6]}" for k, v in list(plants.items())[:12]))
     decisions = ledger.get("decisions") or []
     if decisions:
-        lines.append("Decisions made: " + "; ".join(f"Sc{d['scene']}: {str(d['decision'])[:80]}" for d in decisions[-4:]))
+        lines.append("Decisions made: " + "; ".join(f"Sc{d['scene']}: {str(d['decision'])[:80]}" for d in decisions[-8:]))
+    emotional_after = ledger.get("emotional_after") or {}
+    if emotional_after:
+        _items = sorted(emotional_after.items(), key=lambda kv: int(kv[0]))[-6:]
+        lines.append("Emotional state after recent scenes: " + "; ".join(f"Sc{k}: {v}" for k, v in _items))
     unresolved = ledger.get("unresolved_payoffs") or []
     if unresolved:
         lines.append(f"Unresolved payoffs pending: {len(unresolved)} (see ledger lock below)")
+        for _entry in unresolved[:4]:
+            lines.append(f"  - unresolved: {str(_entry)[:160]}")
     text = "\n".join(lines)
     return text[:max_chars]

@@ -54,8 +54,12 @@ def test_shot_create_persists_time_segments_with_camera_lock(client: TestClient,
     )
     assert resp.status_code == 201, resp.text
     data = resp.json()["data"]
+    # Strict <10s: a 10.0s request clamps to 9.0s and its authored segments
+    # are rescaled proportionally (0-3, 3-10 -> 0-2.7, 2.7-9.0) instead of
+    # rejecting the shot for ending past the clamped duration.
+    assert data["duration_seconds"] == 9.0
     segs = data["time_segments"]
-    assert [(s["start_sec"], s["end_sec"]) for s in segs] == [(0.0, 3.0), (3.0, 10.0)]
+    assert [(s["start_sec"], s["end_sec"]) for s in segs] == [(0.0, 2.7), (2.7, 9.0)]
     # Standard shot: angle/lens override stripped, motion/speed kept.
     assert segs[0].get("camera_code") is None
     assert segs[0].get("lens_code") is None

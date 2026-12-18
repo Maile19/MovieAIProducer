@@ -351,7 +351,7 @@ class PolyaDirectorBlueprintEngine:
             return await self._llm_caller(messages, True)
         from backend.app.domain.screenwriter import PolyaScreenwriterEngine
         engine = PolyaScreenwriterEngine()
-        return await engine._call_llm(messages, retry_on_parse_error=True)
+        return await engine._call_llm(messages, retry_on_parse_error=True, phase="director")
 
     @staticmethod
     def _expected_shots_for_scene(

@@ -1217,7 +1217,7 @@ def compile_and_enqueue_batch_target_sync(
         aspect_ratio=eff_aspect,
         genre=proj_genre,
         act_number=int(scene_row["act_number"] or 1),
-        duration_seconds=float(active_shot["duration_seconds"]) if active_shot else float(scene_row["duration_target"] or 10.0),
+        duration_seconds=float(active_shot["duration_seconds"]) if active_shot else float(scene_row["duration_target"] or 9.0),
     )
 
     is_first = (

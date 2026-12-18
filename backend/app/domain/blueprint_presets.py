@@ -4,6 +4,7 @@ blueprint content has been removed."""
 
 from __future__ import annotations
 
+import re
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -489,13 +490,200 @@ def _master_blueprint_raw(
 _neutral_blueprint_raw = _master_blueprint_raw
 
 
+# --- Phase 2 drama-derived sizing (Q1) ------------------------------------
+# Scene count derives from story material, not a quota: base load per
+# structure plus deterministic complexity signals from premise/genre.
+# Fewer, denser scenes fund richer schemas (Q2). Explicit totals passed by
+# callers are honored unchanged; derivation applies only on the
+# total_scenes=None path.
+
+_DRAMA_BASE_SCENES = {3: 44, 4: 60, 5: 76}
+_COMPLEXITY_MARKERS = (
+    "kingdom", "empire", "war", "battle", "family", "dynasty", "romance",
+    "mystery", "conspiracy", "ensemble", "generations", "rival", "faction",
+    "court", "guild", "prophecy", "journey", "quest", "revenge", "betrayal",
+)
+
+
+def derive_drama_scene_count(
+    premise: str = "",
+    genre_tone: str = "",
+    structure_type: str = "4_act",
+    *,
+    requested_max: int | None = None,
+) -> int:
+    """Deterministic story-driven scene count, clamped to [32, 120].
+
+    Signals: structure base, premise length (longer premises usually carry
+    more subplots), complexity markers, and epic-scale genre. When
+    ``requested_max`` is given the derived count never exceeds it.
+    """
+    st = str(structure_type or "4_act").lower()
+    num_acts = 3 if st.startswith("3") else 5 if st.startswith("5") else 4
+    count = _DRAMA_BASE_SCENES.get(num_acts, 60)
+    text = f"{premise or ''} {genre_tone or ''}".lower()
+    words = len(text.split())
+    count += min(12, words // 40)
+    count += 4 * sum(1 for m in _COMPLEXITY_MARKERS if m in text)
+    if any(m in text for m in ("epic", "war", "kingdom", "empire", "dragon", "invasion")):
+        count += 10
+    count = max(32, min(120, count))
+    if requested_max is not None and requested_max >= 1:
+        count = min(count, int(requested_max))
+    return max(num_acts * 4, count)
+
+
+def drama_act_ratios(num_acts: int) -> list[float]:
+    """Floating act ratios for drama-derived sizing (Act 2 carries the load)."""
+    if num_acts == 3:
+        return [0.25, 0.50, 0.25]
+    if num_acts == 5:
+        return [0.18, 0.24, 0.24, 0.20, 0.14]
+    return [0.22, 0.34, 0.24, 0.20]
+
+
+def assert_retention_anchors_in_windows(
+    blocks: list[Any],
+    bounds: list[tuple[int, int]],
+) -> None:
+    """Fail loud when a retention anchor lands outside its labeled act window."""
+    for block in blocks:
+        act_no = int(getattr(block, "act_number", 0) or 0)
+        anchor = int(getattr(block, "scene_anchor", 0) or 0)
+        if act_no < 1 or act_no > len(bounds):
+            continue
+        start, end = bounds[act_no - 1]
+        if not (start <= anchor <= end):
+            raise ValueError(
+                f"retention block {getattr(block, 'block_id', '?')} anchor {anchor} "
+                f"outside Act {act_no} window {start}-{end}"
+            )
+
+
+# --- Premise <-> cast reconciliation (Q6) ----------------------------------
+_PREMISE_NAME_STOPWORDS = {
+    "i", "a", "an", "the", "act", "scene", "when", "after", "before", "his",
+    "her", "he", "she", "it", "this", "that", "in", "on", "at", "to", "and",
+    "but", "or", "one", "two", "first", "second", "third",
+}
+_NAME_CANDIDATE_RE = re.compile(r"\b([A-Z][a-z]+(?: [A-Z][a-z]+)?)\b")
+
+
+_NAME_VERB_FOLLOWERS = {
+    "journeys", "travels", "goes", "walks", "runs", "fights", "must",
+    "discovers", "finds", "seeks", "hunts", "leads", "joins", "returns",
+    "arrives", "escapes", "confronts", "meets", "faces", "decides",
+}
+
+
+def _subject_name_candidates(text: str) -> list[str]:
+    """Name candidates acting as grammatical subjects (followed by a verb
+    or possessive). Only these can BLOCK treatment under Q6 — bare
+    capitalized words (titles, places, mid-sentence mentions) are reported
+    but never blocking."""
+    src = str(text or "")
+    seen: list[str] = []
+    for match in _NAME_CANDIDATE_RE.finditer(src):
+        cand = match.group(1).strip()
+        tokens = [t for t in cand.split() if t.lower() not in _PREMISE_NAME_STOPWORDS]
+        if not tokens:
+            continue
+        following = src[match.end():].strip().split()
+        next_word = following[0].strip(",.;:").lower() if following else ""
+        if next_word in _NAME_VERB_FOLLOWERS or src[match.end():].startswith("'s"):
+            name = " ".join(tokens)
+            if name not in seen:
+                seen.append(name)
+    return seen
+
+
+def _name_candidates(text: str) -> list[str]:
+    """Person-name candidates: mid-sentence capitalized spans, plus
+    sentence-initial spans followed by a verb (subjects). Sentence-initial
+    adjectives/nouns ("Loyal to…", "North…") are skipped, as are place-only
+    spans unless they act as subjects — this keeps reconciliation about
+    people, not geography."""
+    src = str(text or "")
+    seen: list[str] = []
+    for match in _NAME_CANDIDATE_RE.finditer(src):
+        cand = match.group(1).strip()
+        tokens = [t for t in cand.split() if t.lower() not in _PREMISE_NAME_STOPWORDS]
+        if not tokens:
+            continue
+        name = " ".join(tokens)
+        before = src[:match.start()].rstrip()
+        sentence_initial = (not before) or before[-1] in ".!?"
+        if sentence_initial:
+            following = src[match.end():].strip().split()
+            next_word = following[0].strip(",.;:").lower() if following else ""
+            if next_word not in _NAME_VERB_FOLLOWERS and not src[match.end():].startswith("'s"):
+                continue
+        if name not in seen:
+            seen.append(name)
+    return seen
+
+
+def reconcile_premise_cast(
+    premise: str,
+    cast_names: list[str] | None,
+    cast_summaries: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic premise-name <-> cast reconciliation (Q6).
+
+    The premise is authoritative for core identity. Returns premise names,
+    those missing from the cast, ghost names (mentioned in cast summaries
+    but in neither cast nor premise), and whether full cast regeneration
+    needs a human gate (``requires_human_review``) instead of running
+    automatically. An empty cast yields ``cast_supplied=False`` and no
+    blocking verdict (generation may still create the cast).
+    """
+    cast = [str(n).strip() for n in (cast_names or []) if str(n or "").strip()]
+    cast_tokens: set[str] = set()
+    for name in cast:
+        cast_tokens.update(t.lower() for t in name.split())
+    premise_names = _name_candidates(premise)
+    missing = [
+        n for n in premise_names
+        if not any(t.lower() in cast_tokens for t in n.split())
+    ]
+    ghosts: list[str] = []
+    for summary in (cast_summaries or {}).values():
+        for cand in _name_candidates(summary):
+            if cand in cast or cand in premise_names:
+                continue
+            if any(t.lower() in cast_tokens for t in cand.split()):
+                continue
+            if cand not in ghosts:
+                ghosts.append(cand)
+    supplied = bool(cast)
+    subject_names = _subject_name_candidates(premise)
+    return {
+        "cast_supplied": supplied,
+        "premise_names": premise_names,
+        "subject_names": subject_names,
+        "premise_protagonist": subject_names[0] if subject_names else "",
+        "missing_from_cast": missing if supplied else [],
+        "ghost_names": ghosts if supplied else [],
+        "requires_human_review": bool(
+            supplied
+            and (
+                any(n in missing for n in subject_names)
+                or ghosts
+            )
+        ),
+    }
+
+
 
 def resolve_blueprint_contract(
     preset_id: str | None = None,
-    total_scenes: int = 50,
+    total_scenes: int | None = 50,
     user_overrides: dict[str, Any] | BlueprintUserOverrides | None = None,
     project_style_code: str | None = None,
     db_blueprint: dict[str, Any] | None = None,
+    premise: str = "",
+    genre_tone: str = "",
+    structure_type: str = "4_act",
 ) -> BlueprintRuntimeContract:
     """STEP 2 resolver: the Master Screenwriter Blueprint is canonical.
 
@@ -516,6 +704,13 @@ def resolve_blueprint_contract(
             "(db_blueprint payload); the static blueprint has been removed."
         )
 
+    # Phase 2 (Q1): total_scenes=None derives the count from story material
+    # with floating act ratios; any explicit total keeps legacy behavior.
+    _drama_derived = total_scenes is None
+    if _drama_derived:
+        total_scenes = derive_drama_scene_count(
+            premise=premise, genre_tone=genre_tone, structure_type=structure_type
+        )
     raw = _master_blueprint_raw(total_scenes, project_style_code, db_blueprint=db_blueprint)
     safe_total = max(4, min(500, int(total_scenes or 50)))
     overrides = (
@@ -524,6 +719,11 @@ def resolve_blueprint_contract(
         else BlueprintUserOverrides(**(user_overrides or {}))
     )
     ratios = [float(spec[2]) for spec in raw["act_specs"]]
+    # Floating drama ratios replace equal quarters only on the derived
+    # path; contract_raw act_specs ratios still win when customized
+    # (detected by any non-equal ratio already present).
+    if _drama_derived and len(set(ratios)) == 1 and len(ratios) == len(drama_act_ratios(len(ratios))):
+        ratios = drama_act_ratios(len(ratios))
     bounds = compute_scaled_act_bounds(safe_total, ratios)
     act_items: list[FreytagActDistributionItem] = []
     for idx, (act_num, stage_name, ratio, dur_sec, mandate) in enumerate(raw["act_specs"]):
@@ -564,6 +764,10 @@ def resolve_blueprint_contract(
     retention_list.sort(key=lambda b: b.order_index)
     for idx, blk in enumerate(retention_list):
         blk.order_index = idx
+    if not overrides.retention_blocks:
+        # Phase 0 re-anchor guard: default skeleton anchors must sit inside
+        # their labeled act windows at the resolved total (fail loud).
+        assert_retention_anchors_in_windows(retention_list, bounds)
     tr_dict = dict(raw["transition_rules"])
     if overrides.transition_rules_override:
         for k, v in overrides.transition_rules_override.items():

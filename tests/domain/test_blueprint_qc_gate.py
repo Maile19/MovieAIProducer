@@ -359,7 +359,9 @@ def test_generate_act_scenes_retries_malformed_chunk():
     assert len(calls) == 2
 
 
-def test_generate_act_scenes_chunk_retry_exhausted_blocks():
+def test_generate_act_scenes_chunk_retry_exhausted_partial():
+    # New partial contract: valid scenes 1-2 are kept, scene 3 is recorded
+    # as a per-scene failure instead of raising and discarding the act.
     engine = PolyaScreenwriterEngine()
     calls = []
 
@@ -367,10 +369,8 @@ def test_generate_act_scenes_chunk_retry_exhausted_blocks():
         calls.append(messages)
         return _chunk_payload([1, 2])
 
-    with patch.object(engine, "_call_llm", side_effect=fake_call_llm), pytest.raises(
-        RuntimeError, match="omitted scene numbers"
-    ):
-        asyncio.run(
+    with patch.object(engine, "_call_llm", side_effect=fake_call_llm):
+        result = asyncio.run(
             engine.generate_act_scenes(
                 act_number=1,
                 total_scenes=12,
@@ -378,6 +378,10 @@ def test_generate_act_scenes_chunk_retry_exhausted_blocks():
                 blueprint_contract=_contract(),
             )
         )
+    assert [s["scene_number"] for s in result["scenes"]] == [1, 2]
+    assert result["partial"] is True
+    assert result["failed_scenes"] == [3]
+    assert result["scene_failures"][0]["error"]
     # Initial attempt plus at most two regenerations of the failed chunk.
     assert len(calls) == 3
 

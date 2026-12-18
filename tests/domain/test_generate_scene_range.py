@@ -221,19 +221,84 @@ def test_generate_scene_range_repair_retry_recovers_missing_scene():
     assert "REPAIR RETRY" in repair_prompt and "13" in repair_prompt
 
 
-def test_generate_scene_range_raises_after_failed_repair():
+def test_generate_scene_range_partial_after_failed_repair():
+    # New partial contract: scene 11 (valid) is kept, 12/13 are recorded as
+    # per-scene failures with specific errors instead of raising and losing
+    # the whole range. Bounded: initial + CHUNK_SCENE_RETRY_MAX retries.
     engine = PolyaScreenwriterEngine()
     incomplete = {"act_summary": "partial", "scenes": [_scene_payload(11)]}
     mock = AsyncMock(return_value=incomplete)
     with patch.object(engine, "_call_llm", new=mock):
-        with pytest.raises(RuntimeError, match="after repair retry"):
-            asyncio.run(
-                engine.generate_scene_range(
-                    11, 13, 50, treatment=_treatment_with_beats(50),
-                    characters=[{"name": "Hero", "role": "Lead"}],
-                )
+        result = asyncio.run(
+            engine.generate_scene_range(
+                11, 13, 50, treatment=_treatment_with_beats(50),
+                characters=[{"name": "Hero", "role": "Lead"}],
             )
-    assert mock.call_count == 2
+        )
+    assert [s["scene_number"] for s in result["scenes"]] == [11]
+    assert result["partial"] is True
+    assert result["complete"] is False
+    assert result["failed_scenes"] == [12, 13]
+    failures = {f["scene_number"]: f["error"] for f in result["scene_failures"]}
+    assert "not returned" in failures[12] and "not returned" in failures[13]
+    assert mock.call_count == 3
+    # Directed retry prompt carries the specific missing-scene reason.
+    retry_prompt = mock.call_args_list[1][0][0][1]["content"]
+    assert "VALIDATION FAILED" in retry_prompt
+    assert "scene 12" in retry_prompt and "scene 13" in retry_prompt
+
+
+def test_generate_scene_range_invalid_retry_does_not_overwrite_valid_scene():
+    engine = PolyaScreenwriterEngine()
+    good11 = _scene_payload(11)
+    bad12 = _scene_payload(12)
+    bad12["dialogue"] = ""
+    bad12["dialogue_lines"] = []
+    bad11 = _scene_payload(11)
+    bad11["slugline"] = ""
+    good12 = _scene_payload(12)
+    mock = AsyncMock(side_effect=[
+        {"act_summary": "first", "scenes": [good11, bad12]},
+        {"act_summary": "retry", "scenes": [bad11, good12]},
+    ])
+    with patch.object(engine, "_call_llm", new=mock):
+        result = asyncio.run(
+            engine.generate_scene_range(
+                11, 12, 50, treatment=_treatment_with_beats(50),
+                characters=[{"name": "Hero", "role": "Lead"}],
+            )
+        )
+    assert [s["scene_number"] for s in result["scenes"]] == [11, 12]
+    assert result["partial"] is False
+    # Scene 11 kept its first valid slugline; the invalid retry entry for
+    # 11 (empty slugline) must not overwrite it.
+    assert result["scenes"][0]["slugline"] == good11["slugline"]
+    # Retry prompt named scene 12's specific contract error.
+    retry_prompt = mock.call_args_list[1][0][0][1]["content"]
+    assert "scene 12" in retry_prompt and "dialogue" in retry_prompt
+
+
+def test_validate_beats_for_range_empty_and_flat_emotion_fail():
+    from backend.app.domain.scene_beat_sheet import SceneBeat, validate_beats_for_range
+
+    errors = validate_beats_for_range([], start=4, end=6, act_number=2, total_scenes=12)
+    assert any("missing scenes: [4, 5, 6]" in e for e in errors)
+
+    beat = SceneBeat(
+        scene_number=4,
+        act_number=2,
+        narrative_goal="Hero acts",
+        dramatic_objective="Change state",
+        character_objective="Hero wants out",
+        conflict="Opposition",
+        obstacle="Blocked door",
+        emotional_state_before="Calm",
+        emotional_state_after="calm",
+        information_revealed="New fact",
+        decision_or_reversal="Chooses to stay",
+    )
+    errors = validate_beats_for_range([beat], start=4, end=4, act_number=2, total_scenes=12)
+    assert any("must differ" in e for e in errors)
 
 
 def test_generate_scene_range_rejects_invalid_bounds():
@@ -278,7 +343,7 @@ def test_generate_range_handler_rejects_invalid_ranges(kwargs):
     assert exc_info.value.status_code == 422
 
 
-# --- llm_config reaches the engine (treatment handler) ---------------------------
+# --- treatment handler ignores card llm_config (verified phase routing) ----------
 
 class _FakeColdOpen:
     def model_dump(self, mode=None):
@@ -310,7 +375,7 @@ class _ExecResult:
         return None
 
 
-def test_treatment_handler_threads_llm_config_into_engine():
+def test_treatment_handler_ignores_llm_config_card_override():
     captured = {}
 
     class FakeEngine:
@@ -347,11 +412,10 @@ def test_treatment_handler_threads_llm_config_into_engine():
                 "project-1", payload, current_user=MagicMock(), session=session
             )
         )
-    assert captured == {
-        "base_url": "https://llm.test/v1",
-        "api_key": SECRET,
-        "model": "custom-model",
-    }
+    # Treatment must not inherit the browser card override: the engine is
+    # built with no kwargs so phase routing (treatment model) and the
+    # effective backend base/key from config apply instead.
+    assert captured == {}
     assert SECRET not in str(result)
 
 

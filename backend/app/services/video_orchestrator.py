@@ -235,9 +235,9 @@ def _load_scene_context(project_id: str, scene_id: str) -> Dict[str, Any]:
     # equal split of the scene target so cumulative ranges still sum right.
     scene_duration = _col(scene, "duration_target", None) if scene else None
     try:
-        scene_duration = float(scene_duration) if scene_duration else 10.0
+        scene_duration = float(scene_duration) if scene_duration else 9.0
     except (TypeError, ValueError):
-        scene_duration = 10.0
+        scene_duration = 9.0
     derived_duration = round(scene_duration / len(shots), 4) if shots else 0.0
 
     actions: Dict[int, str] = {}

@@ -49,8 +49,57 @@ def _validated_time_segments(
     try:
         normalized = normalize_time_segments(segments, duration_seconds, is_oner=is_oner)
     except ValueError as exc:
+        # A shot requested at exactly 10.0s is clamped to 9.0s by the payload
+        # validator, but its time segments still end at 10.0s. Re-scale the
+        # segment end to the clamped duration instead of rejecting the shot:
+        # the strict <10s ceiling is a normalization rule, not a client error.
+        if duration_seconds == 9.0:
+            rescaled = _rescale_segment_ends_to_duration(segments, 9.0)
+            if rescaled is not None:
+                try:
+                    normalized = normalize_time_segments(rescaled, 9.0, is_oner=is_oner)
+                except ValueError:
+                    pass
+                else:
+                    return [seg.model_dump() for seg in normalized]
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc))
     return [seg.model_dump() for seg in normalized]
+
+
+def _rescale_segment_ends_to_duration(segments: Any, duration_seconds: float) -> Any:
+    """Scale all segment times so the last segment ends at ``duration_seconds``.
+
+    Returns a deep-copied segment list, or None when the input cannot be
+    rescaled (non-list, empty, missing/non-numeric bounds, non-positive span).
+    Only the endpoint relationship matters to normalize_time_segments, which
+    re-validates contiguity and minimum durations afterwards.
+    """
+    if not isinstance(segments, list) or not segments:
+        return None
+    spans: list[tuple[Any, Any]] = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            return None
+        try:
+            spans.append((float(seg.get("start_sec")), float(seg.get("end_sec"))))
+        except (TypeError, ValueError):
+            return None
+    source_end = spans[-1][1]
+    if source_end != 10.0:
+        # Only the clamp-originated case (segments authored for the raw 10.0s
+        # request) is rescaled; genuinely mismatched segment spans stay errors.
+        return None
+    factor = float(duration_seconds) / source_end
+    rescaled: list[dict[str, Any]] = []
+    for seg, (start, end) in zip(segments, spans):
+        item = dict(seg)
+        item["start_sec"] = round(start * factor, 4)
+        item["end_sec"] = round(end * factor, 4)
+        for bound in ("dialogue_start_sec", "dialogue_end_sec"):
+            if isinstance(item.get(bound), (int, float)):
+                item[bound] = round(float(item[bound]) * factor, 4)
+        rescaled.append(item)
+    return rescaled
 
 
 def _apply_time_segments(
@@ -85,6 +134,18 @@ def _normalize_shot_status(value: str | None) -> str | None:
         allowed = ", ".join(sorted(VALID_SHOT_STATUSES))
         raise ValueError(f"Invalid shot status '{value}'. Allowed values: {allowed}")
     return normalized
+
+
+
+def _clamp_shot_duration(value: Any) -> Any:
+    """Strict <10s: durations >=10s clamp to 9.0 (dynamic ceiling)."""
+    if isinstance(value, bool) or value is None:
+        return value
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return value
+    return 9.0 if numeric == 10.0 else value  # >10 keeps le=10.0 -> 422
 
 
 class ShotCreateRequest(BaseModel):
@@ -126,6 +187,11 @@ class ShotCreateRequest(BaseModel):
     @classmethod
     def _validate_shot_matrix_codes(cls, value: str | None, info: ValidationInfo) -> str | None:
         return validate_matrix_code(info.field_name or "", value)
+
+    @field_validator("duration_seconds", mode="before")
+    @classmethod
+    def _clamp_duration(cls, value: Any) -> Any:
+        return _clamp_shot_duration(value)
 
     @field_validator("status")
     @classmethod
@@ -170,6 +236,11 @@ class ShotUpdateRequest(BaseModel):
     @classmethod
     def _validate_shot_update_matrix_codes(cls, value: str | None, info: ValidationInfo) -> str | None:
         return validate_matrix_code(info.field_name or "", value)
+
+    @field_validator("duration_seconds", mode="before")
+    @classmethod
+    def _clamp_duration(cls, value: Any) -> Any:
+        return _clamp_shot_duration(value)
 
     @field_validator("status")
     @classmethod

@@ -1443,6 +1443,7 @@ export interface BlueprintGenerateRangePayload {
   start_scene: number;
   end_scene: number;
   total_scenes: number;
+  storyboard_scale?: number;
   structure_type?: string;
   duration_mode?: string;
   auto_split_shots?: boolean;
@@ -1472,6 +1473,10 @@ export interface BlueprintGenerateRangeResult {
     }>;
     act_summary?: string;
     used_fallback?: boolean;
+    partial?: boolean;
+    complete?: boolean;
+    scene_failures?: Array<{ scene_number: number; error: string }>;
+    failed_scenes?: number[];
     generator_type?: string;
     rag_telemetry?: Array<Record<string, any>>;
     linter_summary?: {
@@ -1481,6 +1486,32 @@ export interface BlueprintGenerateRangeResult {
       context_warning?: string | null;
     };
   };
+}
+
+export interface BlueprintGenerationLogEntry {
+  seq: number;
+  timestamp?: string;
+  time?: string;
+  stage: string;
+  level: string;
+  message: string;
+}
+
+export interface BlueprintGenerationLogSnapshot {
+  entries: BlueprintGenerationLogEntry[];
+  last_seq: number;
+  kind: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  elapsed_seconds: number | null;
+  last_message: string;
+}
+
+export interface BlueprintGenerationStatusResult {
+  status: string;
+  kind: string | null;
+  running: boolean;
+  log?: BlueprintGenerationLogSnapshot;
 }
 
 export interface StorylineImportResult {
@@ -1762,6 +1793,7 @@ export const api = {
         replace_existing?: boolean;
         preferred_count?: number | null;
         additional_notes?: string | null;
+        llm_config?: LlmConfig;
       }
     ): Promise<{
       status: string;
@@ -1779,6 +1811,7 @@ export const api = {
       payload?: {
         preferred_role?: string | null;
         custom_directive?: string | null;
+        llm_config?: LlmConfig;
       }
     ): Promise<{
       status: string;
@@ -1795,6 +1828,7 @@ export const api = {
       payload?: {
         preserve_role?: boolean;
         custom_directive?: string | null;
+        llm_config?: LlmConfig;
       }
     ): Promise<{
       status: string;
@@ -1856,6 +1890,7 @@ export const api = {
       projectId: string,
       payload: {
         llm_provider?: string;
+        llm_config?: LlmConfig;
         mode?: "all" | "name" | "suggestion" | "visual_prompt";
         current_draft?: {
           name?: string;
@@ -1873,6 +1908,11 @@ export const api = {
         archetype_and_bio: string;
         voice_dna_profile?: string;
         base_visual_prompt: string;
+        role_in_story?: string;
+        personality_traits?: string;
+        origin_or_setting?: string;
+        cultural_context?: string;
+        name_rationale?: string;
       };
     }> => {
       return apiRequest(`/projects/${projectId}/characters/auto-generate`, {
@@ -2651,6 +2691,7 @@ export const api = {
       projectId: string,
       payload: {
         total_scenes: number;
+        storyboard_scale?: number;
         duration_mode?: string;
         premise?: string;
         clear_existing?: boolean;
@@ -2660,7 +2701,8 @@ export const api = {
         preset_id?: string;
         user_overrides?: Record<string, any>;
         llm_config?: LlmConfig;
-      }
+      },
+      options?: { signal?: AbortSignal }
     ): Promise<{
       data: any;
       blueprint_contract?: Record<string, any> | null;
@@ -2669,12 +2711,14 @@ export const api = {
       return apiRequest(`/projects/${projectId}/blueprint/treatment`, {
         method: "POST",
         body: JSON.stringify(payload),
+        signal: options?.signal,
       });
     },
     generateTreatmentVariants: async (
       projectId: string,
       payload: {
         total_scenes: number;
+        storyboard_scale?: number;
         duration_mode?: string;
         premise?: string;
         clear_existing?: boolean;
@@ -2702,6 +2746,7 @@ export const api = {
       payload: {
         act_number: number;
         total_scenes: number;
+        storyboard_scale?: number;
         duration_mode?: string;
         auto_split_shots?: boolean;
         structure_type?: string;
@@ -2720,6 +2765,10 @@ export const api = {
         act_summary: string;
         total_saved_for_project: number;
         used_fallback?: boolean;
+        partial?: boolean;
+        complete?: boolean;
+        scene_failures?: Array<{ scene_number: number; error: string }>;
+        failed_scenes?: number[];
         generator_type?: string;
         rag_telemetry?: Array<Record<string, any>>;
         linter_summary?: {
@@ -2757,6 +2806,7 @@ export const api = {
       projectId: string,
       payload: {
         total_scenes: number;
+        storyboard_scale?: number;
         duration_mode?: string;
         premise?: string;
         auto_split_shots?: boolean;
@@ -2787,14 +2837,31 @@ export const api = {
     },
     generateRange: async (
       projectId: string,
-      payload: BlueprintGenerateRangePayload
+      payload: BlueprintGenerateRangePayload,
+      options?: { signal?: AbortSignal }
     ): Promise<BlueprintGenerateRangeResult> => {
       return apiRequest<BlueprintGenerateRangeResult>(
         `/projects/${projectId}/blueprint/generate-range`,
         {
           method: "POST",
           body: JSON.stringify(payload),
+          signal: options?.signal,
         }
+      );
+    },
+    cancelGeneration: async (
+      projectId: string
+    ): Promise<{ data: { status: string; kind: string | null; running: boolean; cancelled: boolean } }> => {
+      return apiRequest<{ data: { status: string; kind: string | null; running: boolean; cancelled: boolean } }>(
+        `/projects/${projectId}/blueprint/generation/cancel`,
+        { method: "POST" }
+      );
+    },
+    getGenerationStatus: async (
+      projectId: string
+    ): Promise<{ data: BlueprintGenerationStatusResult }> => {
+      return apiRequest<{ data: BlueprintGenerationStatusResult }>(
+        `/projects/${projectId}/blueprint/generation/status`
       );
     },
     getStorylineTemplate: async (

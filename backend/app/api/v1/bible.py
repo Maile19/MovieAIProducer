@@ -58,6 +58,7 @@ from backend.app.infrastructure.database.models.character import (
 from backend.app.domain.screenwriter import (
     PolyaScreenwriterEngine,
     ProjectNarrativeContext,
+    character_name_key,
     extract_project_narrative_context,
     generate_unique_deterministic_seed,
     get_style_family,
@@ -167,20 +168,100 @@ class RulesInvariantsGenerateRequest(BaseModel):
     additional_notes: str | None = Field(default=None, description="Optional extra directives for Polya AI Director")
 
 
+class CharacterLlmConfigOverride(BaseModel):
+    """Mirror of the 50-Scene provider card config (localStorage `movieai:llm-config`).
+
+    Empty/missing fields mean backend .env defaults. The api_key is only
+    forwarded to the upstream LLM call; never logged or returned.
+    """
+
+    provider_name: str | None = Field(default=None, description="Display name for the configured provider")
+    base_url: str | None = Field(default=None, description="OpenAI-compatible base URL override")
+    api_key: str | None = Field(default=None, description="API key override (never returned)")
+    model: str | None = Field(default=None, description="Model/combo override for this request")
+
+
+def _character_engine_kwargs(
+    llm_config: CharacterLlmConfigOverride | None,
+) -> dict[str, Any]:
+    """Map the 50-Scene card config to PolyaScreenwriterEngine kwargs.
+
+    Mirrors the scene-path guard in scenes.py: an override whose base_url
+    points outside the configured router is dropped whole (phase routing
+    applies); a flash-lite model is dropped (character naming never runs
+    on it — the engine phase guard enforces this too). Valid overrides —
+    configured base, non-flash-lite model — pass through unchanged.
+    """
+    if llm_config is None:
+        return {}
+    kwargs: dict[str, Any] = {}
+    for field_name in ("base_url", "api_key", "model"):
+        value = (getattr(llm_config, field_name, None) or "").strip()
+        if value:
+            kwargs[field_name] = value
+    if not kwargs:
+        return {}
+    settings = get_settings()
+    configured_base = (settings.effective_llm_base_url or "").strip().rstrip("/")
+    base_url = (kwargs.get("base_url") or "").strip().rstrip("/")
+    if base_url and base_url != configured_base:
+        logger.warning(
+            "character_llm_override_ignored base_url_outside_configured_router; using phase routing"
+        )
+        return {}
+    model = (kwargs.get("model") or "").strip()
+    if model and "flash-lite" in model.lower():
+        logger.warning("character_llm_override_model_ignored flash_lite_forbidden_for_cast")
+        kwargs.pop("model", None)
+    return kwargs
+
+
+async def _cross_project_character_names(
+    session: AsyncSession, *, limit: int = 200
+) -> list[str]:
+    """Distinct character names across ALL projects, most recent first.
+
+    Used as the cross-project forbidden registry for character naming.
+    Callers that replace an existing cast must query this BEFORE deleting
+    the old rows so replaced names stay forbidden for the new cast.
+    """
+    stmt = (
+        select(CharacterModel.name)
+        .order_by(CharacterModel.created_at.desc())
+        .limit(1000)
+    )
+    rows = (await session.execute(stmt)).scalars().all()
+    seen: set[str] = set()
+    names: list[str] = []
+    for raw in rows:
+        display = " ".join(str(raw or "").split())
+        key = character_name_key(display)
+        if not display or not key or key in seen:
+            continue
+        seen.add(key)
+        names.append(display)
+        if len(names) >= limit:
+            break
+    return names
+
+
 class CharacterGenerateCastRequest(BaseModel):
     replace_existing: bool = Field(default=True, description="Whether to replace existing characters")
     preferred_count: int | None = Field(default=None, ge=5, le=8, description="Preferred cast count between 5 and 8")
     additional_notes: str | None = Field(default=None, description="Optional extra directives for Polya AI Screenwriter")
+    llm_config: CharacterLlmConfigOverride | None = Field(default=None, description="50-Scene provider card config override")
 
 
 class CharacterGenerateOneRequest(BaseModel):
     preferred_role: str | None = Field(default=None, description="Optional preferred role (e.g. DEUTERAGONIST, MENTOR)")
     custom_directive: str | None = Field(default=None, description="Optional custom directive for Polya AI")
+    llm_config: CharacterLlmConfigOverride | None = Field(default=None, description="50-Scene provider card config override")
 
 
 class CharacterRegenerateRequest(BaseModel):
     preserve_role: bool = Field(default=True, description="Whether to preserve the character's existing role")
     custom_directive: str | None = Field(default=None, description="Optional custom directive for Polya AI")
+    llm_config: CharacterLlmConfigOverride | None = Field(default=None, description="50-Scene provider card config override")
 
 
 class CharacterUpdateRequest(BaseModel):
@@ -219,6 +300,7 @@ class CharacterAutoGenerateRequest(BaseModel):
     llm_provider: str = Field(default="9router", description="Direct LLM API provider: '9router', 'gemini', 'agy'")
     mode: str = Field(default="all", description="'all', 'name', 'suggestion', or 'visual_prompt'")
     current_draft: CharacterAutoGenerateDraft = Field(default_factory=CharacterAutoGenerateDraft)
+    llm_config: CharacterLlmConfigOverride | None = Field(default=None, description="50-Scene provider card config override (preferred over llm_provider)")
 
 
 class CharacterPreviewRequest(BaseModel):
@@ -1469,13 +1551,19 @@ async def generate_cast_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    # 3. Call Polya AI Screenwriter Engine
-    engine = PolyaScreenwriterEngine()
+    # 3. Call Polya AI Screenwriter Engine.
+    # Cross-project forbidden registry is captured BEFORE any replacement
+    # deletion (step 4), so names from the cast being replaced stay
+    # forbidden for the new cast. Provider routing comes from the
+    # 50-Scene card config when the client sends it.
+    forbidden_names = await _cross_project_character_names(session)
+    engine = PolyaScreenwriterEngine(**_character_engine_kwargs(payload.llm_config))
     try:
         ensemble_data = await engine.generate_cast_ensemble(
             context=context,
             preferred_count=payload.preferred_count,
             additional_notes=payload.additional_notes,
+            forbidden_names=forbidden_names,
         )
     except Exception as exc:
         logger.error("Polya AI generate_cast failed: %s", exc)
@@ -1501,11 +1589,24 @@ async def generate_cast_endpoint(
                 str(project.id), c_data.name, used_seeds, salt=f"cast_{idx}_{time.time_ns()}"
             )
 
+            _prov = dict(getattr(engine, "last_call_provenance", {}) or {})
             meta = {
                 "source": "polya_ai_screenwriter",
                 "cast_rationale": ensemble_data.cast_rationale,
                 "narrative_summary": c_data.narrative_summary,
                 "voice_dna_profile": c_data.voice_dna_profile,
+                "role_in_story": c_data.role_in_story,
+                "personality_traits": c_data.personality_traits,
+                "origin_or_setting": c_data.origin_or_setting,
+                "cultural_context": c_data.cultural_context,
+                "name_rationale": c_data.name_rationale,
+                "psychology": c_data.psychology_card(),
+                "llm_provenance": {
+                    "phase": _prov.get("phase") if _prov.get("phase") not in (None, "default") else "character_cast",
+                    "model": _prov.get("model") or engine._phase_model("character_cast"),
+                    "temperature": PolyaScreenwriterEngine.PHASE_TEMPERATURES["character_cast"],
+                    "forbidden_names_count": len(forbidden_names),
+                },
             }
 
             char_obj = CharacterModel(
@@ -1627,13 +1728,15 @@ async def generate_one_character_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    engine = PolyaScreenwriterEngine()
+    forbidden_names = await _cross_project_character_names(session)
+    engine = PolyaScreenwriterEngine(**_character_engine_kwargs(payload.llm_config))
     try:
         char_data = await engine.generate_one_character(
             context=context,
             sibling_characters=sibling_data,
             preferred_role=payload.preferred_role,
             custom_directive=payload.custom_directive,
+            forbidden_names=forbidden_names,
         )
     except Exception as exc:
         logger.error("Polya AI generate_one_character failed: %s", exc)
@@ -1649,10 +1752,22 @@ async def generate_one_character_endpoint(
     )
 
     try:
+        _prov = dict(getattr(engine, "last_call_provenance", {}) or {})
         meta = {
             "source": "polya_ai_screenwriter",
             "narrative_summary": char_data.narrative_summary,
             "voice_dna_profile": char_data.voice_dna_profile,
+            "role_in_story": char_data.role_in_story,
+            "personality_traits": char_data.personality_traits,
+            "origin_or_setting": char_data.origin_or_setting,
+            "cultural_context": char_data.cultural_context,
+            "name_rationale": char_data.name_rationale,
+            "llm_provenance": {
+                "phase": _prov.get("phase") if _prov.get("phase") not in (None, "default") else "character_cast",
+                "model": _prov.get("model") or engine._phase_model("character_cast"),
+                "temperature": PolyaScreenwriterEngine.PHASE_TEMPERATURES["character_cast"],
+                "forbidden_names_count": len(forbidden_names),
+            },
         }
 
         char_obj = CharacterModel(
@@ -1780,7 +1895,8 @@ async def regenerate_character_endpoint(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
 
-    engine = PolyaScreenwriterEngine()
+    forbidden_names = await _cross_project_character_names(session)
+    engine = PolyaScreenwriterEngine(**_character_engine_kwargs(payload.llm_config))
     try:
         char_data = await engine.regenerate_single_character(
             context=context,
@@ -1793,6 +1909,7 @@ async def regenerate_character_endpoint(
             sibling_characters=sibling_data,
             preserve_role=payload.preserve_role,
             custom_directive=payload.custom_directive,
+            forbidden_names=forbidden_names,
         )
     except Exception as exc:
         logger.error("Polya AI regenerate_single_character failed: %s", exc)
@@ -1824,11 +1941,23 @@ async def regenerate_character_endpoint(
         char.tpose_image_url = None
         char.action_image_url = None
         char.expression_image_url = None
+        _prov = dict(getattr(engine, "last_call_provenance", {}) or {})
         char.sheet_metadata = {
             "source": "polya_ai_screenwriter_regenerate",
             "regenerated_at": now.isoformat(),
             "narrative_summary": char_data.narrative_summary,
             "voice_dna_profile": char_data.voice_dna_profile,
+            "role_in_story": char_data.role_in_story,
+            "personality_traits": char_data.personality_traits,
+            "origin_or_setting": char_data.origin_or_setting,
+            "cultural_context": char_data.cultural_context,
+            "name_rationale": char_data.name_rationale,
+            "llm_provenance": {
+                "phase": _prov.get("phase") if _prov.get("phase") not in (None, "default") else "character_cast",
+                "model": _prov.get("model") or engine._phase_model("character_cast"),
+                "temperature": PolyaScreenwriterEngine.PHASE_TEMPERATURES["character_cast"],
+                "forbidden_names_count": len(forbidden_names),
+            },
         }
 
         # Replace states for this character only
@@ -5041,8 +5170,15 @@ def _procedural_character_generator(
     style_name: str,
     draft: CharacterAutoGenerateDraft,
     mode: str,
+    avoid_names: list[str] | None = None,
 ) -> dict[str, str]:
-    """Resilient contextual character concept generator fallback with dynamic naming."""
+    """Resilient contextual character concept generator fallback with dynamic naming.
+
+    ``avoid_names`` (the cross-project used-name registry) is honored: the
+    hashed first/middle/last combination is re-rolled until its normalized
+    key is unused, so the fallback never recycles an existing character name
+    while any pool combination remains free.
+    """
     base_name = draft.name
     if not base_name or mode in ("all", "name"):
         combined_text = (film_title + " " + genre + " " + synopsis + " " + (style_name or "")).lower()
@@ -5070,9 +5206,15 @@ def _procedural_character_generator(
             firsts = ["Gabriel", "Marcus", "Adrian", "Lucas", "Maya", "Darius", "Leona", "Alexander", "Nadia"]
             lasts = ["Novak", "Kallan", "Renner", "Corvus", "Alvarez", "Castellanos", "Deveraux", "Lindqvist"]
 
-        f_idx = (h >> 4) % len(firsts)
-        l_idx = (h >> 12) % len(lasts)
-        base_name = f"{firsts[f_idx]} {lasts[l_idx]}"
+        avoid_keys = {character_name_key(n) for n in (avoid_names or []) if character_name_key(n)}
+        chosen: str | None = None
+        for attempt in range(len(firsts) * len(lasts)):
+            mixed = h + attempt * 7919
+            candidate = f"{firsts[(mixed >> 4) % len(firsts)]} {lasts[(mixed >> 12) % len(lasts)]}"
+            if character_name_key(candidate) not in avoid_keys:
+                chosen = candidate
+                break
+        base_name = chosen or f"{firsts[(h >> 4) % len(firsts)]} {lasts[(h >> 12) % len(lasts)]}"
 
     role_raw = draft.role or draft.role_suggestion or "Protagonist"
     role_sugg = role_raw
@@ -5165,17 +5307,18 @@ async def auto_generate_character_endpoint(
     style_def = next((s for s in STYLE_CATALOG if s.get("code") == style_code), None) or STYLE_CATALOG[0]
     style_name = style_def.get("name", "Hollywood Cinematic")
 
-    chars_stmt = select(CharacterModel.name).where(CharacterModel.project_id == project.id)
-    existing_names = [row[0] for row in (await session.execute(chars_stmt)).all()]
+    # Cross-project used-name registry (not just this project): the model
+    # must actively avoid every name already used in any production.
+    existing_names = await _cross_project_character_names(session)
 
     mode = (payload.mode or "all").lower().strip()
     draft = payload.current_draft
 
     settings = get_settings()
     llm_prov = (payload.llm_provider or "9router").lower().strip()
-    model_choice = getattr(settings, "llm_model", "ag/gemini-3.8-flash")
+    model_choice = getattr(settings, "llm_model", "geminis")
     if "gemini" in llm_prov:
-        model_choice = "ag/gemini-3.8-flash"
+        model_choice = "geminis"
     elif "agy" in llm_prov:
         model_choice = "Agy"
 
@@ -5193,7 +5336,12 @@ async def auto_generate_character_endpoint(
 
     result_data = None
     try:
-        engine = PolyaScreenwriterEngine(model=model_choice, timeout=90.0)
+        # Preferred routing: the 50-Scene provider card config. The legacy
+        # llm_provider string only supplies the model when the card has none.
+        engine_kwargs = _character_engine_kwargs(payload.llm_config)
+        if not engine_kwargs.get("model"):
+            engine_kwargs["model"] = model_choice
+        engine = PolyaScreenwriterEngine(timeout=90.0, **engine_kwargs)
         result_data = await engine.auto_generate_character(
             project_context=proj_ctx,
             existing_names=existing_names,
@@ -5211,6 +5359,7 @@ async def auto_generate_character_endpoint(
             style_name=style_name,
             draft=draft,
             mode=mode,
+            avoid_names=existing_names,
         )
 
     is_stylized = any(
@@ -5238,8 +5387,21 @@ async def auto_generate_character_endpoint(
         style_name=style_name,
         draft=draft,
         mode="name",
+        avoid_names=existing_names,
     ).get("name", f"Lead character of {film_title}")
-    name_val = result_data.get("name") or draft.name or fallback_name
+    # Defense in depth: never surface a name that collides with the
+    # cross-project registry (engine already retried once; the procedural
+    # fallback is collision-free by construction).
+    used_keys = {character_name_key(n) for n in existing_names if character_name_key(n)}
+    candidate_name = str(result_data.get("name") or "").strip()
+    if candidate_name and character_name_key(candidate_name) in used_keys:
+        candidate_name = ""
+    draft_name_ok = bool(
+        draft.name
+        and character_name_key(draft.name) not in used_keys
+        and mode not in ("all", "name")
+    )
+    name_val = candidate_name or (draft.name if draft_name_ok else fallback_name)
     bio_val = result_data.get("archetype_and_bio") or draft.archetype_and_bio or (
         f"{name_val} is a resolute character in '{film_title}'. Driven by conviction, speaks with controlled gravitas."
     )
@@ -5254,6 +5416,11 @@ async def auto_generate_character_endpoint(
             "archetype_and_bio": bio_val,
             "voice_dna_profile": str(voice_dna_val).strip(),
             "base_visual_prompt": visual_prompt,
+            "role_in_story": str(result_data.get("role_in_story") or "").strip(),
+            "personality_traits": str(result_data.get("personality_traits") or "").strip(),
+            "origin_or_setting": str(result_data.get("origin_or_setting") or "").strip(),
+            "cultural_context": str(result_data.get("cultural_context") or "").strip(),
+            "name_rationale": str(result_data.get("name_rationale") or "").strip(),
         }
     }
 

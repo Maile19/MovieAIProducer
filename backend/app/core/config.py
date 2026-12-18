@@ -159,12 +159,36 @@ class Settings(BaseSettings):
     # times out on muse even at 600s (measured twice); geminis completes
     # it in seconds. Act/scene chunks stay on muse (verified per-chunk).
     screenwriter_model_treatment: str = "geminis"
+    # Per-act beat-sheet fill routing (2026-12-17 audit): empty means
+    # inherit treatment routing (preserves pre-existing behavior);
+    # set SCREENWRITER_MODEL_BEAT_SHEET=muse to route the structured
+    # per-act fill calls to the stronger schema-following combo.
+    screenwriter_model_beat_sheet: str = ""
     screenwriter_model_act: str = "muse"
     screenwriter_model_scene: str = "muse"
     screenwriter_model_dialogue: str = "muse"
     screenwriter_model_continuity: str = "oc/deepseek-v4.1-flash-free"
     screenwriter_model_judge: str = "oc/deepseek-v4.1-flash-free"
+    # Director shot planning (PolyaDirectorBlueprintEngine) runs on the
+    # verified Gemini combo (`geminis`, same channel as treatment) for
+    # planning depth; retrieval speed comes from the trainer embedding path.
+    # Env: SCREENWRITER_MODEL_DIRECTOR.
+    screenwriter_model_director: str = "geminis"
+    # Character/cast generation (Polya Bible endpoints) runs on the "geminis"
+    # NineRouter combo by default: verified fast through the same router the
+    # 50-Scene provider card targets. A per-request llm_config.model from
+    # that card (explicit override) still wins; gemini-3.5-flash-lite is
+    # never used for character naming (see screenwriter._phase_model guard).
+    # Env: SCREENWRITER_MODEL_CHARACTER_CAST.
+    screenwriter_model_character_cast: str = "geminis"
     llm_timeout_seconds: float = 180.0
+    # Measured batch deadline (Agent 2): bounds one whole scene generation
+    # (generate-range / generate-act: every chunk, transport retry and
+    # parse repair) so a slow call cannot double the per-attempt timeout
+    # without limit. Env: LLM_BATCH_TIMEOUT_SECONDS; <= 0 disables only
+    # this batch deadline (per-attempt llm_timeout_seconds still applies).
+    # Tests may override with a small value via settings or env.
+    llm_batch_timeout_seconds: float = 900.0
     openai_base_url: str | None = None
     openai_api_key: str | None = None
 

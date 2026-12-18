@@ -1,0 +1,278 @@
+{
+  "stored": {
+    "deep_protocol": {
+      "title": "Deep Protocol: Zero Hour (Recovery)",
+      "stored_scenes": 0,
+      "planned_scenes": 50,
+      "integrity_overall": 75,
+      "critical_violations": [
+        "payoff for 'The 'Safety Override Key' (a physical magnetic fob), initial' targets scene 48 but only 0 scenes generated",
+        "payoff for 'A recurring radio frequency static that sounds like a rhythm' targets scene 45 but only 0 scenes generated",
+        "act 1 has no generated scenes",
+        "act 2 has no generated scenes",
+        "act 3 has no generated scenes",
+        "act 4 has no generated scenes"
+      ],
+      "checks": {
+        "causal_progression": {
+          "status": "pass",
+          "score": 100
+        },
+        "semantic_repetition": {
+          "status": "pass",
+          "score": 100
+        },
+        "character_consistency": {
+          "status": "pass",
+          "score": 0
+        },
+        "dramatic_conflict": {
+          "status": "pass",
+          "score": 100
+        },
+        "emotional_progression": {
+          "status": "pass",
+          "score": 100
+        },
+        "scene_purpose": {
+          "status": "pass",
+          "score": 100
+        },
+        "setup_payoff": {
+          "status": "warn",
+          "score": 50
+        },
+        "dialogue_similarity": {
+          "status": "pass",
+          "score": 100
+        },
+        "narrative_continuity": {
+          "status": "pass",
+          "score": 100
+        },
+        "act_structure": {
+          "status": "warn",
+          "score": 0
+        }
+      },
+      "completeness_status": "PARTIAL_DRAFT",
+      "missing_acts": [
+        1,
+        2,
+        3,
+        4
+      ],
+      "internal_keyword_score": 100
+    },
+    "wandering": {
+      "title": "Wandering: The Last Awakening",
+      "stored_scenes": 50,
+      "planned_scenes": 50,
+      "integrity_overall": 77,
+      "critical_violations": [],
+      "checks": {
+        "causal_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "semantic_repetition": {
+          "status": "warn",
+          "score": 75
+        },
+        "character_consistency": {
+          "status": "warn",
+          "score": 100
+        },
+        "dramatic_conflict": {
+          "status": "skipped",
+          "score": null
+        },
+        "emotional_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "scene_purpose": {
+          "status": "skipped",
+          "score": null
+        },
+        "setup_payoff": {
+          "status": "pass",
+          "score": 100
+        },
+        "dialogue_similarity": {
+          "status": "warn",
+          "score": 88
+        },
+        "narrative_continuity": {
+          "status": "warn",
+          "score": 0
+        },
+        "act_structure": {
+          "status": "pass",
+          "score": 100
+        }
+      },
+      "completeness_status": "COMPLETE",
+      "missing_acts": [],
+      "internal_keyword_score": 100
+    }
+  },
+  "live": {
+    "total_scenes_requested": 5,
+    "elapsed_seconds": 174.1,
+    "beat_sheet_source": "llm_treatment",
+    "treatment_diagnostics": {
+      "phase": "treatment",
+      "model": "geminis",
+      "temperature": 0.7,
+      "prompt_chars": 13598,
+      "estimated_tokens": 3399,
+      "blueprint_version": "6.1.0",
+      "blueprint_slug": "master_screenwriter_blueprint",
+      "retry_count": 0
+    },
+    "treatment_quality_internal": 100,
+    "acts": {
+      "1": {
+        "scenes": 1,
+        "blueprint_quality_score": 95,
+        "integrity_overall": 88,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "2": {
+        "scenes": 1,
+        "blueprint_quality_score": 98,
+        "integrity_overall": 90,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "3": {
+        "scenes": 2,
+        "blueprint_quality_score": 98,
+        "integrity_overall": 90,
+        "beat_sheet_source": "llm_treatment"
+      },
+      "4": {
+        "scenes": 1,
+        "blueprint_quality_score": 98,
+        "integrity_overall": 90,
+        "beat_sheet_source": "llm_treatment"
+      }
+    },
+    "scenes_generated": 5,
+    "integrity_overall": 100,
+    "integrity_critical": [],
+    "evaluation_status": "evaluated",
+    "dimensions": {
+      "story_structure": 55,
+      "character_psychology": 52,
+      "dramatic_conflict": 54,
+      "dialogue_quality": 40,
+      "cinematic_storytelling": 58,
+      "originality_emotional_impact": 51
+    },
+    "weighted_score_uncapped": 52,
+    "effective_score": 52,
+    "completeness": {
+      "complete": true,
+      "status": "COMPLETE",
+      "required_scenes": 5,
+      "present_scenes": 5,
+      "missing_acts": [],
+      "missing_scenes": [],
+      "missing_scenes_count": 0,
+      "numbering_gaps": [],
+      "payoff_violations": [],
+      "missing_beats": [],
+      "final_act_present": true,
+      "score_cap": 100
+    },
+    "scenes": [
+      {
+        "scene_number": 1,
+        "slugline": "INT. DRILL RIG - COMMAND DECK - NIGHT",
+        "narrative_goal": "Thorne presses his biometric key-fob to enforce the lockdown and mention protocol 9 evacuation procedure that never executes, sealing the bulkhead against the rhythmic tremor as the crew realizes they are trapped inside.",
+        "dialogue": "Seal it. Protocol 9 keeps us alive in here.",
+        "speaking_character": "Protagonist"
+      },
+      {
+        "scene_number": 2,
+        "slugline": "INT. DIRECTOR'S OFFICE - CONTINUOUS",
+        "narrative_goal": "Protagonist Thorne uses the mention protocol 9 evacuation procedure that never executes to force the Antagonist Director to reveal it is a containment procedure to kill the crew, and the Director reacts by clutching the override codes while Thorne breaks his rule to sabotage the platform.",
+        "dialogue": "Execute Protocol 9. Evacuate them.",
+        "speaking_character": "Protagonist"
+      },
+      {
+        "scene_number": 3,
+        "slugline": "INT. MAINTENANCE SHAFT - NIGHT",
+        "narrative_goal": "Thorne uses the mention protocol 9 evacuation procedure that never executes to reveal the kill-containment lie to the Antagonist, injuring his former prot\u00e9g\u00e9 to escape drones and turrets and reach the reactor drained.",
+        "dialogue": "Stand down. You trained me to save them.",
+        "speaking_character": "Protagonist"
+      },
+      {
+        "scene_number": 4,
+        "slugline": "INT. CORE REACTOR - NIGHT",
+        "narrative_goal": "Thorne uses the silver biometric security key fob anchor used lock down sectors to force the bio-scan override, locking himself inside as the Antagonist reacts over comm and the reactor hums critical.",
+        "dialogue": "Denied. I built this lock. I break it.",
+        "speaking_character": "Protagonist"
+      },
+      {
+        "scene_number": 5,
+        "slugline": "INT. COMMAND DECK - FINAL MOMENTS",
+        "narrative_goal": "Thorne uses the silver biometric security key fob anchor used lock down sectors to override the self-destruct mechanism, forcing the rig AI to release the seals as pressure fails and crew pods launch.",
+        "dialogue": "Pods are away. You lied about Protocol Nine. Now override fails.",
+        "speaking_character": "Protagonist"
+      }
+    ],
+    "treatment_summary": {
+      "logline": "A stoic corporate security chief on a remote abyssal drilling rig must choose between his duty to protect the company's lethal secrets and saving the crew from a manufactured extinction event.",
+      "theme": "The cost of blind loyalty in the face of systemic inhumanity.",
+      "want_vs_need": "Thorne WANTS to be the perfect corporate security officer (order/security), but he NEEDS to acknowledge the humanity of those beneath him (compassion/sacrifice). He achieves his need only by destroying his want.",
+      "plant_and_payoff_map": [
+        {
+          "plant": "A silver, biometric security key-fob (The Anchor) used to lock down sectors.",
+          "payoff": "Thorne uses the same fob to override the self-destruct mechanism, transforming it from a tool of containment to a tool of liberation.",
+          "payoff_scene": 5
+        },
+        {
+          "plant": "The mention of 'Protocol 9'\u2014an evacuation procedure that never executes.",
+          "payoff": "Revealed as a lie; the protocol is actually a containment procedure to kill the crew.",
+          "payoff_scene": 2
+        }
+      ],
+      "acts": [
+        {
+          "act_number": 1,
+          "act_title": "Act 1 \u2014 Cold Open & Threshold",
+          "start_scene": 1,
+          "end_scene": 1,
+          "dramatic_goal": "Establish the lethal stakes and the rigidity of Thorne's adherence to the protocol.",
+          "key_beat": "Thorne discovers the rig is losing structural integrity due to an external force."
+        },
+        {
+          "act_number": 2,
+          "act_title": "Act 2 \u2014 Escalation & Midpoint Reversal",
+          "start_scene": 2,
+          "end_scene": 2,
+          "dramatic_goal": "Escalate the physical threat while exposing the Antagonist's true agenda.",
+          "key_beat": "Thorne realizes the 'malfunction' is a deliberate activation of an underwater monolith."
+        },
+        {
+          "act_number": 3,
+          "act_title": "Act 3 \u2014 Descent & Twist Convergence",
+          "start_scene": 3,
+          "end_scene": 4,
+          "dramatic_goal": "Strip the protagonist of his institutional support and force a choice between duty and survival.",
+          "key_beat": "Thorne is betrayed by his own security team, forcing him to choose sides."
+        },
+        {
+          "act_number": 4,
+          "act_title": "Act 4 \u2014 Convergent Climax & Echo",
+          "start_scene": 5,
+          "end_scene": 5,
+          "dramatic_goal": "Final confrontation and resolution of the protagonist's arc.",
+          "key_beat": "Thorne initiates the rig's self-destruct, sacrificing his career and life to seal the monolith."
+        }
+      ]
+    }
+  }
+}

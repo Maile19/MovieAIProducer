@@ -1,0 +1,121 @@
+{
+  "stored": {
+    "deep_protocol": {
+      "title": "Deep Protocol: Zero Hour",
+      "stored_scenes": 50,
+      "planned_scenes": 200,
+      "integrity_overall": 42,
+      "critical_violations": [
+        "severe semantic repetition across scenes",
+        "payoff for 'Cold-open flashing amber security seal on Sector 9 bulkhead ' targets scene 185 but only 50 scenes generated",
+        "payoff for 'Orin Weaver-Born's rhythmic diagnostic tapping mimicking the' targets scene 142 but only 50 scenes generated",
+        "payoff for 'Kiran Brightshield's hidden analog schematic tucked inside t' targets scene 138 but only 50 scenes generated",
+        "act 2 has no generated scenes",
+        "act 3 has no generated scenes",
+        "act 4 has no generated scenes"
+      ],
+      "checks": {
+        "causal_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "semantic_repetition": {
+          "status": "warn",
+          "score": 1
+        },
+        "character_consistency": {
+          "status": "warn",
+          "score": 100
+        },
+        "dramatic_conflict": {
+          "status": "skipped",
+          "score": null
+        },
+        "emotional_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "scene_purpose": {
+          "status": "skipped",
+          "score": null
+        },
+        "setup_payoff": {
+          "status": "warn",
+          "score": 25
+        },
+        "dialogue_similarity": {
+          "status": "pass",
+          "score": 100
+        },
+        "narrative_continuity": {
+          "status": "warn",
+          "score": 0
+        },
+        "act_structure": {
+          "status": "warn",
+          "score": 25
+        }
+      },
+      "completeness_status": "PARTIAL_DRAFT",
+      "missing_acts": [
+        2,
+        3,
+        4
+      ],
+      "internal_keyword_score": 100
+    },
+    "wandering": {
+      "title": "Wandering: The Last Awakening",
+      "stored_scenes": 50,
+      "planned_scenes": 50,
+      "integrity_overall": 77,
+      "critical_violations": [],
+      "checks": {
+        "causal_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "semantic_repetition": {
+          "status": "warn",
+          "score": 75
+        },
+        "character_consistency": {
+          "status": "warn",
+          "score": 100
+        },
+        "dramatic_conflict": {
+          "status": "skipped",
+          "score": null
+        },
+        "emotional_progression": {
+          "status": "skipped",
+          "score": null
+        },
+        "scene_purpose": {
+          "status": "skipped",
+          "score": null
+        },
+        "setup_payoff": {
+          "status": "pass",
+          "score": 100
+        },
+        "dialogue_similarity": {
+          "status": "warn",
+          "score": 88
+        },
+        "narrative_continuity": {
+          "status": "warn",
+          "score": 0
+        },
+        "act_structure": {
+          "status": "pass",
+          "score": 100
+        }
+      },
+      "completeness_status": "COMPLETE",
+      "missing_acts": [],
+      "internal_keyword_score": 100
+    }
+  },
+  "live": null
+}

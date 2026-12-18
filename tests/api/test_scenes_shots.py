@@ -248,8 +248,8 @@ def test_dynamic_duration_pacing_and_auto_split(client: TestClient, auth_headers
     assert fail_5s.json()["data"]["passes_duration_limit"] is False
     assert fail_5s.json()["data"]["passes_5s_limit"] is False
 
-    # 2. Test 10s Pacing Calibration
-    # 10s -> max 28 words
+    # 2. Test 10s Pacing Calibration (strict <10s: 10.0 clamps to 9.0)
+    # 9s -> max 25 words (9 * 2.8)
     pass_10s = client.post(
         f"/api/v1/scenes/{scene_id}/calibrate-dialogue",
         json={
@@ -260,12 +260,12 @@ def test_dynamic_duration_pacing_and_auto_split(client: TestClient, auth_headers
     )
     assert pass_10s.status_code == 200
     d10 = pass_10s.json()["data"]
-    assert d10["max_allowed_words"] == 28
+    assert d10["max_allowed_words"] == 25
     assert d10["passes_duration_limit"] is True
     assert d10["passes_5s_limit"] is True  # Alias matches passes_duration_limit
 
-    # 3. Test 10s Pacing Calibration Ceiling (max 28 words) and reject > 10s validation
-    # 10s -> max 28 words
+    # 3. Test 10s Pacing Calibration Ceiling (max 25 words at clamped 9s) and reject > 10s validation
+    # 10s -> clamps to 9s -> max 25 words
     pass_10s_exact = client.post(
         f"/api/v1/scenes/{scene_id}/calibrate-dialogue",
         json={
@@ -276,7 +276,7 @@ def test_dynamic_duration_pacing_and_auto_split(client: TestClient, auth_headers
     )
     assert pass_10s_exact.status_code == 200
     d10_cal = pass_10s_exact.json()["data"]
-    assert d10_cal["max_allowed_words"] == 28
+    assert d10_cal["max_allowed_words"] == 25
     assert d10_cal["passes_duration_limit"] is True
     assert d10_cal["passes_5s_limit"] is True
 
@@ -319,7 +319,7 @@ def test_dynamic_duration_pacing_and_auto_split(client: TestClient, auth_headers
     )
     assert balanced_resp.json()["data"]["transition_type"] == "L_CUT"
 
-    # 5. Test Auto-Split Endpoint (10s scene -> 2 shots @ 5.0s with camera variation)
+    # 5. Test Auto-Split Endpoint (10s clamps to 9s -> 2 shots @ 4.5s with camera variation)
     split_10s_resp = client.post(
         f"/api/v1/scenes/{scene_id}/auto-split",
         json={"target_duration": 10.0},
@@ -328,11 +328,11 @@ def test_dynamic_duration_pacing_and_auto_split(client: TestClient, auth_headers
     assert split_10s_resp.status_code == 200
     split_data = split_10s_resp.json()["data"]
     assert split_data["shots_count"] == 2
-    assert split_data["target_duration"] == 10.0
+    assert split_data["target_duration"] == 9.0
     shots_10s = split_data["shots"]
     assert len(shots_10s) == 2
-    assert shots_10s[0]["duration_seconds"] == 5.0
-    assert shots_10s[1]["duration_seconds"] == 5.0
+    assert shots_10s[0]["duration_seconds"] == 4.5
+    assert shots_10s[1]["duration_seconds"] == 4.5
     assert shots_10s[0]["camera_code"] != shots_10s[1]["camera_code"]
 
     # 6. Test Auto-Split Endpoint (rapid_montage 10s -> [3.3, 3.3, 3.4] = 10.0s exact, and 15s rejected with 422)
@@ -793,9 +793,9 @@ def test_wave2_api_polish_takes_dialogue_alternatives_autosplit_coverage_and_tre
         sr_data = split_rapid.json()["data"]
         assert sr_data["coverage_style"] == "rapid_montage"
         # STEP 1 neutral split: coverage_style is a label only (legacy
-        # rapid_montage 3-shot lock removed); 10s -> 2 shots of 5.0s.
+        # rapid_montage 3-shot lock removed); 10s clamps to 9s -> 2 shots of 4.5s.
         assert sr_data["shots_count"] == 2
-        assert [s["duration_seconds"] for s in sr_data["shots"]] == [5.0, 5.0]
+        assert [s["duration_seconds"] for s in sr_data["shots"]] == [4.5, 4.5]
         assert sr_data["shots"][0]["light_code"] == "#Light 06"  # anime_2d style optics, not blind #Light 01
         first_shot_id = sr_data["shots"][0]["id"]
 
@@ -807,7 +807,7 @@ def test_wave2_api_polish_takes_dialogue_alternatives_autosplit_coverage_and_tre
         assert split_oner.status_code == 200
         # STEP 1: visceral_oner no longer forces a single shot either.
         assert split_oner.json()["data"]["shots_count"] == 2
-        assert split_oner.json()["data"]["shots"][0]["duration_seconds"] == 5.0
+        assert split_oner.json()["data"]["shots"][0]["duration_seconds"] == 4.5
         assert split_oner.json()["data"]["shots"][0]["id"] == first_shot_id
 
     shot_put = client.put(
@@ -1037,7 +1037,7 @@ def test_scene_status_transitions_persistence_and_validation(
 
 
 def test_default_10s_enforcement_and_transpiler_duration(client: TestClient, auth_headers: dict[str, str]):
-    """Verify default 10.0s scene duration, 15.0s rejection (422), and transpiler duration forwarding."""
+    """Verify strict <10s enforcement: default 9.0s, 10.0 clamps to 9.0, >10 rejected (422), transpiler forwarding."""
     proj_resp = client.post(
         "/api/v1/projects",
         json={"title": "Default 10s Enforcement Film"},
@@ -1046,7 +1046,7 @@ def test_default_10s_enforcement_and_transpiler_duration(client: TestClient, aut
     assert proj_resp.status_code == 201
     proj_id = proj_resp.json()["data"]["id"]
 
-    # 1. Scene created without explicit duration_target defaults to 10.0s
+    # 1. Scene created without explicit duration_target defaults to 9.0s (strict <10s)
     sc_default = client.post(
         f"/api/v1/projects/{proj_id}/scenes",
         json={"act_number": 1, "scene_number": 1, "slugline": "INT. STUDIO - DAY", "narrative_goal": "Default duration check"},
@@ -1054,7 +1054,7 @@ def test_default_10s_enforcement_and_transpiler_duration(client: TestClient, aut
     )
     assert sc_default.status_code == 201
     sc_data = sc_default.json()["data"]
-    assert sc_data["duration_target"] == 10.0
+    assert sc_data["duration_target"] == 9.0
     scene_id = sc_data["id"]
 
     # 2. >10.0s rejected on scenes & shots
@@ -1074,7 +1074,7 @@ def test_default_10s_enforcement_and_transpiler_duration(client: TestClient, aut
         headers=auth_headers,
     ).status_code == 422
 
-    # 3. Valid 10.0s Oner shot forwards 10.0s into transpiler engine_params (not hardcoded 5.0s)
+    # 3. Boundary 10.0s shot clamps to 9.0 and forwards 9.0 into transpiler engine_params
     sh_resp = client.post(
         f"/api/v1/scenes/{scene_id}/shots",
         json={"shot_number": 1, "duration_seconds": 10.0},
@@ -1094,7 +1094,7 @@ def test_default_10s_enforcement_and_transpiler_duration(client: TestClient, aut
         headers=auth_headers,
     )
     assert transpile_resp.status_code == 200
-    assert transpile_resp.json()["data"]["metadata"]["engine_params"]["duration_seconds"] == 10.0
+    assert transpile_resp.json()["data"]["metadata"]["engine_params"]["duration_seconds"] == 9.0
 
 
 

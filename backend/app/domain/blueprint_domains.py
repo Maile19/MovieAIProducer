@@ -110,13 +110,47 @@ def _sentences(text: str) -> list[str]:
     return [s.strip() + "." for s in flat.split(". ") if s.strip()]
 
 
-def _pillar_lines(manifest: dict[str, Any], domain: BlueprintDomain) -> list[str]:
+# Phase 1 pillar allocation: for act/scene generation the discriminating
+# pillars (theme/subtext, fast dialogue, layered structure) must be
+# allocated BEFORE cold-open mechanics, which previously consumed the
+# whole 55% pillar budget in document order on every chunk.
+_PRIORITY_PILLAR_MARKERS = ("subtext", "dialogue", "theme", "layered", "duality")
+_COLD_OPEN_MARKERS = ("cold_open", "cold-open", "pembuka")
+
+
+def _pillar_priority(key: str, *, include_cold_open: bool) -> int:
+    low = str(key).lower()
+    if any(m in low for m in _COLD_OPEN_MARKERS):
+        return 2 if include_cold_open else 99  # deprioritized, never evicted outright for act>1 is handled by caller filter
+    if any(m in low for m in _PRIORITY_PILLAR_MARKERS):
+        return 0
+    return 1
+
+
+def _pillar_lines(
+    manifest: dict[str, Any],
+    domain: BlueprintDomain,
+    *,
+    phase: str = "treatment",
+    act_number: int | None = None,
+) -> list[str]:
     pillars = manifest.get("pillars") if isinstance(manifest.get("pillars"), dict) else {}
+    # Cold-open directives only earn prompt budget in treatment and Act 1
+    # chunks; later acts already carry plant insurance via the ledger block.
+    include_cold_open = phase in ("treatment", "judge", "evaluation") or act_number in (None, 1)
+    ordered = sorted(
+        pillars.items(),
+        key=lambda kv: _pillar_priority(str(kv[0]), include_cold_open=include_cold_open),
+    )
     lines: list[str] = []
-    for key, pillar in pillars.items():
+    for key, pillar in ordered:
         if domain is BlueprintDomain.SCREENPLAY_EVALUATION and key != "quality_evaluation_6_aspects":
             continue
         if domain is BlueprintDomain.SCREENPLAY_PRODUCTION and key == "quality_evaluation_6_aspects":
+            continue
+        if not include_cold_open and domain is BlueprintDomain.SCREENPLAY_PRODUCTION and any(
+            m in str(key).lower() for m in _COLD_OPEN_MARKERS
+        ):
             continue
         directives = pillar.get("directives") if isinstance(pillar, dict) else None
         for directive in directives or []:
@@ -132,6 +166,7 @@ def domain_context_block(
     domain: BlueprintDomain = BlueprintDomain.SCREENPLAY_PRODUCTION,
     phase: str = "treatment",
     max_chars: int | None = None,
+    act_number: int | None = None,
 ) -> str:
     """Budgeted, domain-separated blueprint context for one generation phase.
 
@@ -174,7 +209,7 @@ def domain_context_block(
         return True
 
     pillar_budget_end = int(budget * 0.55)
-    for line in _pillar_lines(manifest, domain):
+    for line in _pillar_lines(manifest, domain, phase=phase, act_number=act_number):
         if used >= pillar_budget_end:
             break
         _append(line)
@@ -193,10 +228,13 @@ def phase_blueprint_block(
     *,
     phase: str = "treatment",
     max_chars: int | None = None,
+    act_number: int | None = None,
 ) -> str:
     """Resolve the production-path context block for a phase."""
     domain = _PHASE_DOMAIN.get(phase, BlueprintDomain.SCREENPLAY_PRODUCTION)
-    return domain_context_block(manifest, domain=domain, phase=phase, max_chars=max_chars)
+    return domain_context_block(
+        manifest, domain=domain, phase=phase, max_chars=max_chars, act_number=act_number
+    )
 
 
 def estimate_tokens(text: str) -> int:

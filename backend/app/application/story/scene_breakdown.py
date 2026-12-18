@@ -1,8 +1,12 @@
 """50-scene structural breakdown engine (TASKS.md TASK-012).
 
 Turns a story arc into the canonical scene list: exactly ``total_scenes``
-scenes (50 by default), every scene strictly calibrated to 5.0 seconds,
-each carrying an act code, beat type, slugline and timecode range.
+scenes (50 by default), each carrying an act code, beat type, slugline and
+timecode range. Scene durations follow the Screenwriter v6.1 dynamic
+convention (``< 10s`` per scene): an explicit valid duration is preserved
+verbatim, values ``>= 10s`` clamp to ``9.0s`` with a
+``scene_duration_clamped`` warning/flag, and missing/invalid values derive
+a per-scene duration from act pacing and beat content in ``[6.0, 9.5]``.
 
 Design rules
 ------------
@@ -20,6 +24,8 @@ Design rules
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 from dataclasses import dataclass
 from typing import Any, Mapping
@@ -46,8 +52,23 @@ PREMISE = (
     "to move and the child carrying it."
 )
 
+logger = logging.getLogger(__name__)
+
 CANONICAL_TOTAL_SCENES = 50
+#: Legacy flat duration retained only so persisted payloads and imports
+#: referencing it keep working; breakdowns no longer default to or pin to it.
 CANONICAL_SCENE_DURATION_SECONDS = 5.0
+#: Dynamic ``< 10s`` convention, mirroring Screenwriter v6.1
+#: (``screenwriter.SCENE_DURATION_*``): derived durations band to
+#: ``[SCENE_DURATION_MIN_SECONDS, SCENE_DURATION_MAX_SECONDS]`` and explicit
+#: values ``>= SCENE_DURATION_STRICT_MAX_SECONDS`` clamp to
+#: ``SCENE_DURATION_CLAMP_SECONDS``.
+SCENE_DURATION_STRICT_MAX_SECONDS = 10.0
+SCENE_DURATION_MAX_SECONDS = 9.5
+SCENE_DURATION_MIN_SECONDS = 6.0
+SCENE_DURATION_CLAMP_SECONDS = 9.0
+#: Per-act pacing bases, mirroring ``screenwriter._determine_scene_duration``.
+_ACT_DURATION_BASE_SECONDS: dict[int, float] = {1: 7.0, 2: 8.0, 3: 8.5, 4: 9.0}
 DEFAULT_SLUG = "INT./EXT. - UNNAMED LOCATION - DAY"
 
 
@@ -161,7 +182,14 @@ class BreakdownAct(ValueObject):
 
 @dataclass(frozen=True)
 class SceneBreakdown(ValueObject):
-    """Immutable 50-scene structural breakdown of a story arc."""
+    """Immutable 50-scene structural breakdown of a story arc.
+
+    ``duration_per_scene_seconds`` is the uniform scene duration when an
+    explicit duration was supplied (or clamped); for derived dynamic
+    breakdowns it is the rounded mean of the per-scene durations.
+    ``scene_duration_clamped`` is True when an explicit ``>= 10s`` input
+    was clamped to the ``9.0s`` dynamic ceiling.
+    """
 
     premise: str
     title: str
@@ -169,6 +197,7 @@ class SceneBreakdown(ValueObject):
     duration_per_scene_seconds: float
     scenes: tuple[BreakdownScene, ...]
     acts: tuple[BreakdownAct, ...]
+    scene_duration_clamped: bool = False
 
     # -- derived shape -------------------------------------------------------
 
@@ -251,6 +280,7 @@ class SceneBreakdown(ValueObject):
             "scene_count": self.scene_count,
             "act_count": self.act_count,
             "duration_per_scene_seconds": self.duration_per_scene_seconds,
+            "scene_duration_clamped": self.scene_duration_clamped,
             "total_duration_seconds": self.total_duration_seconds,
             "scenes": [scene.to_dict() for scene in self.scenes],
             "acts": [act.to_dict() for act in self.acts],
@@ -284,17 +314,37 @@ class SceneBreakdown(ValueObject):
                     "actual": len(scene_dicts),
                 },
             )
+        rebuilt_scenes = tuple(BreakdownScene.from_dict(item) for item in scene_dicts)
+        raw_per_scene = data.get("duration_per_scene_seconds")
+        if raw_per_scene is None:
+            # Legacy payloads without the field: infer from the scenes
+            # (uniform value, else rounded mean) instead of assuming 5.0s.
+            if rebuilt_scenes:
+                per_scene = round(
+                    sum(s.duration_seconds for s in rebuilt_scenes)
+                    / len(rebuilt_scenes),
+                    2,
+                )
+            else:
+                per_scene = SCENE_DURATION_CLAMP_SECONDS
+        elif isinstance(raw_per_scene, bool):
+            raise BusinessRuleValidationException(
+                "Scene duration must be a number strictly under 10 seconds.",
+                code="SCENE_BREAKDOWN_INVALID_DURATION",
+                details={"scene_duration_seconds": raw_per_scene},
+            )
+        else:
+            per_scene = float(raw_per_scene)
         breakdown = cls(
             premise=str(data["premise"]),
             title=str(data.get("title", "")),
             logline=str(data.get("logline", "")),
-            duration_per_scene_seconds=float(
-                data.get(
-                    "duration_per_scene_seconds", CANONICAL_SCENE_DURATION_SECONDS
-                )
-            ),
-            scenes=tuple(BreakdownScene.from_dict(item) for item in scene_dicts),
+            duration_per_scene_seconds=per_scene,
+            scenes=rebuilt_scenes,
             acts=tuple(BreakdownAct.from_dict(item) for item in data["acts"]),
+            scene_duration_clamped=bool(
+                data.get("scene_duration_clamped", data.get("duration_clamped", False))
+            ),
         )
         breakdown.validate()
         return breakdown
@@ -303,22 +353,51 @@ class SceneBreakdown(ValueObject):
 
     def validate(self) -> None:
         """Raise ``BusinessRuleValidationException`` if a contract is broken."""
-        if self.duration_per_scene_seconds != CANONICAL_SCENE_DURATION_SECONDS:
+        per_scene = self.duration_per_scene_seconds
+        if (
+            isinstance(per_scene, bool)
+            or not isinstance(per_scene, (int, float))
+            or not math.isfinite(per_scene)
+            or not 0 < per_scene < SCENE_DURATION_STRICT_MAX_SECONDS
+        ):
             raise BusinessRuleValidationException(
-                "Scene duration must be calibrated to 5.0 seconds.",
+                "Scene duration must be positive and strictly under 10 seconds.",
                 code="SCENE_BREAKDOWN_INVALID_DURATION",
-                details={
-                    "scene_duration_seconds": self.duration_per_scene_seconds
-                },
+                details={"scene_duration_seconds": per_scene},
             )
         for scene in self.scenes:
-            if scene.duration_seconds != CANONICAL_SCENE_DURATION_SECONDS:
+            duration = scene.duration_seconds
+            if (
+                isinstance(duration, bool)
+                or not isinstance(duration, (int, float))
+                or not math.isfinite(duration)
+                or not 0 < duration < SCENE_DURATION_STRICT_MAX_SECONDS
+            ):
                 raise BusinessRuleValidationException(
-                    f"Scene {scene.scene_number} must be exactly 5.0 seconds.",
+                    f"Scene {scene.scene_number} duration must be positive "
+                    "and strictly under 10 seconds.",
                     code="SCENE_BREAKDOWN_INVALID_DURATION",
                     details={
-                        "scene_duration_seconds": scene.duration_seconds,
+                        "scene_duration_seconds": duration,
                         "scene_number": scene.scene_number,
+                    },
+                )
+        if self.scenes:
+            unique = {round(s.duration_seconds, 2) for s in self.scenes}
+            if len(unique) == 1:
+                expected = next(iter(unique))
+            else:
+                expected = round(
+                    sum(s.duration_seconds for s in self.scenes) / len(self.scenes),
+                    2,
+                )
+            if round(per_scene, 2) != expected:
+                raise BusinessRuleValidationException(
+                    "duration_per_scene_seconds must match the scene durations.",
+                    code="SCENE_BREAKDOWN_INVALID_DURATION",
+                    details={
+                        "scene_duration_seconds": per_scene,
+                        "expected": expected,
                     },
                 )
         if [scene.scene_number for scene in self.scenes] != list(
@@ -360,13 +439,80 @@ def normalize_slugline(value: Any) -> str:
     return text.strip()
 
 
+def _resolve_explicit_duration(value: Any) -> tuple[float | None, bool]:
+    """Resolve an explicit per-scene duration to a strict ``< 10s`` value.
+
+    Returns ``(seconds, clamped)``. A positive finite value ``< 10`` is
+    preserved (rounded to 2dp, ``clamped=False``). Values ``>= 10`` clamp
+    to ``9.0s`` with a ``scene_duration_clamped`` warning. ``None``,
+    booleans, non-numeric and non-positive values return ``(None, False)``
+    meaning "no explicit duration": callers derive one dynamically.
+    Mirrors ``screenwriter.resolve_dynamic_duration`` semantics.
+    """
+    if value is None or isinstance(value, bool):
+        return None, False
+    try:
+        numeric = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None, False
+    if math.isnan(numeric) or math.isinf(numeric) or numeric <= 0:
+        return None, False
+    if numeric >= SCENE_DURATION_STRICT_MAX_SECONDS:
+        logger.warning(
+            "scene_duration_clamped raw=%s resolved=%s reason=>=10s",
+            value,
+            SCENE_DURATION_CLAMP_SECONDS,
+        )
+        return SCENE_DURATION_CLAMP_SECONDS, True
+    return round(numeric, 2), False
+
+
+def derive_breakdown_scene_duration(
+    act_number: int,
+    *,
+    narrative_function: str = "",
+    is_key_turn: bool = False,
+    position_in_act: int = 0,
+    act_scene_count: int = 1,
+) -> float:
+    """Derive one scene's dynamic duration from act pacing and beat content.
+
+    Starts from the per-act base (mirroring
+    ``screenwriter._determine_scene_duration``), adds a beat-content term
+    from the narrative-function length, a within-act pacing ramp, and a
+    key-turn bump, then bands the result to ``[6.0, 9.5]`` so it is always
+    strictly ``< 10s`` and varies by scene instead of pinning to a flat
+    constant. Deterministic: the same inputs always yield the same value.
+    """
+    base = _ACT_DURATION_BASE_SECONDS.get(act_number, 8.0)
+    content_words = len(str(narrative_function or "").split())
+    content_seconds = content_words / 20.0
+    if act_scene_count > 1:
+        ramp = 0.8 * (position_in_act / (act_scene_count - 1))
+    else:
+        ramp = 0.0
+    key_bump = 0.5 if is_key_turn else 0.0
+    raw = base + content_seconds * 0.5 + ramp * 0.5 + key_bump
+    return round(
+        max(SCENE_DURATION_MIN_SECONDS, min(SCENE_DURATION_MAX_SECONDS, raw)), 2
+    )
+
+
 def compute_scene_timing(
     scene_number: int,
-    scene_duration_seconds: float = CANONICAL_SCENE_DURATION_SECONDS,
+    scene_duration_seconds: Any = None,
     *,
     available_seconds: float | None = None,
+    durations: Any = None,
 ) -> tuple[float, float]:
-    """Return ``(start_seconds, end_seconds)`` for a 1-based scene number."""
+    """Return ``(start_seconds, end_seconds)`` for a 1-based scene number.
+
+    With ``durations`` (a per-scene duration sequence) the timing is the
+    cumulative sum of preceding scenes, matching dynamic breakdowns.
+    Otherwise ``scene_duration_seconds`` is the explicit uniform duration
+    (``>= 10s`` clamps to ``9.0s``); it is required in that mode since a
+    bare scene number carries no act/beat context to derive from.
+    """
     if isinstance(scene_number, bool) or not isinstance(scene_number, int):
         raise BusinessRuleValidationException(
             "scene_number must be an integer.",
@@ -379,8 +525,39 @@ def compute_scene_timing(
             code="SCENE_BREAKDOWN_INVALID_SCENE",
             details={"scene_number": scene_number},
         )
-    start = float((scene_number - 1) * scene_duration_seconds)
-    return start, float(start + scene_duration_seconds)
+    if durations is not None:
+        sequence = [float(d) for d in durations]
+        for index, duration in enumerate(sequence, start=1):
+            if (
+                not math.isfinite(duration)
+                or not 0 < duration < SCENE_DURATION_STRICT_MAX_SECONDS
+            ):
+                raise BusinessRuleValidationException(
+                    "Scene durations must be positive and strictly under 10 seconds.",
+                    code="SCENE_BREAKDOWN_INVALID_DURATION",
+                    details={
+                        "scene_duration_seconds": duration,
+                        "scene_number": index,
+                    },
+                )
+        if scene_number > len(sequence):
+            raise BusinessRuleValidationException(
+                "scene_number is outside the durations sequence.",
+                code="SCENE_BREAKDOWN_INVALID_SCENE",
+                details={"scene_number": scene_number},
+            )
+        start = round(sum(sequence[: scene_number - 1]), 2)
+        return start, round(start + sequence[scene_number - 1], 2)
+    uniform, _clamped = _resolve_explicit_duration(scene_duration_seconds)
+    if uniform is None:
+        raise BusinessRuleValidationException(
+            "scene_duration_seconds must be a positive duration strictly "
+            "under 10 seconds (or pass durations for cumulative timing).",
+            code="SCENE_BREAKDOWN_INVALID_DURATION",
+            details={"scene_duration_seconds": scene_duration_seconds},
+        )
+    start = round(float((scene_number - 1) * uniform), 2)
+    return start, round(start + uniform, 2)
 
 
 def _format_timecode(total_seconds: float) -> str:
@@ -407,16 +584,6 @@ def _clean_premise(premise: Any) -> str:
             details={"field": "premise", "max_length": MAX_PREMISE_LENGTH},
         )
     return cleaned
-
-
-def _validate_duration(value: Any) -> float:
-    if isinstance(value, bool) or value != CANONICAL_SCENE_DURATION_SECONDS:
-        raise BusinessRuleValidationException(
-            "Scene duration must be calibrated to exactly 5.0 seconds.",
-            code="SCENE_BREAKDOWN_INVALID_DURATION",
-            details={"scene_duration_seconds": value},
-        )
-    return float(value)
 
 
 def _validate_total_scenes(value: Any) -> int:
@@ -448,7 +615,7 @@ def build_scene_breakdown(
     title: str = "",
     logline: str = "",
     total_scenes: int | None = None,
-    scene_duration_seconds: float = CANONICAL_SCENE_DURATION_SECONDS,
+    scene_duration_seconds: float | None = None,
     arc: StoryArc | None = None,
     sluglines: Mapping[int, str | None] | None = None,
 ) -> SceneBreakdown:
@@ -460,13 +627,20 @@ def build_scene_breakdown(
         logline: Optional expanded logline.
         total_scenes: Scene count (12-500, canonical 50). Ignored when an
             ``arc`` is supplied, unless it conflicts with the arc total.
-        scene_duration_seconds: Per-scene duration; must be exactly 5.0.
+        scene_duration_seconds: Optional uniform per-scene duration. A
+            positive value strictly under 10s is preserved verbatim;
+            values ``>= 10s`` clamp to ``9.0s`` (flagged via
+            ``scene_duration_clamped``); ``None``/missing/invalid values
+            derive each scene's duration dynamically from act pacing and
+            beat content, always strictly ``< 10s``.
         arc: Pre-built story arc driving act ranges and key turns.
         sluglines: Optional per-scene sluglines, keyed by scene number.
             Blank entries fall back to the deterministic default slugline.
     """
     premise_text = _clean_premise(premise)
-    duration = _validate_duration(scene_duration_seconds)
+    uniform_duration, duration_clamped = _resolve_explicit_duration(
+        scene_duration_seconds
+    )
     if arc is not None and not isinstance(arc, StoryArc):
         raise BusinessRuleValidationException(
             "arc must be a StoryArc instance.",
@@ -524,19 +698,38 @@ def build_scene_breakdown(
         beats_by_scene.setdefault(beat.scene, beat)
 
     scenes: list[BreakdownScene] = []
+    cursor_seconds = 0.0
     for act in acts:
-        carry_beat_type = ""
-        for scene_number in range(act.scene_start, act.scene_end + 1):
+        carry_beat: Any = None
+        for position_in_act, scene_number in enumerate(
+            range(act.scene_start, act.scene_end + 1)
+        ):
             beat = beats_by_scene.get(scene_number)
             if beat is not None:
-                carry_beat_type = beat.beat_type
+                carry_beat = beat
                 beat_type = beat.beat_type
                 is_key_turn = beat.beat_type in KEY_SCENE_TYPES
             else:
-                beat_type = carry_beat_type or "development"
+                beat_type = (
+                    carry_beat.beat_type if carry_beat is not None else "development"
+                )
                 is_key_turn = False
             normalized = normalize_slugline(supplied.get(scene_number))
-            start, end = compute_scene_timing(scene_number, duration)
+            if uniform_duration is not None:
+                scene_duration = uniform_duration
+            else:
+                scene_duration = derive_breakdown_scene_duration(
+                    act.ordinal,
+                    narrative_function=(
+                        carry_beat.narrative_function if carry_beat is not None else ""
+                    ),
+                    is_key_turn=is_key_turn,
+                    position_in_act=position_in_act,
+                    act_scene_count=act.scene_count,
+                )
+            start = cursor_seconds
+            end = cursor_seconds + scene_duration
+            cursor_seconds = end
             scenes.append(
                 BreakdownScene(
                     scene_number=scene_number,
@@ -545,19 +738,28 @@ def build_scene_breakdown(
                     beat_type=beat_type,
                     is_key_turn=is_key_turn,
                     slugline=normalized or DEFAULT_SLUG,
-                    duration_seconds=duration,
+                    duration_seconds=scene_duration,
                     timecode_in=_format_timecode(start),
                     timecode_out=_format_timecode(end),
                 )
             )
 
+    if uniform_duration is not None:
+        per_scene_seconds = uniform_duration
+    elif scenes:
+        per_scene_seconds = round(
+            sum(scene.duration_seconds for scene in scenes) / len(scenes), 2
+        )
+    else:
+        per_scene_seconds = SCENE_DURATION_CLAMP_SECONDS
     breakdown = SceneBreakdown(
         premise=premise_text,
         title=str(title or "").strip(),
         logline=str(logline or "").strip(),
-        duration_per_scene_seconds=duration,
+        duration_per_scene_seconds=per_scene_seconds,
         scenes=tuple(scenes),
         acts=acts,
+        scene_duration_clamped=duration_clamped,
     )
     breakdown.validate()
     return breakdown
@@ -574,7 +776,7 @@ class SceneBreakdownCommand:
 
     project_id: UUID
     total_scenes: int | None = None
-    duration_seconds: float = CANONICAL_SCENE_DURATION_SECONDS
+    duration_seconds: float | None = None
     sluglines: Mapping[int, str | None] | None = None
 
 
@@ -643,6 +845,10 @@ __all__ = [
     "CANONICAL_TOTAL_SCENES",
     "DEFAULT_SLUG",
     "PREMISE",
+    "SCENE_DURATION_CLAMP_SECONDS",
+    "SCENE_DURATION_MAX_SECONDS",
+    "SCENE_DURATION_MIN_SECONDS",
+    "SCENE_DURATION_STRICT_MAX_SECONDS",
     "BreakdownAct",
     "BreakdownScene",
     "SceneBreakdown",
@@ -650,5 +856,6 @@ __all__ = [
     "SceneBreakdownService",
     "build_scene_breakdown",
     "compute_scene_timing",
+    "derive_breakdown_scene_duration",
     "normalize_slugline",
 ]
