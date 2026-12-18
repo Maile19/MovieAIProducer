@@ -54,9 +54,13 @@ def test_treatment_stale_only_on_total_mismatch():
 
 
 def test_treatment_stale_unknown_totals_are_not_stale():
-    # Missing/unparseable saved totals must not churn regeneration.
+    # Absent treatment: nothing saved, so not stale. A saved treatment
+    # with a missing/unparseable total IS stale for an explicit request
+    # (legacy treatments must regenerate instead of silently degrading
+    # to derived scaffolds at unknown scale).
     assert is_treatment_stale_for_total({}, 450) is False
     assert is_treatment_stale_for_total(None, 450) is False
-    assert is_treatment_stale_for_total({"total_scenes": "x"}, 450) is False
+    assert is_treatment_stale_for_total({"total_scenes": "x"}, 450) is True
+    assert is_treatment_stale_for_total({"logline": "legacy"}, 450) is True
     assert is_treatment_stale_for_total({"total_scenes": 50}, None) is False
     assert is_treatment_stale_for_total({"total_scenes": 50}, "x") is False

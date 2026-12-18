@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 import uuid
 
-from sqlalchemy import Float, ForeignKey, Integer, JSON, String, Text
+from sqlalchemy import Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.app.infrastructure.database.base import Base
@@ -9,9 +9,14 @@ from backend.app.infrastructure.database.types import GUID, UTCDateTime
 
 
 class SceneModel(Base):
-    """50-Scene Storyboard blueprint node organized into 4 Acts."""
+    """Storyboard blueprint node organized into acts (scale-variable)."""
 
     __tablename__ = "scenes"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "scene_number", name="uq_scenes_project_scene_number"
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(
         GUID,

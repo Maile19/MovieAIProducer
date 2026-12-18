@@ -1188,8 +1188,10 @@ def is_treatment_stale_for_total(treatment: Any, total_scenes: Any) -> bool:
     ranges; when the caller now requests a different total (e.g. resume
     at 450 under a treatment built for 50), the stale treatment's beat
     sheet covers only the old range. Callers regenerate the treatment
-    in that case. Missing/unparseable totals count as unknown (not
-    stale) so legacy treatments are not churned on every request.
+    in that case. A non-empty treatment with a missing/unparseable total
+    is also stale for any explicit request: its act bounds were planned
+    for an unknown scale, and reusing it silently falls back to derived
+    scaffolds. Only an absent/empty treatment is not "stale".
     """
     if not isinstance(treatment, dict) or not treatment:
         return False
@@ -1200,7 +1202,7 @@ def is_treatment_stale_for_total(treatment: Any, total_scenes: Any) -> bool:
     try:
         saved = int(treatment.get("total_scenes"))  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        return False
+        return True
     return saved != requested
 
 
@@ -1922,6 +1924,120 @@ Your core directives:
 6. Strict Valid JSON: Output STRICT valid JSON conforming exactly to the requested schema. No commentary, markdown prose, or preamble outside the JSON."""
 
 
+# --- Provider rate-limit hardening (shared across engine instances) ---
+# A 200-450 scene run fires dozens of back-to-back calls through one
+# 9Router credential. Pacing + cooldown state lives at module level so
+# parallel generations in this process cannot burst the same upstream
+# key, and the provider's own reset window is honoured in full: capped
+# retries past a 429 are what escalate a throttle into a suspension.
+_MODEL_LAST_CALL_AT: dict[str, float] = {}
+_MODEL_COOLDOWN_UNTIL: dict[str, float] = {}
+_MODEL_PACING_LOCKS: dict[int, asyncio.Lock] = {}
+
+
+def _model_pacing_lock() -> asyncio.Lock:
+    # One lock per running event loop (tests drive several loops).
+    loop = asyncio.get_running_loop()
+    key = id(loop)
+    lock = _MODEL_PACING_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MODEL_PACING_LOCKS[key] = lock
+    return lock
+
+
+def _llm_min_interval_s() -> float:
+    try:
+        return max(0.0, float(os.environ.get("POLYA_LLM_MIN_INTERVAL_S", "2.0")))
+    except ValueError:
+        return 2.0
+
+
+def _llm_max_cooldown_s() -> float:
+    try:
+        return max(60.0, float(os.environ.get("POLYA_LLM_MAX_COOLDOWN_S", "1800")))
+    except ValueError:
+        return 1800.0
+
+
+def _parse_provider_retry_delay(resp: Any) -> float | None:
+    """Provider-dictated wait: Retry-After header first, then body hints."""
+    headers = getattr(resp, "headers", {}) or {}
+    retry_after = headers.get("retry-after") or headers.get("Retry-After")
+    if retry_after:
+        retry_after = str(retry_after).strip()
+        try:
+            return max(0.0, float(retry_after))
+        except ValueError:
+            try:
+                from email.utils import parsedate_to_datetime
+
+                when = parsedate_to_datetime(retry_after)
+                if when is not None:
+                    if when.tzinfo is None:
+                        when = when.replace(tzinfo=timezone.utc)
+                    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+            except Exception:
+                pass
+    body = str(getattr(resp, "text", "") or "")
+    match = re.search(r"(?:reset after|try again in|retry after)\s+(\d+(?:\.\d+)?)\s*s", body, re.I)
+    if match:
+        return float(match.group(1))
+    return None
+
+
+_MODEL_FAILURE_LOG: Any = None  # Path override for tests; resolved lazily
+
+
+def _model_failure_log_path():
+    global _MODEL_FAILURE_LOG
+    if _MODEL_FAILURE_LOG is None:
+        from pathlib import Path
+
+        _MODEL_FAILURE_LOG = (
+            Path(__file__).resolve().parents[3] / "logs" / "llm-model-failures.log"
+        )
+    return _MODEL_FAILURE_LOG
+
+
+def _record_model_failure(phase: str, model: str, kind: str, detail: str, action: str) -> None:
+    """Append-only record of AI model/combo failures (best-effort)."""
+    try:
+        path = _model_failure_log_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        line = (
+            f"{stamp} phase={phase} model={model} error={kind} "
+            f"action={action} detail={str(detail)[:200]!r}\n"
+        )
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except Exception:
+        pass  # telemetry must never break generation
+
+
+# Per-attempt HTTP timeout caps by phase: a hanging member must surface
+# fast enough for fallback rotation to fit inside the batch deadline.
+# Override per phase with POLYA_LLM_TIMEOUT_<PHASE>_S.
+_PHASE_ATTEMPT_TIMEOUT_CAPS: dict[str, float] = {
+    "treatment": 600.0,
+    "beat_sheet": 240.0,
+    "scene": 300.0,
+    "act": 300.0,
+    "dialogue": 240.0,
+}
+
+
+def _phase_attempt_timeout_cap(phase: str) -> float:
+    env = os.environ.get(f"POLYA_LLM_TIMEOUT_{phase.upper()}_S")
+    if env:
+        try:
+            return max(10.0, float(env))
+        except ValueError:
+            pass
+    return _PHASE_ATTEMPT_TIMEOUT_CAPS.get(phase, 0.0) or float("inf")
+
+
 class PolyaScreenwriterEngine:
     """Domain service executing Polya AI Screenwriter LLM requests with resilient parsing."""
 
@@ -1943,6 +2059,9 @@ class PolyaScreenwriterEngine:
         # An explicit per-request model overrides phase routing for this
         # request (see _phase_model); provenance still records the phase.
         self._explicit_model_override = bool(_override_model)
+        self.model_fallbacks = str(
+            getattr(settings, "screenwriter_model_fallbacks", "") or ""
+        )
         env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS")
         if timeout is not None:
             self.timeout = timeout
@@ -2103,6 +2222,130 @@ class PolyaScreenwriterEngine:
         )
         return diagnostics
 
+    async def _resolve_required_beats(
+        self,
+        treatment: dict[str, Any] | None,
+        *,
+        bounds: list[tuple[int, int]],
+        start_scene: int,
+        end_scene: int,
+        total_scenes: int,
+        contract: Any = None,
+        project_context: Any = None,
+        characters: list[dict[str, Any]] | None = None,
+        act_number: int | None = None,
+        label: str = "scene generation",
+    ) -> tuple[list[Any], str]:
+        """Resolve beats covering ``start_scene..end_scene`` or hard-fail.
+
+        Production scale (``total_scenes > BEAT_SHEET_LLM_MAX_SINGLE_CALL``)
+        must never fall back to ``derive_beat_scaffold``: a legacy/missing
+        beat sheet there would turn a 100/200-scene run into repeated
+        template beats. Missing/defective coverage triggers per-act LLM
+        fill for only the intersecting windows; if fill is unavailable or
+        fails, raise ``ValueError`` (handlers map it to 422). At/below the
+        single-call threshold the recorded deterministic scaffold remains
+        available for legacy treatments and small fixtures.
+        """
+        from backend.app.domain.scene_beat_sheet import (
+            BEAT_SHEET_LLM_MAX_SINGLE_CALL,
+            beats_for_range,
+            beats_from_payload,
+            derive_beat_scaffold,
+            validate_beats_for_range,
+        )
+
+        treatment_dict = treatment or {}
+        start_scene = int(start_scene)
+        end_scene = int(end_scene)
+        total_scenes = int(total_scenes)
+        all_beats = beats_from_payload(treatment_dict)
+        needed = beats_for_range(all_beats, start_scene, end_scene)
+        errors = validate_beats_for_range(
+            needed,
+            start=start_scene,
+            end=end_scene,
+            act_number=act_number,
+            total_scenes=total_scenes,
+            extracted_scene_numbers=[b.scene_number for b in all_beats],
+        )
+        if not errors:
+            return all_beats, "llm_treatment"
+
+        if total_scenes <= BEAT_SHEET_LLM_MAX_SINGLE_CALL:
+            scaffold = derive_beat_scaffold(
+                treatment_dict,
+                total_scenes=total_scenes,
+                act_bounds=bounds,
+                retention_blocks=list(contract.retention_blocks)
+                if contract is not None and getattr(contract, "retention_blocks", None) is not None
+                else None,
+                ledger=_extract_active_ledger(treatment_dict, contract),
+            )
+            logger.warning(
+                "required_beats_derived_scaffold label=%s scenes=%s-%s total_scenes=%s errors=%s",
+                label,
+                start_scene,
+                end_scene,
+                total_scenes,
+                errors[:3],
+            )
+            return scaffold, "derived_scaffold"
+
+        cast_str, _names = self._format_cast_continuity_context(
+            project_context=project_context,
+            characters=characters,
+            act_number=act_number,
+            total_acts=len(bounds) or None,
+        )
+        try:
+            filled = await self._generate_beat_sheet_per_act(
+                treatment_dict,
+                bounds=bounds,
+                contract=contract,
+                cast_str=cast_str,
+                window_filter=(start_scene, end_scene),
+            )
+        except Exception as exc:
+            raise ValueError(
+                f"Scene beat sheet unavailable for {label} "
+                f"(total_scenes={total_scenes} > {BEAT_SHEET_LLM_MAX_SINGLE_CALL}): "
+                f"treatment has no valid LLM beats for scenes {start_scene}-{end_scene} "
+                f"({'; '.join(errors[:2])}) and per-act fill failed: {exc}. "
+                "Regenerate the master treatment instead of generating "
+                "template/scaffold scenes."
+            ) from exc
+
+        merged: dict[int, Any] = {b.scene_number: b for b in all_beats}
+        for beat in filled:
+            merged[int(beat.scene_number)] = beat
+        merged_beats = [merged[k] for k in sorted(merged)]
+        merged_needed = beats_for_range(merged_beats, start_scene, end_scene)
+        fill_errors = validate_beats_for_range(
+            merged_needed,
+            start=start_scene,
+            end=end_scene,
+            act_number=act_number,
+            total_scenes=total_scenes,
+            extracted_scene_numbers=[b.scene_number for b in merged_beats],
+        )
+        if fill_errors:
+            raise ValueError(
+                f"Scene beat sheet unavailable for {label} "
+                f"(total_scenes={total_scenes} > {BEAT_SHEET_LLM_MAX_SINGLE_CALL}): "
+                f"per-act fill did not cover scenes {start_scene}-{end_scene}: "
+                f"{'; '.join(fill_errors[:3])}. "
+                "Regenerate the master treatment instead of generating "
+                "template/scaffold scenes."
+            )
+        self._genlog(
+            "beat_sheet",
+            f"Beat sheet per-act fill selesai untuk scenes {start_scene}–{end_scene} "
+            f"({len(merged_needed)} beat, total {total_scenes} scene)",
+            level="success",
+        )
+        return merged_beats, "llm_per_act_fill"
+
     async def _generate_beat_sheet_per_act(
         self,
         treatment: dict[str, Any],
@@ -2110,6 +2353,7 @@ class PolyaScreenwriterEngine:
         bounds: list[tuple[int, int]],
         contract: Any = None,
         cast_str: str = "",
+        window_filter: tuple[int, int] | None = None,
     ) -> list[Any]:
         """Per-act LLM beat fill for large films (Phase 2 strict path).
 
@@ -2132,12 +2376,18 @@ class PolyaScreenwriterEngine:
 
         collected: list[SceneBeat] = []
         _film_total = max((e for _s, e in bounds), default=0)
+        _windows = beat_fill_windows(bounds)
+        if window_filter is not None:
+            _lo, _hi = int(window_filter[0]), int(window_filter[1])
+            _windows = [
+                w for w in _windows if not (w[2] < _lo or w[1] > _hi)
+            ]
         self._genlog(
             "beat_sheet",
-            f"Beat sheet per-act fill dimulai untuk {len(bounds)} act "
+            f"Beat sheet per-act fill dimulai untuk {len(_windows)} window "
             f"(total {_film_total} scene, model {self._phase_model('beat_sheet')})…",
         )
-        for act_idx, start, end in beat_fill_windows(bounds):
+        for act_idx, start, end in _windows:
             act_info = next(
                 (a for a in (treatment.get("acts") or []) if isinstance(a, dict) and int(a.get("act_number") or 0) == act_idx),
                 {},
@@ -2291,10 +2541,89 @@ class PolyaScreenwriterEngine:
         timeout = self.batch_timeout if batch_timeout is None else float(batch_timeout)
         return time.monotonic() + timeout if timeout and timeout > 0 else None
 
+    def _deadline_credits(self) -> dict[float, float]:
+        credits = getattr(self, "_deadline_credit_s", None)
+        if credits is None:
+            credits = {}
+            self._deadline_credit_s = credits
+        return credits
+
+    def _effective_deadline(self, deadline: float | None) -> float | None:
+        # Provider-mandated pauses earn deadline credit per shared batch
+        # deadline, so idling out a cooldown never burns the batch budget.
+        if deadline is None:
+            return None
+        return deadline + self._deadline_credits().get(deadline, 0.0)
+
+    async def _provider_pause(
+        self, seconds: float, deadline: float | None, phase: str, model: str
+    ) -> None:
+        """Sleep for a provider-dictated pause, extending the batch deadline."""
+        seconds = max(0.0, float(seconds))
+        if seconds <= 0:
+            return
+        if deadline is not None:
+            credits = self._deadline_credits()
+            credits[deadline] = credits.get(deadline, 0.0) + seconds
+        await self._interruptible_sleep(seconds, deadline, phase, model)
+
+    def _fallback_candidates(self, primary: str) -> list[str]:
+        """Ordered combo/API candidates for one logical LLM call.
+
+        Primary routed model first, then the configured 9Router fallback
+        combos. A candidate sitting in a long provider cooldown (>60s) is
+        deprioritised behind cooled-down candidates (stable order), so
+        successive calls rotate across combos instead of queueing behind
+        one throttled pool; hot candidates are still tried last.
+        """
+        fallbacks = [
+            m.strip()
+            for m in str(getattr(self, "model_fallbacks", "") or "").split(",")
+            if m.strip()
+        ]
+        ordered: list[str] = []
+        for m in [primary, *fallbacks]:
+            if m and m not in ordered:
+                ordered.append(m)
+        now = time.monotonic()
+        cooled = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) - now <= 60.0]
+        hot = [m for m in ordered if _MODEL_COOLDOWN_UNTIL.get(m, 0.0) - now > 60.0]
+        return cooled + hot
+
+    async def _respect_provider_pacing(
+        self, model: str, phase: str, deadline: float | None
+    ) -> None:
+        """Wait out the per-model cooldown and enforce the inter-call interval.
+
+        Module-level state paces across engine instances, so concurrent
+        generations cannot burst the same upstream credential. The wait
+        earns deadline credit via _provider_pause.
+        """
+        interval = _llm_min_interval_s()
+        async with _model_pacing_lock():
+            now = time.monotonic()
+            wait = 0.0
+            cooldown_until = _MODEL_COOLDOWN_UNTIL.get(model, 0.0)
+            if cooldown_until > now:
+                wait = max(wait, cooldown_until - now)
+            last_at = _MODEL_LAST_CALL_AT.get(model)
+            if last_at is not None and interval > 0:
+                wait = max(wait, last_at + interval - now)
+            if wait > 0:
+                logger.warning(
+                    "Polya AI provider pacing phase=%s model=%s: waiting %.1fs "
+                    "(cooldown/interval).",
+                    phase,
+                    model,
+                    wait,
+                )
+                await self._provider_pause(wait, deadline, phase, model)
+            _MODEL_LAST_CALL_AT[model] = time.monotonic()
+
     def _check_cancelled(self, phase: str, model: str, deadline: float | None = None) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise asyncio.CancelledError(f"LLM generation cancelled (phase={phase}, model={model})")
-        if deadline is not None and time.monotonic() >= deadline:
+        if deadline is not None and time.monotonic() >= self._effective_deadline(deadline):
             raise TimeoutError(
                 f"LLM batch deadline exceeded (phase={phase}, model={model}): "
                 f"batch_timeout={self.batch_timeout:.0f}s"
@@ -2305,8 +2634,9 @@ class PolyaScreenwriterEngine:
     ) -> None:
         """Sleep that wakes immediately on cancel or batch-deadline expiry."""
         wait_for = max(0.0, float(seconds))
-        if deadline is not None:
-            wait_for = min(wait_for, max(0.0, deadline - time.monotonic()))
+        eff_deadline = self._effective_deadline(deadline)
+        if eff_deadline is not None:
+            wait_for = min(wait_for, max(0.0, eff_deadline - time.monotonic()))
         if self.cancel_event is not None:
             try:
                 await asyncio.wait_for(self.cancel_event.wait(), timeout=wait_for)
@@ -2328,12 +2658,18 @@ class PolyaScreenwriterEngine:
         batch_timeout: float | None = None,
         response_format: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Execute chat completion request with JSON syntax enforcement and 1x auto-retry.
+        """Execute chat completion request with JSON syntax enforcement.
 
         This layer validates SYNTAX only: the response must parse to a JSON
         object (``_clean_and_parse_json``). Content contract (required
         fields, types, scene/beat coverage) is the caller's job, so a
         parseable but schema-wrong payload returns here and fails there.
+
+        Failure handling rotates across 9Router combos: the routed model
+        is tried first (2 attempts, provider cooldown honoured in full),
+        then each configured fallback combo (see _fallback_candidates).
+        A long provider reset (>30s) breaks to the next candidate instead
+        of idling on a throttled pool. Cancel/deadline always propagate.
         """
         url = f"{self.base_url.rstrip('/')}/chat/completions"
         headers = {
@@ -2374,105 +2710,208 @@ class PolyaScreenwriterEngine:
         elif deadline is None and batch_timeout is not None:
             deadline = self._batch_deadline(batch_timeout)
 
+        candidates = self._fallback_candidates(routed_model)
+        attempts_per_candidate = 2
+        active_model = candidates[0]
         raw_content = ""
-        attempts = 2
         last_exc: Exception | None = None
-        resp = None
-        for attempt in range(1, attempts + 1):
-            self._check_cancelled(phase, routed_model, deadline)
-            self.last_call_provenance["attempts"] = attempt
-            # Per-attempt HTTP timeout, capped by the batch remainder.
-            request_timeout = float(self.timeout)
-            if deadline is not None:
-                request_timeout = min(request_timeout, max(0.001, deadline - time.monotonic()))
-            try:
-                async with httpx.AsyncClient(timeout=request_timeout) as client:
-                    post_task = asyncio.ensure_future(client.post(url, headers=headers, json=payload))
-                    waiters = {post_task}
-                    cancel_waiter = None
-                    if self.cancel_event is not None:
-                        cancel_waiter = asyncio.ensure_future(self.cancel_event.wait())
-                        waiters.add(cancel_waiter)
-                    try:
-                        done, _pending = await asyncio.wait(
-                            waiters, timeout=request_timeout, return_when=asyncio.FIRST_COMPLETED
-                        )
-                    except asyncio.CancelledError:
-                        post_task.cancel()
-                        raise
-                    finally:
-                        if cancel_waiter is not None:
-                            cancel_waiter.cancel()
-                    if cancel_waiter is not None and cancel_waiter in done and post_task not in done:
-                        post_task.cancel()
-                        raise asyncio.CancelledError(
-                            f"LLM generation cancelled (phase={phase}, model={routed_model})"
-                        )
-                    if post_task not in done:
-                        post_task.cancel()
-                        if deadline is not None and time.monotonic() >= deadline:
-                            raise TimeoutError(
-                                f"LLM batch deadline exceeded (phase={phase}, model={routed_model}): "
-                                f"attempt timeout {request_timeout:.1f}s"
-                            )
-                        # Plain per-attempt timeout: keep the pre-existing
-                        # transport-timeout retry behaviour below.
-                        raise httpx.ReadTimeout(
-                            f"LLM call timed out after {request_timeout:.1f}s",
-                            request=httpx.Request("POST", url),
-                        )
-                    resp = post_task.result()
-            except asyncio.CancelledError:
-                raise
-            except TimeoutError:
-                # Batch deadline hit inside the wait above: never retry past it.
-                self._check_cancelled(phase, routed_model, deadline)
-                raise
-            except (httpx.TimeoutException, httpx.TransportError) as exc:
-                last_exc = exc
+        candidate_error: Exception | None = None
+        last_http_error: tuple[int, str, str] | None = None
+        succeeded = False
+        for candidate_idx, active_model in enumerate(candidates):
+            if candidate_idx > 0:
                 logger.warning(
-                    "Polya AI completion transport error phase=%s model=%s (attempt %s/%s): %r",
-                    phase, routed_model, attempt, attempts, exc,
+                    "Polya AI LLM fallback phase=%s: %s -> %s (previous combo failed).",
+                    phase,
+                    candidates[candidate_idx - 1],
+                    active_model,
                 )
-                if attempt < attempts:
-                    await self._interruptible_sleep(2.0, deadline, phase, routed_model)
-                    continue
-                raise RuntimeError(
-                    f"Polya AI Screenwriter call failed (phase={phase}, model={routed_model}): {type(exc).__name__}: {exc}"
-                ) from exc
-
-            if resp.status_code != 200:
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < attempts:
-                    # Quota channels report "reset after Ns": honour the
-                    # reset on the SAME model (never a silent downgrade).
-                    _reset_match = re.search(r"reset after (\d+)s", resp.text or "")
-                    _sleep = 2.0
-                    if _reset_match:
-                        _sleep = min(25.0, float(_reset_match.group(1)) + 1.0)
+            payload["model"] = active_model
+            self.last_call_provenance["candidates_tried"] = candidates[: candidate_idx + 1]
+            if active_model != routed_model:
+                self.last_call_provenance["fallback_from"] = routed_model
+            for attempt in range(1, attempts_per_candidate + 1):
+                self._check_cancelled(phase, active_model, deadline)
+                await self._respect_provider_pacing(active_model, phase, deadline)
+                self.last_call_provenance["model"] = active_model
+                self.last_call_provenance["attempts"] = int(
+                    self.last_call_provenance.get("attempts") or 0
+                ) + 1
+                # Per-attempt HTTP timeout, capped by phase and batch remainder.
+                request_timeout = float(self.timeout)
+                _phase_cap = _phase_attempt_timeout_cap(phase)
+                if _phase_cap != float("inf"):
+                    request_timeout = min(request_timeout, _phase_cap)
+                if deadline is not None:
+                    request_timeout = min(request_timeout, max(0.001, deadline - time.monotonic()))
+                try:
+                    async with httpx.AsyncClient(timeout=request_timeout) as client:
+                        post_task = asyncio.ensure_future(client.post(url, headers=headers, json=payload))
+                        waiters = {post_task}
+                        cancel_waiter = None
+                        if self.cancel_event is not None:
+                            cancel_waiter = asyncio.ensure_future(self.cancel_event.wait())
+                            waiters.add(cancel_waiter)
+                        try:
+                            done, _pending = await asyncio.wait(
+                                waiters, timeout=request_timeout, return_when=asyncio.FIRST_COMPLETED
+                            )
+                        except asyncio.CancelledError:
+                            post_task.cancel()
+                            raise
+                        finally:
+                            if cancel_waiter is not None:
+                                cancel_waiter.cancel()
+                        if cancel_waiter is not None and cancel_waiter in done and post_task not in done:
+                            post_task.cancel()
+                            raise asyncio.CancelledError(
+                                f"LLM generation cancelled (phase={phase}, model={active_model})"
+                            )
+                        if post_task not in done:
+                            post_task.cancel()
+                            if deadline is not None and time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"LLM batch deadline exceeded (phase={phase}, model={active_model}): "
+                                    f"attempt timeout {request_timeout:.1f}s"
+                                )
+                            # Plain per-attempt timeout: keep the pre-existing
+                            # transport-timeout retry behaviour below.
+                            raise httpx.ReadTimeout(
+                                f"LLM call timed out after {request_timeout:.1f}s",
+                                request=httpx.Request("POST", url),
+                            )
+                        resp = post_task.result()
+                except asyncio.CancelledError:
+                    raise
+                except TimeoutError:
+                    # Batch deadline hit inside the wait above: never retry past it.
+                    self._check_cancelled(phase, active_model, deadline)
+                    raise
+                except (httpx.TimeoutException, httpx.TransportError) as exc:
+                    last_exc = exc
                     logger.warning(
-                        "Polya AI LLM transient HTTP %s phase=%s model=%s (attempt %s/%s); retrying in %.0fs.",
-                        resp.status_code, phase, routed_model, attempt, attempts, _sleep,
+                        "Polya AI completion transport error phase=%s model=%s (attempt %s/%s): %r",
+                        phase, active_model, attempt, attempts_per_candidate, exc,
                     )
-                    await self._interruptible_sleep(_sleep, deadline, phase, routed_model)
-                    continue
+                    # Any transport failure rotates to the next combo when
+                    # fallbacks remain: retrying a failed/hanging combo
+                    # burns the batch deadline before fallback gets a
+                    # chance. The failed combo also earns a cooldown so
+                    # later calls deprioritise it behind healthy combos.
+                    _is_timeout = isinstance(exc, httpx.TimeoutException)
+                    _next = (
+                        candidates[candidate_idx + 1]
+                        if candidate_idx < len(candidates) - 1
+                        else None
+                    )
+                    if _next is not None:
+                        _MODEL_COOLDOWN_UNTIL[active_model] = time.monotonic() + (
+                            300.0 if _is_timeout else 60.0
+                        )
+                        _record_model_failure(
+                            phase, active_model,
+                            "timeout" if _is_timeout else "transport",
+                            repr(exc), f"fallback:{_next}",
+                        )
+                        candidate_error = exc
+                        break
+                    if attempt < attempts_per_candidate:
+                        await self._interruptible_sleep(2.0, deadline, phase, active_model)
+                        continue
+                    _record_model_failure(
+                        phase, active_model,
+                        "timeout" if _is_timeout else "transport",
+                        repr(exc), "abort",
+                    )
+                    candidate_error = exc
+                    break
+
+                if resp.status_code != 200:
+                    if resp.status_code in (429, 500, 502, 503, 504):
+                        # Honour the provider's own reset window in full (never
+                        # hammer past a 429: capped sleeps are what escalate a
+                        # throttle into a key suspension). The pause earns batch
+                        # deadline credit and is remembered as a per-model
+                        # cooldown for every later call in this process.
+                        _provider_delay = _parse_provider_retry_delay(resp)
+                        if _provider_delay is not None:
+                            _sleep = _provider_delay + 1.0 + random.uniform(0.0, 1.0)
+                        else:
+                            _sleep = min(45.0, 2.0 * (3.0 ** (attempt - 1))) + random.uniform(0.0, 1.0)
+                        _sleep = min(_sleep, _llm_max_cooldown_s())
+                        last_http_error = (resp.status_code, active_model, resp.text[:300])
+                        _MODEL_COOLDOWN_UNTIL[active_model] = time.monotonic() + _sleep
+                        self.last_call_provenance["provider_cooldown_s"] = round(_sleep, 1)
+                        logger.warning(
+                            "Polya AI LLM transient HTTP %s phase=%s model=%s (attempt %s/%s); provider cooldown %.0fs.",
+                            resp.status_code, phase, active_model, attempt, attempts_per_candidate, _sleep,
+                        )
+                        # Long reset with fallbacks remaining: rotate now
+                        # instead of idling; the cooldown still applies to
+                        # later calls that come back to this combo.
+                        _next = (
+                            candidates[candidate_idx + 1]
+                            if candidate_idx < len(candidates) - 1
+                            else None
+                        )
+                        if _next is not None:
+                            _record_model_failure(
+                                phase, active_model, f"http_{resp.status_code}",
+                                resp.text[:200], f"fallback:{_next}",
+                            )
+                            break
+                        if attempt < attempts_per_candidate:
+                            await self._provider_pause(_sleep, deadline, phase, active_model)
+                            continue
+                        _record_model_failure(
+                            phase, active_model, f"http_{resp.status_code}",
+                            resp.text[:200], "abort",
+                        )
+                        break
+                    # 400/401/403/404 etc: this combo/API is unusable for
+                    # this payload (dead member, no credentials, strict
+                    # schema rejection) — rotate to the next combo.
+                    last_http_error = (resp.status_code, active_model, resp.text[:300])
+                    logger.warning(
+                        "Polya AI LLM HTTP %s phase=%s model=%s; rotating to next fallback combo.",
+                        resp.status_code, phase, active_model,
+                    )
+                    _record_model_failure(
+                        phase, active_model, f"http_{resp.status_code}",
+                        resp.text[:200],
+                        f"fallback:{candidates[candidate_idx + 1]}"
+                        if candidate_idx < len(candidates) - 1
+                        else "abort",
+                    )
+                    break
+
+                try:
+                    data = resp.json()
+                    raw_content = data["choices"][0]["message"]["content"]
+                except Exception as exc:
+                    last_exc = exc
+                    raise RuntimeError(
+                        f"Polya AI Screenwriter call failed (phase={phase}, model={active_model}): {exc}"
+                    ) from exc
+                succeeded = True
+                break
+            if succeeded:
+                break
+
+        if not succeeded:
+            if last_http_error is not None:
+                _status, _failed_model, _text = last_http_error
                 raise RuntimeError(
-                    f"Polya AI LLM returned HTTP {resp.status_code} (phase={phase}, model={routed_model}): {resp.text[:300]}"
+                    f"Polya AI LLM returned HTTP {_status} (phase={phase}, model={_failed_model}): {_text}"
                 )
-
-            try:
-                data = resp.json()
-                raw_content = data["choices"][0]["message"]["content"]
-            except Exception as exc:
-                last_exc = exc
+            if candidate_error is not None:
                 raise RuntimeError(
-                    f"Polya AI Screenwriter call failed (phase={phase}, model={routed_model}): {exc}"
-                ) from exc
-            break
-
-        if not raw_content and last_exc is not None:
-            raise RuntimeError(
-                f"Polya AI Screenwriter call failed (phase={phase}, model={routed_model}): {last_exc}"
-            )
+                    f"Polya AI Screenwriter call failed (phase={phase}, model={active_model}): {type(candidate_error).__name__}: {candidate_error}"
+                ) from candidate_error
+            if last_exc is not None:
+                raise RuntimeError(
+                    f"Polya AI Screenwriter call failed (phase={phase}, model={active_model}): {last_exc}"
+                ) from last_exc
 
         parsed = self._clean_and_parse_json(raw_content)
         if parsed is not None:
@@ -2483,7 +2922,7 @@ class PolyaScreenwriterEngine:
                 self.token_ledger.append(
                     {
                         "phase": phase,
-                        "model": routed_model,
+                        "model": active_model,
                         "prompt_chars": _prompt_chars,
                         "estimated_tokens": _est_tokens("x" * _prompt_chars),
                         "response_chars": len(raw_content or ""),
@@ -2515,7 +2954,7 @@ class PolyaScreenwriterEngine:
             )
 
         raise ValueError(
-            f"Could not parse valid JSON from Polya AI response (phase={phase}, model={routed_model}): {raw_content[:400]}"
+            f"Could not parse valid JSON from Polya AI response (phase={phase}, model={active_model}): {raw_content[:400]}"
         )
 
     def _clean_and_parse_json(self, raw_str: str) -> dict[str, Any] | None:
@@ -5292,29 +5731,26 @@ Return a strictly valid JSON object matching this schema:
             scene_duration = min(_determine_scene_duration(act_number, duration_mode), SCENE_DURATION_MAX_SECONDS)
 
         # Phase 2: resolve the scene beat sheet (plan of record). LLM beats
-        # from the treatment win; legacy treatments get a recorded scaffold.
+        # from the treatment win; production scale (>60) hard-fails (or
+        # per-act-fills only this act's windows) instead of scaffolding.
         from backend.app.domain.scene_beat_sheet import (
             beats_for_range,
-            beats_from_payload,
             causal_chain_audit,
-            derive_beat_scaffold,
             normalize_plant_phrases,
         )
 
-        _all_beats = beats_from_payload(treatment)
-        _beat_sheet_source = "llm_treatment" if _all_beats else "derived_scaffold"
-        if not _all_beats:
-            _all_beats = derive_beat_scaffold(
-                treatment or {},
-                total_scenes=int(total_scenes),
-                act_bounds=bounds,
-                retention_blocks=list(contract.retention_blocks) if contract is not None else None,
-                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
-            )
-            logger.warning(
-                "act_beats_derived_scaffold act=%s scenes=%s-%s",
-                act_number, start_scene, end_scene,
-            )
+        _all_beats, _beat_sheet_source = await self._resolve_required_beats(
+            treatment,
+            bounds=bounds,
+            start_scene=start_scene,
+            end_scene=end_scene,
+            total_scenes=int(total_scenes),
+            contract=contract,
+            project_context=project_context,
+            characters=characters,
+            act_number=act_number,
+            label=f"Act {act_number} scenes",
+        )
         _act_beats = beats_for_range(_all_beats, start_scene, end_scene)
         _beats_by_number = {b.scene_number: b for b in _act_beats}
 
@@ -6009,8 +6445,6 @@ Return valid JSON in this exact structure:
         from backend.app.domain.blueprint_presets import BlueprintRuntimeContract
         from backend.app.domain.scene_beat_sheet import (
             beats_for_range,
-            beats_from_payload,
-            derive_beat_scaffold,
             render_beats_for_chunk,
         )
 
@@ -6083,17 +6517,17 @@ Return valid JSON in this exact structure:
 
         from backend.app.domain.scene_beat_sheet import causal_chain_audit
 
-        _all_beats = beats_from_payload(treatment)
-        _beat_sheet_source = "llm_treatment" if _all_beats else "derived_scaffold"
-        if not _all_beats:
-            _all_beats = derive_beat_scaffold(
-                treatment or {},
-                total_scenes=int(total_scenes),
-                act_bounds=bounds,
-                retention_blocks=list(contract.retention_blocks) if contract is not None else None,
-                ledger=_extract_active_ledger(treatment or {}, blueprint_contract),
-            )
-            logger.warning("range_beats_derived_scaffold scenes=%s-%s", start_scene, end_scene)
+        _all_beats, _beat_sheet_source = await self._resolve_required_beats(
+            treatment,
+            bounds=bounds,
+            start_scene=start_scene,
+            end_scene=end_scene,
+            total_scenes=int(total_scenes),
+            contract=contract,
+            project_context=project_context,
+            characters=characters,
+            label=f"scene range {start_scene}-{end_scene}",
+        )
         _range_beats = beats_for_range(_all_beats, start_scene, end_scene)
         _beats_by_number = {b.scene_number: b for b in _range_beats}
 

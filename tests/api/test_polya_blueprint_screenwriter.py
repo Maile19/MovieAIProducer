@@ -141,9 +141,69 @@ def test_generate_act_scenes_chunking_and_intra_act_handover():
     characters = [{"name": "Arya Vance", "role": "Protagonist"}]
     messages_received = []
 
-    # Simulate generating Act 1 of a 100-scene project (Act 1 = scenes 1 to 25
-    # -> CHUNK_SIZE=6: 1-6, 7-12, 13-18, 19-24, 25)
+    # Phase routing: beat_sheet calls are diverted before scene chunking.
+    # At total=100 (>60) the engine now requires a valid LLM beat sheet
+    # (never the scaffold), so this fake answers beat-sheet windows with
+    # full SceneBeat payloads and scene chunks with scene payloads.
+    beat_messages_received = []
+
+    def _fake_beat(start, end):
+        return {
+            "scene_number": 0,
+            "act_number": 1,
+            "slugline": "EXT. PLACE - DAY",
+            "narrative_goal": "Advance the act goal",
+            "dramatic_objective": "Push toward the goal",
+            "character_objective": "Pursue the objective",
+            "conflict": "Opposition blocks progress",
+            "obstacle": "A locked gate",
+            "emotional_state_before": "Hopeful",
+            "emotional_state_after": "Determined",
+            "information_revealed": "A clue surfaces",
+            "decision_or_reversal": "Press on despite risk",
+            "setup_references": [],
+            "payoff_references": [],
+            "continuity_requirements": "Match prior state",
+            "transition_to_next_scene": "Hard cut to next beat",
+            "estimated_duration_seconds": 9.0,
+            "previous_condition": "Starting out",
+            "new_condition": "Closer to goal",
+            "causal_parent_scene": 0,
+            "status_change": "Progress",
+            "misbelief_challenged": "None",
+            "fear_triggered": "None",
+            "price_paid": "Effort",
+            "relationship_before": "Neutral",
+            "relationship_after": "Allied",
+            "emotion_subject": "Arya Vance",
+            "tension_level": 5,
+            "is_turning_point": False,
+            "micro_beat": "Beat advances",
+        }
+
+    def _beat_payload_for(start, end):
+        beats = []
+        for n in range(start, end + 1):
+            beat = dict(_fake_beat(start, end))
+            beat["scene_number"] = n
+            beat["causal_parent_scene"] = n - 1
+            beat["slugline"] = f"INT. SECTOR {n} - DAY"
+            beat["narrative_goal"] = f"Beat {n} goal"
+            beat["dramatic_objective"] = f"Objective {n}"
+            beat["conflict"] = f"Conflict {n}"
+            beat["obstacle"] = f"Obstacle {n}"
+            beat["information_revealed"] = f"Reveal {n}"
+            beat["decision_or_reversal"] = f"Decision {n}"
+            beats.append(beat)
+        return {"scene_beat_sheet": beats}
+
     async def fake_call_llm(messages: list[dict[str, str]], retry_on_parse_error: bool = True, **kwargs) -> dict:
+        if kwargs.get("phase") == "beat_sheet" or "scene_beat_sheet" in messages[1]["content"]:
+            beat_messages_received.append(messages)
+            import re as _re
+            m = _re.search(r"Scenes (\d+)-(\d+)", messages[1]["content"])
+            bs, be = (int(m.group(1)), int(m.group(2))) if m else (1, 25)
+            return _beat_payload_for(bs, be)
         messages_received.append(messages)
         call_idx = len(messages_received) - 1
         start = call_idx * 6 + 1

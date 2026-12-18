@@ -1,0 +1,363 @@
+"""Provider rate-limit hardening for _call_llm.
+
+A 200-450 scene run fires dozens of back-to-back calls through one
+credential. These tests pin the anti-ban contract: the provider's own
+reset window is honoured in full (no capped 25s retry storm), calls are
+paced per model, cooldowns persist across calls, and provider-mandated
+pauses earn batch-deadline credit instead of burning it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+
+import pytest
+
+from backend.app.domain import screenwriter as sw
+from backend.app.domain.screenwriter import PolyaScreenwriterEngine
+
+
+class _FakeResp:
+    def __init__(self, status=200, body="", headers=None):
+        self.status_code = status
+        self.text = body
+        self.headers = headers or {}
+        self._payload = (
+            {"choices": [{"message": {"content": json.dumps({"ok": True})}}]}
+            if status == 200
+            else {}
+        )
+
+    def json(self):
+        return self._payload
+
+
+class _FakeClient:
+    queue: list[_FakeResp] = []
+    calls: list[str] = []
+    errors: list[Exception] = []
+    timeouts: list[float] = []
+
+    def __init__(self, timeout=None):
+        _FakeClient.timeouts.append(timeout)
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
+    async def post(self, url, headers=None, json=None):
+        _FakeClient.calls.append((json or {}).get("model"))
+        if _FakeClient.errors:
+            raise _FakeClient.errors.pop(0)
+        return _FakeClient.queue.pop(0)
+
+
+@pytest.fixture(autouse=True)
+def _clean_provider_state(monkeypatch, tmp_path):
+    # Failure records go to a tmp file so tests never pollute the real log.
+    monkeypatch.setattr(sw, "_MODEL_FAILURE_LOG", tmp_path / "llm-model-failures.log")
+    sw._MODEL_LAST_CALL_AT.clear()
+    sw._MODEL_COOLDOWN_UNTIL.clear()
+    monkeypatch.setenv("POLYA_LLM_MIN_INTERVAL_S", "0")
+    _FakeClient.queue = []
+    _FakeClient.calls = []
+    _FakeClient.errors = []
+    _FakeClient.timeouts = []
+    yield
+    _FakeClient.queue = []
+    _FakeClient.calls = []
+    _FakeClient.errors = []
+    _FakeClient.timeouts = []
+
+
+def _engine(monkeypatch) -> PolyaScreenwriterEngine:
+    engine = PolyaScreenwriterEngine.__new__(PolyaScreenwriterEngine)
+    engine.base_url = "http://llm.test/v1"
+    engine.api_key = "test-key"
+    engine.model = "geminis"
+    engine._explicit_model_override = False
+    engine.timeout = 5.0
+    engine.batch_timeout = 0
+    engine.cancel_event = None
+    engine.last_call_provenance = {}
+    monkeypatch.setattr(sw.httpx, "AsyncClient", _FakeClient)
+    return engine
+
+
+def _recording_sleep(engine, sleeps: list[float]):
+    async def record(seconds, deadline, phase, model):
+        sleeps.append(float(seconds))
+
+    engine._interruptible_sleep = record
+
+
+MSG = [{"role": "user", "content": "hi"}]
+
+
+def test_parse_provider_retry_delay(monkeypatch):
+    assert sw._parse_provider_retry_delay(_FakeResp(429, "", {"retry-after": "90"})) == 90.0
+    assert sw._parse_provider_retry_delay(_FakeResp(429, "reset after 120s")) == 120.0
+    assert sw._parse_provider_retry_delay(_FakeResp(429, "try again in 7s")) == 7.0
+    assert sw._parse_provider_retry_delay(_FakeResp(429, "busy")) is None
+
+
+def test_429_body_reset_honored_without_25s_cap(monkeypatch):
+    engine = _engine(monkeypatch)
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [_FakeResp(429, "quota reset after 120s"), _FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True}
+    # The old code capped this sleep at 25s and hammered the provider.
+    assert any(s >= 120.0 for s in sleeps)
+    model = engine.last_call_provenance["model"]
+    assert sw._MODEL_COOLDOWN_UNTIL[model] - time.monotonic() >= 120.0
+    assert engine.last_call_provenance["provider_cooldown_s"] >= 120.0
+
+
+def test_429_retry_after_header_honored(monkeypatch):
+    engine = _engine(monkeypatch)
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [
+        _FakeResp(429, "busy", {"retry-after": "90"}),
+        _FakeResp(200),
+    ]
+
+    asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert any(s >= 90.0 for s in sleeps)
+
+
+def test_429_without_delay_uses_bounded_backoff(monkeypatch):
+    engine = _engine(monkeypatch)
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [_FakeResp(429, "rate limited"), _FakeResp(200)]
+
+    asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert any(2.0 <= s <= 4.0 for s in sleeps)
+
+
+def test_min_interval_pacing_between_calls(monkeypatch):
+    monkeypatch.setenv("POLYA_LLM_MIN_INTERVAL_S", "30")
+    engine = _engine(monkeypatch)
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [_FakeResp(200), _FakeResp(200)]
+
+    async def main():
+        await engine._call_llm(MSG, phase="scene")
+        mark = len(sleeps)
+        await engine._call_llm(MSG, phase="scene")
+        return sleeps[mark:]
+
+    second_call_sleeps = asyncio.run(main())
+    assert second_call_sleeps and max(second_call_sleeps) >= 25.0
+
+
+def test_cooldown_persists_into_next_call(monkeypatch):
+    engine = _engine(monkeypatch)
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [_FakeResp(429, "reset after 60s"), _FakeResp(200), _FakeResp(200)]
+
+    async def main():
+        await engine._call_llm(MSG, phase="scene")
+        mark = len(sleeps)
+        await engine._call_llm(MSG, phase="scene")
+        return sleeps[mark:]
+
+    second_call_sleeps = asyncio.run(main())
+    # Next call waits out the remembered cooldown before firing.
+    assert second_call_sleeps and max(second_call_sleeps) >= 50.0
+
+
+def test_provider_pause_earns_deadline_credit(monkeypatch):
+    engine = _engine(monkeypatch)  # real _interruptible_sleep
+    deadline = time.monotonic() + 0.15
+
+    asyncio.run(engine._provider_pause(0.25, deadline, "scene", "geminis"))
+    # Past the raw deadline, but the pause is provider-mandated credit.
+    engine._check_cancelled("scene", "geminis", deadline)
+
+    with pytest.raises(TimeoutError):
+        engine._check_cancelled("scene", "geminis", time.monotonic() - 1.0)
+
+
+def _fallback_engine(monkeypatch, fallbacks="muse,open1"):
+    engine = _engine(monkeypatch)
+    engine._explicit_model_override = True
+    engine.model = "geminis"
+    engine.model_fallbacks = fallbacks
+    return engine
+
+
+def test_primary_success_no_fallback(monkeypatch):
+    engine = _fallback_engine(monkeypatch)
+    _FakeClient.queue = [_FakeResp(200)]
+
+    asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert _FakeClient.calls == ["geminis"]
+    assert engine.last_call_provenance["model"] == "geminis"
+    assert "fallback_from" not in engine.last_call_provenance
+
+
+def test_fallback_on_404_dead_member(monkeypatch):
+    engine = _fallback_engine(monkeypatch)
+    _FakeClient.queue = [
+        _FakeResp(404, '{"error":{"message":"No active credentials","code":"model_not_found"}}'),
+        _FakeResp(200),
+    ]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.calls == ["geminis", "muse"]
+    assert engine.last_call_provenance["model"] == "muse"
+    assert engine.last_call_provenance["fallback_from"] == "geminis"
+    assert engine.last_call_provenance["candidates_tried"] == ["geminis", "muse"]
+
+
+def test_long_429_rotates_without_long_sleep(monkeypatch):
+    engine = _fallback_engine(monkeypatch)
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [_FakeResp(429, "reset after 120s"), _FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.calls == ["geminis", "muse"]
+    # Rotated immediately instead of idling out the 120s reset...
+    assert all(s < 30.0 for s in sleeps)
+    # ...but the throttled combo keeps its cooldown for later calls.
+    assert sw._MODEL_COOLDOWN_UNTIL["geminis"] - time.monotonic() >= 120.0
+
+
+def test_all_candidates_fail_raises_last_http(monkeypatch):
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [
+        _FakeResp(404, "no member here"),
+        _FakeResp(500, "gateway down"),
+        _FakeResp(500, "gateway still down"),
+    ]
+
+    with pytest.raises(RuntimeError, match=r"HTTP 500.*model=muse"):
+        asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert _FakeClient.calls == ["geminis", "muse", "muse"]
+
+
+def test_hot_primary_deprioritized_behind_cooled_fallback(monkeypatch):
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    sw._MODEL_COOLDOWN_UNTIL["geminis"] = time.monotonic() + 300.0
+    _FakeClient.queue = [_FakeResp(200)]
+
+    asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    # Primary is in a long cooldown: the cooled fallback serves first.
+    assert _FakeClient.calls == ["muse"]
+    assert engine.last_call_provenance["fallback_from"] == "geminis"
+
+
+def test_transport_timeout_rotates_immediately(monkeypatch):
+    # Regression: the transport-error logger referenced the removed
+    # `attempts` variable (NameError) and aborted the whole batch.
+    # A full timeout also rotated too late: attempt 1 burned 600s of the
+    # 900s beat_sheet batch deadline retrying the hanging combo.
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    req = sw.httpx.Request("POST", "http://llm.test/v1/chat/completions")
+    _FakeClient.errors = [sw.httpx.ReadTimeout("t1", request=req)]
+    _FakeClient.queue = [_FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.calls == ["geminis", "muse"]
+
+
+def test_transport_connect_error_rotates_immediately(monkeypatch):
+    # Any transport failure falls back to the next combo at once when
+    # fallbacks remain (no same-combo retry), and the failed combo
+    # earns a short cooldown.
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    req = sw.httpx.Request("POST", "http://llm.test/v1/chat/completions")
+    _FakeClient.errors = [sw.httpx.ConnectError("refused", request=req)]
+    _FakeClient.queue = [_FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.calls == ["geminis", "muse"]
+    assert sw._MODEL_COOLDOWN_UNTIL["geminis"] > time.monotonic()
+
+
+def test_short_429_rotates_immediately(monkeypatch):
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [_FakeResp(429, "rate limited"), _FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.calls == ["geminis", "muse"]
+    assert sleeps == []  # rotated instead of sleeping+retrying same combo
+
+
+def test_phase_attempt_timeout_caps(monkeypatch):
+    engine = _fallback_engine(monkeypatch, fallbacks="")
+    engine.timeout = 600.0
+    _FakeClient.queue = [_FakeResp(200), _FakeResp(200)]
+
+    async def main():
+        await engine._call_llm(MSG, phase="beat_sheet")
+        await engine._call_llm(MSG, phase="treatment")
+
+    asyncio.run(main())
+
+    assert _FakeClient.timeouts == [240.0, 600.0]
+
+
+def test_model_failure_recorded_to_log_file(monkeypatch, tmp_path):
+    log_file = tmp_path / "llm-model-failures.log"
+    monkeypatch.setattr(sw, "_MODEL_FAILURE_LOG", log_file)
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    _FakeClient.queue = [_FakeResp(404, "no member here"), _FakeResp(200)]
+
+    asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    text = log_file.read_text(encoding="utf-8")
+    assert "model=geminis" in text
+    assert "error=http_404" in text
+    assert "action=fallback:muse" in text
+
+
+def test_all_transport_errors_raise_runtimeerror_not_nameerror(monkeypatch):
+    engine = _fallback_engine(monkeypatch, fallbacks="muse")
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    req = sw.httpx.Request("POST", "http://llm.test/v1/chat/completions")
+    _FakeClient.errors = [sw.httpx.ReadTimeout(f"t{i}", request=req) for i in range(4)]
+
+    with pytest.raises(RuntimeError, match=r"Screenwriter call failed.*model=muse"):
+        asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    # geminis rotates after one timeout; muse (last candidate) keeps its
+    # second attempt before the final raise.
+    assert _FakeClient.calls == ["geminis", "muse", "muse"]

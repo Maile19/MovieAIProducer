@@ -167,6 +167,11 @@ class Settings(BaseSettings):
     screenwriter_model_act: str = "muse"
     screenwriter_model_scene: str = "muse"
     screenwriter_model_dialogue: str = "muse"
+    # Client-side fallback chain across 9Router combos: when the routed
+    # combo/API fails (429 exhausted, 401/403/404 dead member, transport
+    # timeout), _call_llm rotates to the next combo here instead of
+    # aborting the batch. Env: SCREENWRITER_MODEL_FALLBACKS (comma list).
+    screenwriter_model_fallbacks: str = "muse,MovieAI,open1"
     screenwriter_model_continuity: str = "oc/deepseek-v4.1-flash-free"
     screenwriter_model_judge: str = "oc/deepseek-v4.1-flash-free"
     # Director shot planning (PolyaDirectorBlueprintEngine) runs on the

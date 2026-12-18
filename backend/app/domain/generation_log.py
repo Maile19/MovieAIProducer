@@ -26,9 +26,9 @@ try:  # Asia/Jakarta is fixed UTC+7 (no DST); ZoneInfo preferred when present.
 except Exception:  # pragma: no cover
     WIB = timezone(timedelta(hours=7))
 
-MAX_ENTRIES_PER_PROJECT = 600
+MAX_ENTRIES_PER_PROJECT = 5000
 
-_guard = threading.Lock()
+_guard = threading.RLock()  # RLock: start_session emits while holding the guard
 _sessions: dict[str, dict[str, Any]] = {}
 _subscribers: dict[str, set[asyncio.Queue]] = {}
 
@@ -44,6 +44,8 @@ def _new_session(project_id: str, kind: str | None) -> dict[str, Any]:
         "status": "idle",
         "entries": deque(maxlen=MAX_ENTRIES_PER_PROJECT),
         "seq": 0,
+        "dropped_entries": 0,
+        "run_id": None,
         "started_at": None,
         "started_monotonic": None,
         "finished_at": None,
@@ -61,17 +63,33 @@ def _session_for(project_id: str) -> dict[str, Any]:
     return session
 
 
-def start_session(project_id: str, kind: str | None) -> None:
+def start_session(project_id: str, kind: str | None, *, run_id: str | None = None) -> None:
     """Begin (or continue) a generation session for a project.
 
     A finished/idle previous session is reset so the panel shows only the
     current run; a session that is still running keeps its entries (a
-    multi-chunk auto-run is a sequence of tracked generations).
+    multi-chunk auto-run is a sequence of tracked generations). When
+    ``run_id`` matches the open session, entries are kept even between
+    batches of one Auto-Run so the panel shows the whole run, not only
+    the latest batch.
     """
     with _guard:
         session = _session_for(project_id)
+        if run_id is not None and session.get("run_id") == run_id:
+            session["kind"] = kind or session.get("kind")
+            session["status"] = "running"
+            session["finished_at"] = None
+            session["finished_monotonic"] = None
+            if session["started_at"] is None:
+                now0 = _now_wib()
+                session["started_at"] = now0.isoformat()
+                session["started_monotonic"] = time.monotonic()
+            emit(project_id, "start", f"Lanjut generasi batch: {kind or 'generation'} (run {run_id})")
+            return
+        session["run_id"] = run_id
         if session["status"] != "running":
             fresh = _new_session(project_id, kind)
+            fresh["run_id"] = run_id
             _sessions[str(project_id)] = fresh
             session = fresh
         session["kind"] = kind or session.get("kind")
@@ -85,13 +103,33 @@ def start_session(project_id: str, kind: str | None) -> None:
     emit(project_id, "start", f"Mulai generasi: {kind or 'generation'}")
 
 
-def finish_session(project_id: str, status: str, detail: str = "") -> None:
-    """Mark the session finished (`completed` | `failed` | `cancelled` | `timeout`)."""
+def finish_session(
+    project_id: str, status: str, detail: str = "", *, keep_open: bool = False
+) -> None:
+    """Mark the session finished (`completed` | `failed` | `cancelled` | `timeout`).
+
+    ``keep_open=True`` ends one batch of a multi-batch run without closing
+    the run session: status stays ``running`` and entries/seq continue.
+    """
     with _guard:
         session = _session_for(project_id)
-        session["status"] = status
-        session["finished_at"] = _now_wib().isoformat()
-        session["finished_monotonic"] = time.monotonic()
+        if keep_open:
+            session["status"] = "running"
+            session["finished_at"] = None
+            session["finished_monotonic"] = None
+        else:
+            session["status"] = status
+            session["run_id"] = None
+            session["finished_at"] = _now_wib().isoformat()
+            session["finished_monotonic"] = time.monotonic()
+    if keep_open:
+        stage = "done"
+        level = "success"
+        message = "Batch selesai — run berlanjut ke batch berikutnya…"
+        if detail:
+            message += f" — {detail[:600]}"
+        emit(project_id, stage, message, level=level)
+        return
     stage = "failed" if status in ("failed", "timeout") else "done"
     level = "error" if stage == "failed" else "success"
     message = f"Status akhir: {status.upper()}"
@@ -121,6 +159,8 @@ def emit(
             "level": level,
             "message": message,
         }
+        if len(session["entries"]) >= session["entries"].maxlen:
+            session["dropped_entries"] = int(session.get("dropped_entries") or 0) + 1
         session["entries"].append(entry)
         session["last_message"] = message
         queues = list(_subscribers.get(str(project_id)) or [])
@@ -149,15 +189,22 @@ def snapshot(project_id: str) -> dict[str, Any]:
             return {
                 "entries": [],
                 "last_seq": 0,
+                "dropped_entries": 0,
+                "truncated": False,
+                "run_id": None,
                 "kind": None,
                 "started_at": None,
                 "finished_at": None,
                 "elapsed_seconds": None,
                 "last_message": "",
             }
+        _dropped = int(session.get("dropped_entries") or 0)
         return {
             "entries": list(session["entries"]),
             "last_seq": session["seq"],
+            "dropped_entries": _dropped,
+            "truncated": _dropped > 0,
+            "run_id": session.get("run_id"),
             "kind": session["kind"],
             "started_at": session["started_at"],
             "finished_at": session["finished_at"],
