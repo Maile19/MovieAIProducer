@@ -1484,6 +1484,43 @@ export interface BlueprintGenerateRangePayload {
   llm_config?: LlmConfig;
   batch_size?: number;
   generation_run_id?: string;
+  acknowledge_scale_stretch?: boolean;
+  scale_arc_manifest?: Array<Record<string, any>>;
+  premise_signals?: Record<string, any>;
+  duration_seconds?: number;
+}
+
+export interface ScaleContract {
+  schema_version?: number;
+  total_scenes?: number;
+  requested_total_scenes?: number | null;
+  preset_total_scenes?: number | null;
+  preset_scale_overridden?: boolean;
+  structure_type?: string;
+  duration_mode?: string;
+  estimated_runtime_sec?: number;
+  estimated_runtime_min?: number;
+  format_tier?: string;
+  feasibility_score?: number;
+  padding_risk?: string;
+  capacity_threads?: number;
+  required_threads?: number;
+  recommended_total_scenes?: number | null;
+  requires_arc_manifest?: boolean;
+  has_explicit_arc_manifest?: boolean;
+  arc_manifest?: Array<Record<string, any>> | null;
+  acknowledged_scale_stretch?: boolean;
+  is_blocked?: boolean;
+  warnings?: Array<{ code: string; message: string }>;
+  recommended_adjustments?: string[];
+  act_bounds?: Array<[number, number]>;
+  cold_open_scene_range?: [number, number];
+  evaluated_at?: string;
+  [key: string]: any;
+}
+
+export interface ScalePreflightReport extends ScaleContract {
+  scale_contract: ScaleContract;
 }
 
 export interface BlueprintGenerateRangeResult {
@@ -2722,6 +2759,27 @@ export const api = {
         body: JSON.stringify(payload || {}),
       });
     },
+    scalePreflight: async (
+      projectId: string,
+      payload: {
+        total_scenes: number;
+        storyboard_scale?: number;
+        duration_mode?: string;
+        duration_seconds?: number;
+        structure_type?: string;
+        premise?: string;
+        premise_signals?: Record<string, any>;
+        cast_count?: number;
+        preset_total_scenes?: number;
+        acknowledge_scale_stretch?: boolean;
+        scale_arc_manifest?: Array<Record<string, any>>;
+      }
+    ): Promise<{ data: ScalePreflightReport }> => {
+      return apiRequest(`/projects/${projectId}/blueprint/scale-preflight`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+    },
     generateTreatment: async (
       projectId: string,
       payload: {
@@ -2736,11 +2794,17 @@ export const api = {
         preset_id?: string;
         user_overrides?: Record<string, any>;
         llm_config?: LlmConfig;
+        allow_cast_generation?: boolean;
+        acknowledge_scale_stretch?: boolean;
+        scale_arc_manifest?: Array<Record<string, any>>;
+        premise_signals?: Record<string, any>;
+        duration_seconds?: number;
       },
       options?: { signal?: AbortSignal }
     ): Promise<{
       data: any;
       blueprint_contract?: Record<string, any> | null;
+      scale_contract?: ScaleContract | null;
       rag_telemetry?: Array<Record<string, any>>;
     }> => {
       return apiRequest(`/projects/${projectId}/blueprint/treatment`, {
@@ -2762,12 +2826,18 @@ export const api = {
         preset_id?: string;
         user_overrides?: Record<string, any>;
         llm_config?: LlmConfig;
+        allow_cast_generation?: boolean;
+        acknowledge_scale_stretch?: boolean;
+        scale_arc_manifest?: Array<Record<string, any>>;
+        premise_signals?: Record<string, any>;
+        duration_seconds?: number;
       }
     ): Promise<{
       data: {
         variants: any[];
         structure_type: string;
         total_scenes: number;
+        scale_contract?: ScaleContract | null;
         rag_telemetry?: Array<Record<string, any>>;
       };
     }> => {
@@ -2790,6 +2860,11 @@ export const api = {
         user_overrides?: Record<string, any>;
         llm_config?: LlmConfig;
         generation_run_id?: string;
+        allow_cast_generation?: boolean;
+        acknowledge_scale_stretch?: boolean;
+        scale_arc_manifest?: Array<Record<string, any>>;
+        premise_signals?: Record<string, any>;
+        duration_seconds?: number;
       }
     ): Promise<{
       data: {
@@ -2852,6 +2927,11 @@ export const api = {
         preset_id?: string;
         user_overrides?: Record<string, any>;
         llm_config?: LlmConfig;
+        allow_cast_generation?: boolean;
+        acknowledge_scale_stretch?: boolean;
+        scale_arc_manifest?: Array<Record<string, any>>;
+        premise_signals?: Record<string, any>;
+        duration_seconds?: number;
       }
     ): Promise<{ data: any }> => {
       return apiRequest<{ data: any }>(`/projects/${projectId}/blueprint/batch-write`, {

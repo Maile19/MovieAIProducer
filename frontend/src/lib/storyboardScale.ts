@@ -324,3 +324,377 @@ export function resolveScaleMismatch(
     canReplace: mismatch,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Scale & Duration Feasibility (mirror of backend scale_feasibility.py)
+// Pure helpers only so they stay unit-testable with node:test. The backend
+// evaluator is the authority (its 409 gate re-evaluates with the locked
+// cast registry); this mirror powers the instant preflight card.
+// ---------------------------------------------------------------------------
+
+export type ScaleFormatTier =
+  | "short_feature"
+  | "standard_feature"
+  | "extended_cut"
+  | "limited_series"
+  | "multi_arc_saga";
+
+export type ScalePaddingRisk = "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+
+export interface ScaleFeasibilityInput {
+  totalScenes: number;
+  durationMode?: string;
+  durationSeconds?: number | null;
+  /** Registered cast depth; undefined/0 = unknown (2 threads assumed). */
+  castCount?: number;
+  premise?: string;
+  subplotCount?: number;
+  factionCount?: number;
+  locationCount?: number;
+  /** Direct capacity override in narrative threads (wins when given). */
+  capacityThreads?: number | null;
+  structureType?: string;
+  presetTotalScenes?: number | null;
+  acknowledged?: boolean;
+  hasArcManifest?: boolean;
+}
+
+export interface ScaleFeasibilityWarning {
+  code: string;
+  message: string;
+}
+
+export interface ScaleFeasibility {
+  totalScenes: number;
+  estimatedRuntimeSec: number;
+  estimatedRuntimeMin: number;
+  durationSecondsPerScene: number;
+  durationMode: string;
+  formatTier: ScaleFormatTier;
+  feasibilityScore: number;
+  paddingRisk: ScalePaddingRisk;
+  capacityThreads: number;
+  requiredThreads: number;
+  capacityRatio: number;
+  castCount: number;
+  castThreadsAssumed: boolean;
+  premiseMarkerCount: number;
+  scenesPerThread: number;
+  actBounds: ActWindow[];
+  coldOpenSceneRange: [number, number];
+  beatSheetBudget: { mode: "single_call" | "per_act_fill"; chunkCount: number };
+  warnings: ScaleFeasibilityWarning[];
+  recommendedAdjustments: string[];
+  recommendedTotalScenes: number | null;
+  requiresArcManifest: boolean;
+  hasExplicitArcManifest: boolean;
+  presetTotalScenes: number | null;
+  presetScaleOverridden: boolean;
+  acknowledged: boolean;
+  /** Backend will 409 without acknowledgement / arc manifest. */
+  requiresAcknowledgement: boolean;
+  isBlocked: boolean;
+}
+
+const SCALE_COMPLEXITY_MARKERS = [
+  "kingdom", "empire", "war", "battle", "family", "dynasty", "romance",
+  "mystery", "conspiracy", "ensemble", "generations", "rival", "faction",
+  "court", "guild", "prophecy", "journey", "quest", "revenge", "betrayal",
+] as const;
+
+const SCALE_EPIC_MARKERS = ["epic", "war", "kingdom", "empire", "dragon", "invasion"] as const;
+
+const SCALE_ACT_DURATION_BASES = [7.0, 8.0, 8.5, 9.0, 9.0] as const;
+
+const SCALE_TIER_ORDER: ScaleFormatTier[] = [
+  "short_feature",
+  "standard_feature",
+  "extended_cut",
+  "limited_series",
+  "multi_arc_saga",
+];
+
+function scaleNumActs(structureType?: string): number {
+  const st = (structureType || "4_act").toLowerCase();
+  if (st.startsWith("3")) return 3;
+  if (st.startsWith("5") || st === "five_act") return 5;
+  return 4;
+}
+
+function scaleSceneTier(total: number): ScaleFormatTier {
+  if (total >= 400) return "multi_arc_saga";
+  if (total >= 301) return "limited_series";
+  if (total >= 176) return "extended_cut";
+  if (total >= 76) return "standard_feature";
+  return "short_feature";
+}
+
+function scaleRuntimeTier(runtimeSec: number): ScaleFormatTier {
+  if (runtimeSec >= 10800) return "multi_arc_saga";
+  if (runtimeSec >= 5400) return "limited_series";
+  if (runtimeSec >= 3000) return "extended_cut";
+  if (runtimeSec >= 1500) return "standard_feature";
+  return "short_feature";
+}
+
+function scaleMarkerPresent(marker: string, textLower: string): boolean {
+  return new RegExp(`\\b${marker}(?:s|es)?\\b`).test(textLower);
+}
+
+function clampColdOpenRange(
+  range: [number, number],
+  act1End: number
+): [number, number] {
+  const end = Math.max(1, Math.min(range[1], act1End));
+  const start = Math.max(1, Math.min(range[0], end));
+  return [start, end];
+}
+
+/**
+ * Deterministic mirror of backend evaluate_scale_feasibility: capacity in
+ * narrative threads (cast + premise markers + subplots/factions), demand
+ * = totalScenes/50 threads, score bands LOW>=75 / MEDIUM>=55 / HIGH>=35.
+ */
+export function evaluateScaleFeasibility(
+  input: ScaleFeasibilityInput
+): ScaleFeasibility {
+  const rawTotal = Number.isFinite(input.totalScenes)
+    ? Math.floor(input.totalScenes)
+    : 50;
+  const total = Math.max(1, Math.min(500, rawTotal || 50));
+  const numActs = scaleNumActs(input.structureType);
+  const actBounds = computeScaledActBounds(
+    total,
+    Array.from({ length: numActs }, () => 1 / numActs)
+  );
+
+  const text = String(input.premise || "");
+  const textLower = text.toLowerCase();
+  const markerCount = SCALE_COMPLEXITY_MARKERS.filter((m) =>
+    scaleMarkerPresent(m, textLower)
+  ).length;
+  const epic = SCALE_EPIC_MARKERS.some((m) => scaleMarkerPresent(m, textLower));
+  const wordCount = text.split(/\s+/).filter(Boolean).length;
+  const lengthBonus = wordCount >= 120 ? 2 : wordCount >= 60 ? 1 : 0;
+  const premiseContribution = Math.min(6, markerCount) + (epic ? 2 : 0) + lengthBonus;
+
+  const suppliedCast =
+    input.castCount != null && Number.isFinite(input.castCount)
+      ? Math.max(0, Math.floor(input.castCount))
+      : 0;
+  const castAssumed = suppliedCast === 0;
+  let capacity: number;
+  if (input.capacityThreads != null && Number.isFinite(input.capacityThreads)) {
+    capacity = Math.max(0, input.capacityThreads);
+  } else {
+    capacity =
+      (castAssumed ? 2 : suppliedCast) +
+      premiseContribution +
+      Math.min(8, Math.max(0, Math.floor(input.subplotCount || 0))) +
+      Math.min(6, Math.max(0, Math.floor(input.factionCount || 0))) +
+      Math.min(4, Math.floor(Math.max(0, input.locationCount || 0) / 5)) +
+      (numActs === 5 ? 1 : 0);
+  }
+
+  const required = total / 50;
+  const capacityRatio = required > 0 ? capacity / required : 0;
+  let deduction: number;
+  if (capacity >= required) {
+    deduction = (total / 500) * 10;
+  } else {
+    const deficitRatio = 1 - capacityRatio;
+    deduction = deficitRatio * 55 * (1 + total / 250);
+  }
+  const feasibilityScore = Math.max(
+    0,
+    Math.min(100, roundHalfEven(100 - deduction))
+  );
+  const paddingRisk: ScalePaddingRisk =
+    feasibilityScore >= 75
+      ? "LOW"
+      : feasibilityScore >= 55
+      ? "MEDIUM"
+      : feasibilityScore >= 35
+      ? "HIGH"
+      : "CRITICAL";
+  const scenesPerThread = total / Math.max(capacity, 1);
+
+  // Duration contract / runtime estimate (mirrors backend bases).
+  const rawMode = String(input.durationMode || "dynamic").trim().toLowerCase();
+  const flatMatch = rawMode.match(/^flat_?(\d+(?:\.\d+)?)s?$/);
+  const warnings: ScaleFeasibilityWarning[] = [];
+  let perScene = 0;
+  let effectiveMode = "dynamic";
+  if (
+    input.durationSeconds != null &&
+    Number.isFinite(Number(input.durationSeconds)) &&
+    Number(input.durationSeconds) > 0
+  ) {
+    perScene = Number(input.durationSeconds);
+    effectiveMode = rawMode || "dynamic";
+    if (perScene >= 10) {
+      warnings.push({
+        code: "duration_seconds_above_dynamic_ceiling",
+        message:
+          "Requested per-scene duration exceeds the dynamic <10s generation ceiling; the runtime estimate uses the requested contract duration.",
+      });
+    }
+  } else if (flatMatch) {
+    perScene = Number(flatMatch[1]);
+    effectiveMode = `flat_${perScene}s`;
+    warnings.push({
+      code: "legacy_flat_duration_mode",
+      message:
+        "Legacy flat duration mode normalizes to dynamic (strictly <10s/scene) in generation; this estimate uses the requested flat pacing.",
+    });
+  }
+  if (perScene <= 0) {
+    const weighted = actBounds.reduce(
+      (sum, w, idx) => sum + (SCALE_ACT_DURATION_BASES[idx] ?? 8.0) * w.count,
+      0
+    );
+    perScene = weighted / Math.max(1, total);
+    effectiveMode = "dynamic";
+  }
+  const estimatedRuntimeSec = Math.round(perScene * total * 10) / 10;
+  const sceneTier = scaleSceneTier(total);
+  const runtimeTier = scaleRuntimeTier(estimatedRuntimeSec);
+  const formatTier =
+    SCALE_TIER_ORDER.indexOf(sceneTier) >= SCALE_TIER_ORDER.indexOf(runtimeTier)
+      ? sceneTier
+      : runtimeTier;
+
+  const hasExplicitArcManifest = Boolean(input.hasArcManifest);
+  const requiresArcManifest = total >= 400;
+  const presetTotalScenes =
+    input.presetTotalScenes != null &&
+    Number.isFinite(Number(input.presetTotalScenes)) &&
+    Number(input.presetTotalScenes) >= 1
+      ? Math.floor(Number(input.presetTotalScenes))
+      : null;
+
+  if (castAssumed && !(input.capacityThreads != null)) {
+    warnings.push({
+      code: "capacity_assumed_from_missing_cast",
+      message:
+        "No registered cast supplied; capacity assumes 2 threads (lead + counterpart).",
+    });
+  }
+  if (capacity < required) {
+    warnings.push({
+      code: "thin_narrative_capacity",
+      message: `Narrative capacity ~${capacity} thread(s) sustains about ${Math.floor(capacity * 50)} scenes, below the requested ${total}.`,
+    });
+  }
+  if (required > 0 && capacity < required * 0.75) {
+    warnings.push({
+      code: "escalation_budget_shortfall",
+      message:
+        "Escalation/midpoint budget is short for this scale: add cast depth, subplots, or factions, or compress the scene count.",
+    });
+  }
+  if (scenesPerThread > 50) {
+    warnings.push({
+      code: "repetition_budget_risk",
+      message: `~${Math.round(scenesPerThread)} scenes per narrative thread exceeds the 50-scene anti-repetition budget.`,
+    });
+  }
+  if (paddingRisk === "HIGH" || paddingRisk === "CRITICAL") {
+    warnings.push({
+      code: `padding_risk_${paddingRisk.toLowerCase()}`,
+      message: `Padding risk is ${paddingRisk} (feasibility score ${feasibilityScore}/100).`,
+    });
+  }
+  if (presetTotalScenes !== null && presetTotalScenes !== total) {
+    warnings.push({
+      code: "preset_scale_mismatch",
+      message: `Stale preset scale ${presetTotalScenes} scenes differs from the requested ${total}; act bounds, retention anchors, and cold-open span are recalibrated to the requested total.`,
+    });
+  }
+  if (requiresArcManifest && !hasExplicitArcManifest) {
+    warnings.push({
+      code: "arc_manifest_required",
+      message: `${total} scenes is saga scale: supply an explicit arc/episode manifest or acknowledge the scale stretch.`,
+    });
+  }
+
+  let recommendedTotalScenes: number | null = null;
+  const recommendedAdjustments: string[] = [];
+  if (capacity < required) {
+    recommendedTotalScenes =
+      total > 12
+        ? Math.max(12, Math.min(Math.floor(capacity * 50), total - 1))
+        : total;
+    recommendedAdjustments.push(
+      `Compress from ${total} to ~${recommendedTotalScenes} scenes (~${capacity} narrative thread(s) x 50 scenes/thread), or add subplots/factions/cast depth to sustain the requested scale.`
+    );
+  }
+  if (requiresArcManifest) {
+    recommendedAdjustments.push(
+      "Split into an explicit multi-episode/arc manifest (proposed 50-scene episodes in scale_contract.arc_manifest) or acknowledge the scale stretch."
+    );
+  } else if (total >= 200 && !hasExplicitArcManifest) {
+    recommendedAdjustments.push(
+      "Attach an explicit arc/episode manifest for this extended scale, or keep the single-arc contract with anti-looping directives."
+    );
+  }
+  if (flatMatch && effectiveMode.startsWith("flat_")) {
+    recommendedAdjustments.push(
+      "Legacy flat duration mode normalizes to dynamic (<10s/scene) in generation; re-estimate runtime on the dynamic contract."
+    );
+  }
+
+  const acknowledged = Boolean(input.acknowledged);
+  const isBlocked = Boolean(
+    ((paddingRisk === "HIGH" || paddingRisk === "CRITICAL") && !acknowledged) ||
+      (requiresArcManifest && !acknowledged && !hasExplicitArcManifest)
+  );
+
+  const chunkCount = actBounds.reduce(
+    (sum, w) => sum + Math.ceil(w.count / 25),
+    0
+  );
+  const act1End = actBounds[0]?.end ?? total;
+
+  return {
+    totalScenes: total,
+    estimatedRuntimeSec,
+    estimatedRuntimeMin: Math.round((estimatedRuntimeSec / 60) * 10) / 10,
+    durationSecondsPerScene: Math.round(perScene * 100) / 100,
+    durationMode: effectiveMode,
+    formatTier,
+    feasibilityScore,
+    paddingRisk,
+    capacityThreads: Math.round(capacity * 10) / 10,
+    requiredThreads: Math.round(required * 100) / 100,
+    capacityRatio: Math.round(capacityRatio * 100) / 100,
+    castCount: suppliedCast,
+    castThreadsAssumed: castAssumed,
+    premiseMarkerCount: markerCount,
+    scenesPerThread: Math.round(scenesPerThread * 10) / 10,
+    actBounds,
+    coldOpenSceneRange: clampColdOpenRange([1, 3], act1End),
+    beatSheetBudget: {
+      mode: total <= 60 ? "single_call" : "per_act_fill",
+      chunkCount,
+    },
+    warnings,
+    recommendedAdjustments,
+    recommendedTotalScenes,
+    requiresArcManifest,
+    hasExplicitArcManifest,
+    presetTotalScenes,
+    presetScaleOverridden:
+      presetTotalScenes !== null && presetTotalScenes !== total,
+    acknowledged,
+    requiresAcknowledgement: isBlocked,
+    isBlocked,
+  };
+}
+
+export function formatScaleTierLabel(tier: ScaleFormatTier): string {
+  return tier
+    .split("_")
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
+}

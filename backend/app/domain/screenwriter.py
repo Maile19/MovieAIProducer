@@ -30,6 +30,10 @@ from backend.app.domain.isolated_training_catalog import (
     effective_project_rag_techniques,
     normalize_cinematic_techniques,
 )
+from backend.app.domain.scale_feasibility import (  # Scale & Duration Feasibility Gate
+    build_anti_padding_prompt_block,
+    evaluate_scale_feasibility,
+)
 from backend.app.domain.master_screenwriter_blueprint import (  # STEP 2 core dramaturgy
     build_scene_metadata,
     clean_narrative_goal,
@@ -652,6 +656,36 @@ def _build_anti_repetition_block(
             lines.append(f"- STACKED LOCATION: {loc} (Scenes {nums}) — vary setting next")
     lines.append("Micro-rhythm: alternate tension / organic comedy-irony / intimacy / complication across consecutive scenes; never repeat the same beat type twice in a row.")
     return "\n".join(lines)
+
+
+def _build_scale_contract_prompt_block(
+    *,
+    treatment: dict[str, Any] | None = None,
+    total_scenes: int | None = None,
+    cast_names: list[str] | None = None,
+    premise: str = "",
+) -> str:
+    """Anti-padding/anti-looping prompt block from the stored scale contract.
+
+    Prefers the treatment's persisted ``scale_contract`` (stamped by the
+    API pre-generation gate); otherwise evaluates deterministically from
+    total/cast/premise so direct engine callers get the same directives.
+    """
+    stored = (treatment or {}).get("scale_contract") if isinstance(treatment, dict) else None
+    if isinstance(stored, dict) and stored.get("format_tier"):
+        return build_anti_padding_prompt_block(stored)
+    try:
+        total = int(total_scenes or (treatment or {}).get("total_scenes") or 50)
+    except (TypeError, ValueError):
+        total = 50
+    report = evaluate_scale_feasibility(
+        total,
+        cast_count=len([n for n in (cast_names or []) if str(n or "").strip()]),
+        premise_signals=premise
+        or str((treatment or {}).get("logline") or "")
+        or str((treatment or {}).get("premise") or ""),
+    )
+    return build_anti_padding_prompt_block(report)
 
 
 def _apply_deterministic_anti_repetition(
@@ -2496,6 +2530,10 @@ class PolyaScreenwriterEngine:
             _windows = [
                 w for w in _windows if not (w[2] < _lo or w[1] > _hi)
             ]
+        # Anti-padding/anti-looping scale contract for every fill window.
+        _scale_beat_block = _build_scale_contract_prompt_block(
+            treatment=treatment, total_scenes=_film_total
+        )
         self._genlog(
             "beat_sheet",
             f"Beat sheet per-act fill dimulai untuk {len(_windows)} window "
@@ -2524,6 +2562,7 @@ class PolyaScreenwriterEngine:
                     f"Act goal: {act_info.get('dramatic_goal', '')}\nKey beat: {act_info.get('key_beat', '')}\n"
                     f"Plant/payoff ledger: {treatment.get('plant_and_payoff_map') or []}\n"
                     f"Cast:\n{cast_str[:1800]}\n"
+                    f"{_scale_beat_block}\n"
                     + (f"{feedback}\n" if feedback else "")
                     + f"Return STRICT JSON exactly in this shape: "
                     f'{{"scene_beat_sheet": [{{"scene_number": {start}, "act_number": {act_idx}, …}}]}} '
@@ -5250,6 +5289,19 @@ Act I dramatic goal MUST explicitly mandate:
             )
         blueprint_craft_block = build_blueprint_craft_block(contract, genre, film_premise)
 
+        # Scale & Duration Feasibility: anti-padding/anti-looping contract
+        # block for the treatment prompt (distinct delta per scene, loop
+        # caps, escalating stakes per act). The API gate stamps the
+        # authoritative scale_contract on save; the engine stamps its own
+        # evaluation here so direct callers persist the same artifact.
+        _scale_report = evaluate_scale_feasibility(
+            total_scenes,
+            cast_count=len(_cast_names_t or []),
+            premise_signals=film_premise,
+            structure_type=structure_type,
+        )
+        _scale_prompt_block = build_anti_padding_prompt_block(_scale_report)
+
         acts_json_example = ",\n".join(
             f"""    {{
       "act_number": {idx + 1},
@@ -5278,7 +5330,8 @@ Ensemble Cast Available:
 Scene Boundaries ({num_acts} Acts):
 {acts_boundary_desc}
 {cold_open_inst}{preset_contract_block}
-{blueprint_craft_block}"""
+{blueprint_craft_block}
+{_scale_prompt_block}"""
 
         # Screenwriter/Director RAG removed: the treatment prompt uses only
         # the selected blueprint craft block + project context above.
@@ -5566,6 +5619,11 @@ Return a strictly valid JSON object matching this schema:
         parsed["want_vs_need"] = parsed.get("want_vs_need") or (contract.screenwriter_config.want_vs_need if contract is not None else "")
         parsed["act_summaries"] = {}
         parsed["total_scenes"] = total_scenes
+        # Engine-evaluated scale artifact (the API gate re-stamps its own
+        # authoritative contract, incl. preset-mismatch audit, on save).
+        _scale_contract_engine = _scale_report.to_scale_contract()
+        parsed["scale_contract"] = _scale_contract_engine
+        parsed["feasibility_audit"] = dict(_scale_contract_engine)
         parsed["structure_type"] = structure_type
         parsed["structure_name"] = struct_label
         parsed["used_fallback"] = False
@@ -5657,7 +5715,7 @@ Return a strictly valid JSON object matching this schema:
             struct_label = struct_cfg["label"]
             act_labels_list = struct_cfg["act_labels"]
 
-        cast_str, _ = self._format_cast_continuity_context(
+        cast_str, _cast_names_v = self._format_cast_continuity_context(
             project_context=project_context,
             characters=characters,
             act_number=None,
@@ -5720,6 +5778,11 @@ Return a strictly valid JSON object matching this schema:
         # (RAG blocks removed: selected blueprint is the sole craft source.)
 
         prompt += (
+            "\n" + _build_scale_contract_prompt_block(
+                total_scenes=total_scenes,
+                cast_names=list(_cast_names_v or []),
+                premise=film_premise,
+            ) + "\n"
             "\nThe 3 variants MUST represent contrasting dramatic trajectories:\n"
             "1. variant_id='character_tragedy_redemption' (Pitch: 'Character Tragedy / Redemption')\n"
             "2. variant_id='high_stakes_escalation_twist' (Pitch: 'High-Stakes Escalation / Twist')\n"
@@ -6272,6 +6335,17 @@ Scenes 1 through 3 MUST serve as a high-velocity 30-second Cold Open hook montag
                 prior_mechanics=_prior_mech,
                 prior_locations=_prior_loc,
                 chunk_start=c_start,
+            )
+            # Anti-padding/anti-looping scale contract (stored treatment
+            # artifact wins; otherwise evaluated from total/cast/premise).
+            anti_rep_block += _build_scale_contract_prompt_block(
+                treatment=treatment,
+                total_scenes=total_scenes,
+                cast_names=[
+                    str(c.get("name") or "")
+                    for c in (characters or [])
+                    if isinstance(c, dict) and str(c.get("name") or "").strip()
+                ],
             )
 
             # Intra-act context handover: include last 3 scenes from previous chunk
@@ -6964,6 +7038,17 @@ Scenes in the cold-open range MUST serve as a high-velocity 30-second Cold Open 
                     _prior_loc[int(_prev_sc2.get("scene_number") or 0)] = _loc2
             anti_rep_block = _build_anti_repetition_block(
                 prior_mechanics=_prior_mech, prior_locations=_prior_loc, chunk_start=c_start,
+            )
+            # Anti-padding/anti-looping scale contract (stored treatment
+            # artifact wins; otherwise evaluated from total/cast/premise).
+            anti_rep_block += _build_scale_contract_prompt_block(
+                treatment=treatment,
+                total_scenes=total_scenes,
+                cast_names=[
+                    str(c.get("name") or "")
+                    for c in (characters or [])
+                    if isinstance(c, dict) and str(c.get("name") or "").strip()
+                ],
             )
 
             handover_str = ""

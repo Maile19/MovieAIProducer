@@ -74,6 +74,11 @@ from backend.app.domain.storyline_template import (
     clamp_total_scenes,
     validate_storyline,
 )
+from backend.app.domain.scale_feasibility import (
+    ScaleFeasibilityReport,
+    clamp_cold_open_range,
+    evaluate_scale_feasibility,
+)
 from backend.app.domain.story_writer import StagedStoryWriter
 from backend.app.infrastructure.database.models.auth import ProjectMemberModel, UserModel
 from backend.app.infrastructure.database.models.character import (
@@ -740,6 +745,10 @@ class BlueprintTreatmentRequest(BaseModel):
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
     allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
+    acknowledge_scale_stretch: bool = Field(default=False, description="Explicit opt-in acknowledging HIGH/CRITICAL scale-feasibility (padding) risk, or 400+ saga scale without an arc manifest")
+    scale_arc_manifest: list[dict[str, Any]] | None = Field(default=None, description="Explicit arc/episode manifest for 400+ scenes (entries with start_scene/end_scene)")
+    premise_signals: dict[str, Any] | None = Field(default=None, description="Optional capacity signals: subplot_count, faction_count, location_count, complexity_markers, capacity_threads")
+    duration_seconds: float | None = Field(default=None, ge=0.1, le=600.0, description="Optional per-scene duration contract seconds for runtime/feasibility estimation")
 
 
     @field_validator("duration_mode", mode="before")
@@ -775,6 +784,10 @@ class BlueprintActGenerateRequest(BaseModel):
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
     allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
+    acknowledge_scale_stretch: bool = Field(default=False, description="Explicit opt-in acknowledging HIGH/CRITICAL scale-feasibility (padding) risk, or 400+ saga scale without an arc manifest")
+    scale_arc_manifest: list[dict[str, Any]] | None = Field(default=None, description="Explicit arc/episode manifest for 400+ scenes (entries with start_scene/end_scene)")
+    premise_signals: dict[str, Any] | None = Field(default=None, description="Optional capacity signals: subplot_count, faction_count, location_count, complexity_markers, capacity_threads")
+    duration_seconds: float | None = Field(default=None, ge=0.1, le=600.0, description="Optional per-scene duration contract seconds for runtime/feasibility estimation")
     generation_run_id: str | None = Field(default=None, description="Optional run id (one UUID per browser run); claimed so a second run cannot interleave")
 
 
@@ -811,6 +824,10 @@ class BlueprintBatchWriteRequest(BaseModel):
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
     allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
+    acknowledge_scale_stretch: bool = Field(default=False, description="Explicit opt-in acknowledging HIGH/CRITICAL scale-feasibility (padding) risk, or 400+ saga scale without an arc manifest")
+    scale_arc_manifest: list[dict[str, Any]] | None = Field(default=None, description="Explicit arc/episode manifest for 400+ scenes (entries with start_scene/end_scene)")
+    premise_signals: dict[str, Any] | None = Field(default=None, description="Optional capacity signals: subplot_count, faction_count, location_count, complexity_markers, capacity_threads")
+    duration_seconds: float | None = Field(default=None, ge=0.1, le=600.0, description="Optional per-scene duration contract seconds for runtime/feasibility estimation")
 
 
     @field_validator("duration_mode", mode="before")
@@ -843,6 +860,10 @@ class BlueprintGenerateRangeRequest(BaseModel):
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
     allow_cast_generation: bool = Field(default=False, description="Explicit opt-in to generate with an EMPTY cast registry (Stage 2 cast lock; default locks generation until a cast exists)")
+    acknowledge_scale_stretch: bool = Field(default=False, description="Explicit opt-in acknowledging HIGH/CRITICAL scale-feasibility (padding) risk, or 400+ saga scale without an arc manifest")
+    scale_arc_manifest: list[dict[str, Any]] | None = Field(default=None, description="Explicit arc/episode manifest for 400+ scenes (entries with start_scene/end_scene)")
+    premise_signals: dict[str, Any] | None = Field(default=None, description="Optional capacity signals: subplot_count, faction_count, location_count, complexity_markers, capacity_threads")
+    duration_seconds: float | None = Field(default=None, ge=0.1, le=600.0, description="Optional per-scene duration contract seconds for runtime/feasibility estimation")
     batch_size: int | None = Field(default=None, description="Optional client batch hint; validated 1..15")
     generation_run_id: str | None = Field(default=None, description="Optional Auto-Run id (one UUID per multi-batch run); held across batches until released/expired")
 
@@ -850,6 +871,39 @@ class BlueprintGenerateRangeRequest(BaseModel):
     @field_validator("duration_mode", mode="before")
     @classmethod
     def _normalize_duration_mode(cls, value: Any) -> Any:
+        return _normalize_mode_before(value)
+
+    @model_validator(mode="after")
+    def _apply_storyboard_scale(self) -> Any:
+        if getattr(self, "storyboard_scale", None) is not None:
+            self.total_scenes = normalize_storyboard_scale(
+                self.storyboard_scale, default=getattr(self, "total_scenes", None) or 50
+            )
+        return self
+
+
+class ScalePreflightRequest(BaseModel):
+    """Informational scale/duration feasibility evaluation (never blocks)."""
+
+    total_scenes: int = Field(default=50, ge=1, le=500, description="Requested total scenes (50, 100, 150, 200, 400+)")
+    storyboard_scale: int | None = Field(default=None, description="Pre-Blueprint storyboard scale; overrides total_scenes when set")
+    duration_mode: str = Field(default="dynamic", description="dynamic (strictly <10s/scene); legacy flat modes are estimated at their flat pacing")
+    duration_seconds: float | None = Field(default=None, ge=0.1, le=600.0, description="Optional per-scene duration contract seconds")
+    structure_type: str = Field(default="4_act", description="3_act | 4_act | youtube_viral | 5_act")
+    premise: str = Field(default="", description="Story premise text (defaults to the project's synopsis/premise)")
+    premise_signals: dict[str, Any] | None = Field(default=None, description="Optional capacity signals: subplot_count, faction_count, location_count, complexity_markers, capacity_threads, cast_count")
+    cast_count: int | None = Field(default=None, ge=0, le=200, description="Registered cast depth; omit to derive from the project cast registry")
+    preset_total_scenes: int | None = Field(default=None, ge=1, le=500, description="Stale preset scale to audit against the requested total; omit to derive from preset_data/saved contract")
+    acknowledge_scale_stretch: bool = Field(default=False, description="Whether the caller acknowledges the scale stretch (affects is_blocked only)")
+    scale_arc_manifest: list[dict[str, Any]] | None = Field(default=None, description="Explicit arc/episode manifest for 400+ scenes")
+
+    @field_validator("duration_mode", mode="before")
+    @classmethod
+    def _normalize_duration_mode(cls, value: Any) -> Any:
+        # Preserve flat_* spellings for estimation (the evaluator warns);
+        # non-flat unknown modes normalize to dynamic.
+        if isinstance(value, str) and value.strip().lower().startswith("flat"):
+            return value.strip().lower()
         return _normalize_mode_before(value)
 
     @model_validator(mode="after")
@@ -1294,6 +1348,160 @@ def _require_cast_registry(chars: Any, allow_cast_generation: bool) -> None:
     )
 
 
+def _preset_scale_total(settings: Any) -> int | None:
+    """Scene total carried by stale preset/saved-contract state, if any.
+
+    Reads (in order) ``preset_data.storyboard_defaults.total_scenes``,
+    the preset inner treatment total, then the saved blueprint contract
+    total. Used only to AUDIT preset-vs-requested mismatch — the
+    requested total always wins for generation.
+    """
+    if not isinstance(settings, dict):
+        return None
+
+    def _pos_int(value: Any) -> int | None:
+        try:
+            parsed = int(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed >= 1 else None
+
+    preset_data = settings.get("preset_data") if isinstance(settings.get("preset_data"), dict) else {}
+    storyboard = preset_data.get("storyboard_defaults") if isinstance(preset_data.get("storyboard_defaults"), dict) else {}
+    found = _pos_int(storyboard.get("total_scenes"))
+    if found:
+        return found
+    proj_defaults = preset_data.get("project_defaults") if isinstance(preset_data.get("project_defaults"), dict) else {}
+    inner = proj_defaults.get("settings") if isinstance(proj_defaults.get("settings"), dict) else {}
+    inner_treatment = inner.get("treatment") if isinstance(inner.get("treatment"), dict) else {}
+    found = _pos_int(inner_treatment.get("total_scenes"))
+    if found:
+        return found
+    saved_contract = settings.get("blueprint_contract") if isinstance(settings.get("blueprint_contract"), dict) else {}
+    sw_cfg = saved_contract.get("screenwriter_config") if isinstance(saved_contract.get("screenwriter_config"), dict) else {}
+    return _pos_int(sw_cfg.get("total_scenes"))
+
+
+def _resolve_scale_premise(project: Any, payload_premise: str = "", ctx: Any = None) -> str:
+    """Best available premise text for capacity signals (payload wins)."""
+    if str(payload_premise or "").strip():
+        return str(payload_premise).strip()
+    settings = project.settings if isinstance(getattr(project, "settings", None), dict) else {}
+    treatment = settings.get("treatment") if isinstance(settings.get("treatment"), dict) else {}
+    for candidate in (
+        settings.get("synopsis"),
+        settings.get("logline"),
+        settings.get("premise"),
+        treatment.get("premise"),
+        treatment.get("dramatic_premise"),
+        treatment.get("logline"),
+    ):
+        if str(candidate or "").strip():
+            return str(candidate).strip()
+    if ctx is not None:
+        ctx_synopsis = ctx.get("synopsis") if isinstance(ctx, dict) else getattr(ctx, "synopsis", None)
+        if str(ctx_synopsis or "").strip():
+            return str(ctx_synopsis).strip()
+    return ""
+
+
+def _merged_premise_signals(premise_text: str, premise_signals: Any) -> Any:
+    """Merge resolved premise text into dict signals (text stays authoritative)."""
+    if isinstance(premise_signals, dict):
+        merged = dict(premise_signals)
+        if not str(merged.get("premise") or "").strip() and premise_text:
+            merged["premise"] = premise_text
+        return merged
+    if premise_signals is not None:
+        return premise_signals
+    return premise_text or None
+
+
+def _scale_contract_artifact(report: ScaleFeasibilityReport) -> dict[str, Any]:
+    contract = report.to_scale_contract()
+    contract["evaluated_at"] = datetime.now(timezone.utc).isoformat()
+    return contract
+
+
+def _stamp_treatment_scale_contract(treatment: dict[str, Any], report: ScaleFeasibilityReport) -> dict[str, Any]:
+    """Persist the scale_contract/feasibility_audit artifact on a treatment.
+
+    Flag-only like the cast audit: cast rows and treatment prose are
+    never mutated by the scale gate.
+    """
+    contract = _scale_contract_artifact(report)
+    treatment["scale_contract"] = contract
+    treatment["feasibility_audit"] = dict(contract)
+    return contract
+
+
+def _enforce_scale_feasibility(
+    *,
+    total_scenes: int,
+    duration_mode: str,
+    duration_seconds: float | None,
+    cast_count: int,
+    premise: str,
+    premise_signals: Any,
+    structure_type: str,
+    preset_total_scenes: int | None,
+    acknowledge_scale_stretch: bool,
+    arc_manifest: Any,
+    requested_total_scenes: int | None = None,
+) -> ScaleFeasibilityReport:
+    """Pre-generation scale gate: evaluate, then 409 SCALE_FEASIBILITY_RISK.
+
+    Blocks only when the report ``is_blocked`` (HIGH/CRITICAL padding risk
+    without ``acknowledge_scale_stretch``, or 400+ saga scale without
+    acknowledgement or an explicit arc/episode manifest). Otherwise the
+    report is returned for stamping on the treatment.
+    """
+    report = evaluate_scale_feasibility(
+        total_scenes,
+        duration_mode=duration_mode,
+        duration_seconds=duration_seconds,
+        cast_count=cast_count,
+        premise_signals=_merged_premise_signals(premise, premise_signals),
+        structure_type=structure_type,
+        preset_total_scenes=preset_total_scenes,
+        arc_manifest=arc_manifest,
+        acknowledge_scale_stretch=acknowledge_scale_stretch,
+        requested_total_scenes=requested_total_scenes,
+    )
+    if report.is_blocked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail={
+                "error": "SCALE_FEASIBILITY_RISK",
+                "code": "SCALE_FEASIBILITY_RISK",
+                "message": (
+                    "Scale/duration feasibility gate blocked this request: "
+                    f"{report.total_scenes} scenes carries {report.padding_risk} "
+                    f"padding risk (feasibility score {report.feasibility_score}/100, "
+                    f"format tier {report.format_tier}, estimated runtime "
+                    f"~{report.estimated_runtime_sec:.0f}s). Compress the scale, "
+                    "strengthen narrative capacity (cast/subplots/factions), supply "
+                    "an explicit arc/episode manifest for 400+ scenes, or retry "
+                    "with acknowledge_scale_stretch=true."
+                ),
+                "scale_contract": report.to_scale_contract(),
+                "recommended_adjustments": report.recommended_adjustments,
+                "recommended_total_scenes": report.recommended_total_scenes,
+                "requires_acknowledgement": True,
+            },
+        )
+    if report.warnings:
+        logger.info(
+            "scale_feasibility_warning total=%s score=%s risk=%s tier=%s warnings=%s",
+            report.total_scenes,
+            report.feasibility_score,
+            report.padding_risk,
+            report.format_tier,
+            [w.get("code") for w in report.warnings],
+        )
+    return report
+
+
 def _treatment_cast_audit(treatment: dict[str, Any] | None, registry_names: list[str]) -> dict[str, Any]:
     """Flag-only diff of treatment-declared cast vs the registry.
 
@@ -1372,12 +1580,23 @@ def _resolve_cold_open_config(
     project_settings: dict[str, Any] | None,
     structure_type: str,
     enable_cold_open: bool | None,
+    total_scenes: int | None = None,
 ) -> dict[str, Any] | None:
-    """Resolve explicit or default 30s Cold Open configuration cleanly."""
+    """Resolve explicit or default 30s Cold Open configuration cleanly.
+
+    When ``total_scenes`` is known, any inherited scene_range (treatment
+    or stale preset copy) is clamped into Act 1 at that total so a
+    50-scene span can never overlap later acts at a larger scale.
+    """
     settings_dict = project_settings if isinstance(project_settings, dict) else {}
     treatment_co = (settings_dict.get("treatment") or {}).get("cold_open_30s")
     preset_co = settings_dict.get("preset_data", {}).get("storyboard_defaults", {}).get("cold_open_30s")
     base_cfg = dict(treatment_co or preset_co or {})
+    if total_scenes and isinstance(base_cfg.get("scene_range"), (list, tuple)):
+        base_cfg = dict(base_cfg)
+        base_cfg["scene_range"] = list(
+            clamp_cold_open_range(base_cfg["scene_range"], int(total_scenes), structure_type)
+        )
 
     if enable_cold_open is True:
         base_cfg["enabled"] = True
@@ -1548,6 +1767,27 @@ async def _resolve_active_blueprint_contract(
     if enable_cold_open is not None and "cold_open_enabled" not in (user_overrides or {}):
         merged_overrides["cold_open_enabled"] = enable_cold_open
 
+    # Scale recalibration handoff: retention anchors inherited from the
+    # saved contract were authored at the saved total; when the caller
+    # requests a different total (and did not supply fresh blocks), the
+    # resolver proportionally remaps them instead of silently inheriting
+    # stale 50-scene anchors at e.g. 200 scenes.
+    _saved_total: int | None = None
+    if isinstance(saved_contract, dict):
+        _sw_cfg = saved_contract.get("screenwriter_config")
+        if isinstance(_sw_cfg, dict):
+            try:
+                _parsed_total = int(_sw_cfg.get("total_scenes"))  # type: ignore[arg-type]
+                _saved_total = _parsed_total if _parsed_total >= 1 else None
+            except (TypeError, ValueError):
+                _saved_total = None
+    _remap_from_total = (
+        _saved_total
+        if _saved_total is not None
+        and not (isinstance(user_overrides, dict) and "retention_blocks" in user_overrides)
+        else None
+    )
+
     return resolve_blueprint_contract(
         preset_id=eff_preset,
         total_scenes=total_scenes,
@@ -1557,6 +1797,7 @@ async def _resolve_active_blueprint_contract(
         premise=premise,
         genre_tone=str((project.settings or {}).get("genre_tone") or "") if isinstance(project.settings, dict) else "",
         structure_type=structure_type or "4_act",
+        remap_from_total=_remap_from_total,
     )
 
 
@@ -1700,6 +1941,48 @@ async def get_blueprint_master_presets(
     }
 
 
+@router.post("/projects/{project_id}/blueprint/scale-preflight", status_code=status.HTTP_200_OK)
+async def evaluate_blueprint_scale_preflight(
+    project_id: str,
+    payload: ScalePreflightRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Informational Scale & Duration Feasibility evaluation (never blocks).
+
+    Mirrors the gate enforced on treatment/act/generate-range/batch entry:
+    returns the full report plus the persistable ``scale_contract`` so the
+    UI can show the feasibility card and acknowledgement checkbox before
+    any generation runs. Cast depth and preset scale default to the
+    project's registry / stored preset state when omitted.
+    """
+    project = await _resolve_project(project_id, session)
+    if payload.cast_count is None:
+        chars_data, _, _ = await _load_cast_with_states(project.id, session)
+        cast_count = len(
+            [c for c in chars_data if isinstance(c, dict) and str(c.get("name") or "").strip()]
+        )
+    else:
+        cast_count = int(payload.cast_count)
+    report = evaluate_scale_feasibility(
+        payload.total_scenes,
+        duration_mode=payload.duration_mode,
+        duration_seconds=payload.duration_seconds,
+        cast_count=cast_count,
+        premise_signals=_merged_premise_signals(
+            _resolve_scale_premise(project, payload.premise), payload.premise_signals
+        ),
+        structure_type=payload.structure_type,
+        preset_total_scenes=payload.preset_total_scenes or _preset_scale_total(project.settings),
+        arc_manifest=payload.scale_arc_manifest,
+        acknowledge_scale_stretch=payload.acknowledge_scale_stretch,
+        requested_total_scenes=payload.total_scenes,
+    )
+    data = report.model_dump(mode="json")
+    data["scale_contract"] = _scale_contract_artifact(report)
+    return {"data": data}
+
+
 @router.post("/projects/{project_id}/blueprint/treatment", status_code=status.HTTP_200_OK)
 async def generate_blueprint_treatment(
     project_id: str,
@@ -1801,13 +2084,30 @@ async def _generate_blueprint_treatment_impl(
     cold_open_cfg = (
         contract.screenwriter_config.cold_open.model_dump(mode="json")
         if contract is not None
-        else _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open)
+        else _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open, payload.total_scenes or 50)
     )
     eff_structure = contract.screenwriter_config.structure_type if contract is not None else payload.structure_type
 
     _effective_total = (
         getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
     ) or payload.total_scenes or 50
+    # Scale & Duration Feasibility Gate ("Scale First, Story Second"):
+    # evaluated (and enforced) BEFORE reuse/selection/generation so a
+    # thin premise stretched to a large total blocks with an explicit
+    # opt-in override instead of silently padding into looping beats.
+    _scale_report = _enforce_scale_feasibility(
+        total_scenes=int(_effective_total),
+        duration_mode=payload.duration_mode,
+        duration_seconds=payload.duration_seconds,
+        cast_count=len([c for c in characters_list if getattr(c, "name", None)]),
+        premise=_resolve_scale_premise(project, payload.premise, project_ctx),
+        premise_signals=payload.premise_signals,
+        structure_type=eff_structure,
+        preset_total_scenes=_preset_scale_total(project.settings),
+        acknowledge_scale_stretch=payload.acknowledge_scale_stretch,
+        arc_manifest=payload.scale_arc_manifest,
+        requested_total_scenes=payload.total_scenes or int(_effective_total),
+    )
     _saved_treatment = (
         project.settings.get("treatment") if isinstance(project.settings, dict) else None
     )
@@ -1891,6 +2191,9 @@ async def _generate_blueprint_treatment_impl(
         project.settings["treatment"]["cold_open_30s"] = cold_open_cfg
     if "act_summaries" not in project.settings["treatment"]:
         project.settings["treatment"]["act_summaries"] = {}
+    # Persist the scale_contract/feasibility_audit artifact (flag-only;
+    # cast rows and treatment prose are never mutated by the gate).
+    _stamp_treatment_scale_contract(project.settings["treatment"], _scale_report)
 
     # Canon isolation: reconcile the embedded preset copy to the active
     # treatment so a foreign preset treatment/gates block never outlives
@@ -1952,6 +2255,7 @@ async def _generate_blueprint_treatment_impl(
     return {
         "data": treatment,
         "blueprint_contract": project.settings.get("blueprint_contract"),
+        "scale_contract": treatment.get("scale_contract") if isinstance(treatment, dict) else None,
         "rag_telemetry": treatment.get("rag_telemetry", []),
         "guardrail_audit": _guardrail,
     }
@@ -1992,9 +2296,29 @@ async def generate_blueprint_treatment_variants(
     cold_open_cfg = (
         contract.screenwriter_config.cold_open.model_dump(mode="json")
         if contract is not None
-        else _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open)
+        else _resolve_cold_open_config(project.settings, payload.structure_type, payload.enable_cold_open, payload.total_scenes or 50)
     )
     eff_structure = contract.screenwriter_config.structure_type if contract is not None else payload.structure_type
+
+    # Scale & Duration Feasibility Gate (same contract as /treatment).
+    _variants_total = (
+        getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None
+    ) or payload.total_scenes or 50
+    _scale_report = _enforce_scale_feasibility(
+        total_scenes=int(_variants_total),
+        duration_mode=payload.duration_mode,
+        duration_seconds=payload.duration_seconds,
+        cast_count=len(
+            [c for c in chars_data if isinstance(c, dict) and str(c.get("name") or "").strip()]
+        ),
+        premise=_resolve_scale_premise(project, payload.premise, project_ctx),
+        premise_signals=payload.premise_signals,
+        structure_type=eff_structure,
+        preset_total_scenes=_preset_scale_total(project.settings),
+        acknowledge_scale_stretch=payload.acknowledge_scale_stretch,
+        arc_manifest=payload.scale_arc_manifest,
+        requested_total_scenes=payload.total_scenes or int(_variants_total),
+    )
 
     # A complete generate-page card (base+key+model) is honoured;
     # otherwise backend phase routing applies.
@@ -2022,6 +2346,7 @@ async def generate_blueprint_treatment_variants(
             "variants": variants,
             "structure_type": eff_structure,
             "total_scenes": (getattr(contract.screenwriter_config, "total_scenes", None) if contract is not None else None) or payload.total_scenes,
+            "scale_contract": _scale_contract_artifact(_scale_report),
             "rag_telemetry": rag_telemetry,
         }
     }
@@ -2099,10 +2424,28 @@ async def _generate_blueprint_act_impl(
         )
     # Cast lock after request-shape validation (422s win over 409).
     _require_cast_registry(chars_data, payload.allow_cast_generation)
+    # Scale & Duration Feasibility Gate: act regeneration never inherits
+    # a stale preset scale silently; HIGH/CRITICAL padding risk needs the
+    # same explicit opt-in as the treatment entrypoint.
+    _scale_report = _enforce_scale_feasibility(
+        total_scenes=int(payload.total_scenes),
+        duration_mode=payload.duration_mode,
+        duration_seconds=payload.duration_seconds,
+        cast_count=len(
+            [c for c in chars_data if isinstance(c, dict) and str(c.get("name") or "").strip()]
+        ),
+        premise=_resolve_scale_premise(project, "", project_ctx),
+        premise_signals=payload.premise_signals,
+        structure_type=structure_type,
+        preset_total_scenes=_preset_scale_total(project.settings),
+        acknowledge_scale_stretch=payload.acknowledge_scale_stretch,
+        arc_manifest=payload.scale_arc_manifest,
+        requested_total_scenes=int(payload.total_scenes),
+    )
     cold_open_cfg = (
         contract.screenwriter_config.cold_open.model_dump(mode="json")
         if contract is not None
-        else _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open)
+        else _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open, payload.total_scenes)
     )
     cold_open_active = bool(
         payload.act_number == 1 and cold_open_cfg and cold_open_cfg.get("enabled")
@@ -2176,6 +2519,12 @@ async def _generate_blueprint_act_impl(
         project.settings["treatment"]["cold_open_30s"] = cold_open_cfg
         flag_modified(project, "settings")
         # Deferred to the final batch commit (see above).
+
+    # Stamp the scale contract once the (possibly regenerated) treatment
+    # is settled; deferred to the same final commit as the scenes.
+    if isinstance(treatment, dict) and "scale_contract" not in treatment:
+        _stamp_treatment_scale_contract(treatment, _scale_report)
+        flag_modified(project, "settings")
 
     act_summaries_raw = (project.settings.get("treatment", {})).get("act_summaries", {})
     prev_summaries = {int(k): v for k, v in act_summaries_raw.items() if k.isdigit()}
@@ -2340,7 +2689,7 @@ async def _generate_blueprint_act_impl(
             # Deterministic cold-open tagging applies on both the contract and
             # legacy paths (contract is now always resolved, so gating on
             # ``contract is None`` silently disabled it).
-            _legacy_co = _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open)
+            _legacy_co = _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open, payload.total_scenes)
             _preset_co = (
                 (project.settings or {}).get("preset_data", {}).get("storyboard_defaults", {}).get("cold_open_30s")
                 if isinstance((project.settings or {}).get("preset_data"), dict)
@@ -2851,6 +3200,10 @@ async def _batch_write_blueprint_impl(
         user_overrides=payload.user_overrides,
         llm_config=payload.llm_config,
         allow_cast_generation=payload.allow_cast_generation,
+        acknowledge_scale_stretch=payload.acknowledge_scale_stretch,
+        scale_arc_manifest=payload.scale_arc_manifest,
+        premise_signals=payload.premise_signals,
+        duration_seconds=payload.duration_seconds,
     )
     treatment_resp = await generate_blueprint_treatment(project_id, treatment_req, current_user, session)
     treatment_data = treatment_resp["data"]
@@ -2875,6 +3228,10 @@ async def _batch_write_blueprint_impl(
             user_overrides=payload.user_overrides,
             llm_config=payload.llm_config,
             allow_cast_generation=payload.allow_cast_generation,
+            acknowledge_scale_stretch=payload.acknowledge_scale_stretch,
+            scale_arc_manifest=payload.scale_arc_manifest,
+            premise_signals=payload.premise_signals,
+            duration_seconds=payload.duration_seconds,
             enforce_signoffs=False,
         )
         act_resp = await generate_blueprint_act(project_id, act_req, current_user, session)
@@ -3158,10 +3515,30 @@ async def _generate_blueprint_range_impl(
         if contract is not None
         else (payload.structure_type or (treatment or {}).get("structure_type", "4_act"))
     )
+    # Scale & Duration Feasibility Gate: every Auto-Run/generate-range
+    # batch re-evaluates the full requested scale before generating, so a
+    # HIGH/CRITICAL stretch blocks in the UI confirmation flow instead of
+    # padding scene-by-scene. Callers pass acknowledge_scale_stretch (or an
+    # arc manifest) identically on every batch.
+    _scale_report = _enforce_scale_feasibility(
+        total_scenes=int(payload.total_scenes),
+        duration_mode=payload.duration_mode,
+        duration_seconds=payload.duration_seconds,
+        cast_count=len(
+            [c for c in chars_data if isinstance(c, dict) and str(c.get("name") or "").strip()]
+        ),
+        premise=_resolve_scale_premise(project, "", project_ctx),
+        premise_signals=payload.premise_signals,
+        structure_type=structure_type,
+        preset_total_scenes=_preset_scale_total(project.settings),
+        acknowledge_scale_stretch=payload.acknowledge_scale_stretch,
+        arc_manifest=payload.scale_arc_manifest,
+        requested_total_scenes=int(payload.total_scenes),
+    )
     cold_open_cfg = (
         contract.screenwriter_config.cold_open.model_dump(mode="json")
         if contract is not None
-        else _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open)
+        else _resolve_cold_open_config(project.settings, structure_type, payload.enable_cold_open, payload.total_scenes)
     )
     active_style_code = (
         (contract.director_matrix_defaults.default_style_code if contract is not None else None)
@@ -3337,6 +3714,12 @@ async def _generate_blueprint_range_impl(
         project.settings["treatment"]["cold_open_30s"] = cold_open_cfg
         flag_modified(project, "settings")
         # Deferred to the final batch commit (see above).
+
+    # Stamp the scale contract once the (possibly regenerated) treatment
+    # is settled; deferred to the same final commit as this batch.
+    if isinstance(treatment, dict) and "scale_contract" not in treatment:
+        _stamp_treatment_scale_contract(treatment, _scale_report)
+        flag_modified(project, "settings")
 
     _bounds = (
         [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]

@@ -39,7 +39,9 @@ import LlmConfigCard from "@/components/scenes/LlmConfigCard";
 import StorylineImportPanel from "@/components/scenes/StorylineImportPanel";
 import LiveGenerationLog from "@/components/scenes/LiveGenerationLog";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
+import ScaleFeasibilityCard from "@/components/scenes/ScaleFeasibilityCard";
 import {
+  evaluateScaleFeasibility,
   resolveScaleMismatch,
   resolveSyncedSelectedScenes,
 } from "@/lib/storyboardScale";
@@ -270,6 +272,11 @@ export default function BlueprintModal({
   const [autoSplitShots, setAutoSplitShots] = useState<boolean>(true);
   const [clearExisting, setClearExisting] = useState<boolean>(false);
   const [premise, setPremise] = useState<string>("");
+  // Scale & Duration Feasibility acknowledgement (explicit opt-in only;
+  // required when the preflight gate reports HIGH/CRITICAL padding risk
+  // or 400+ saga scale without an arc manifest).
+  const [acknowledgeScaleStretch, setAcknowledgeScaleStretch] =
+    useState<boolean>(false);
 
   // Modular Overrides (Refinements #1, #2, #5)
   const [targetStyleOverride, setTargetStyleOverride] = useState<string>(
@@ -732,6 +739,32 @@ export default function BlueprintModal({
       ? "5_act"
       : "4_act";
 
+  // Scale & Duration Feasibility preflight (local mirror of the backend
+  // evaluator; the backend gate re-evaluates with the locked cast and
+  // returns 409 SCALE_FEASIBILITY_RISK). Evaluated WITHOUT acknowledgement
+  // so the card's confirmation checkbox stays visible once checked;
+  // generation buttons gate on isBlocked && !acknowledged. Any change to
+  // the evaluated inputs (scale/premise/cast roster) resets acknowledgement.
+  const scaleReport = useMemo(
+    () =>
+      evaluateScaleFeasibility({
+        totalScenes: selectedScenes,
+        durationMode: selectedMode,
+        castCount: rosterNames.length,
+        premise: premise.trim(),
+        structureType,
+        presetTotalScenes:
+          typeof presetDefaults?.total_scenes === "number"
+            ? presetDefaults.total_scenes
+            : null,
+      }),
+    [selectedScenes, selectedMode, rosterNames.length, premise, structureType, presetDefaults]
+  );
+  const scaleBlocked = scaleReport.isBlocked && !acknowledgeScaleStretch;
+  useEffect(() => {
+    setAcknowledgeScaleStretch(false);
+  }, [selectedScenes, premise, rosterNames.length]);
+
   // Compute Freytag breakdown preview straight from the contract distribution
   const freytagPreview = useMemo(() => {
     const dist = activeDist;
@@ -791,6 +824,9 @@ export default function BlueprintModal({
         preset_id: selectedPresetId,
         user_overrides: buildUserOverridesPayload(),
         llm_config: llmConfig,
+        acknowledge_scale_stretch: scaleReport.requiresAcknowledgement
+          ? acknowledgeScaleStretch
+          : undefined,
       });
       if (res?.data?.variants && Array.isArray(res.data.variants)) {
         setTreatmentVariants(res.data.variants);
@@ -831,6 +867,9 @@ export default function BlueprintModal({
       user_overrides: buildUserOverridesPayload(),
       llm_config: llmConfig,
       generation_run_id: currentRunId(),
+      acknowledge_scale_stretch: scaleReport.requiresAcknowledgement
+        ? acknowledgeScaleStretch
+        : undefined,
     });
 
     if (Array.isArray(actRes?.data?.rag_telemetry)) {
@@ -906,6 +945,9 @@ export default function BlueprintModal({
       preset_id: selectedPresetId,
       user_overrides: buildUserOverridesPayload(),
       llm_config: llmConfig,
+      acknowledge_scale_stretch: scaleReport.requiresAcknowledgement
+        ? acknowledgeScaleStretch
+        : undefined,
     },
     { signal: options?.signal });
     const treatTelemetry = treatRes?.rag_telemetry;
@@ -1061,6 +1103,9 @@ export default function BlueprintModal({
           llm_config: llmConfig,
           batch_size: size,
           generation_run_id: currentRunId(),
+          acknowledge_scale_stretch: scaleReport.requiresAcknowledgement
+            ? acknowledgeScaleStretch
+            : undefined,
         },
         { signal: controller.signal }
       );
@@ -1750,6 +1795,14 @@ export default function BlueprintModal({
                 </div>
               </div>
 
+              {/* Scale & Duration Feasibility preflight (before treatment/generation) */}
+              <ScaleFeasibilityCard
+                report={scaleReport}
+                acknowledged={acknowledgeScaleStretch}
+                onAcknowledgedChange={setAcknowledgeScaleStretch}
+                disabled={isGenerating}
+              />
+
               {/* Core Premise + 3-Pitch Polya AI Treatment Explorer */}
               <div className="p-4 rounded-xl bg-canvas border border-border space-y-3">
                 <div className="flex items-center justify-between">
@@ -1759,7 +1812,12 @@ export default function BlueprintModal({
                   <button
                     type="button"
                     onClick={handleGenerateTreatmentVariants}
-                    disabled={isLoadingVariants}
+                    disabled={isLoadingVariants || scaleBlocked}
+                    title={
+                      scaleBlocked
+                        ? "Acknowledge the scale-feasibility risk in the Scale & Duration Feasibility card first"
+                        : undefined
+                    }
                     className="flex items-center gap-1.5 px-3 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 text-[11px] font-semibold transition-colors disabled:opacity-50"
                   >
                     {isLoadingVariants ? (
@@ -2428,7 +2486,8 @@ export default function BlueprintModal({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
-                    disabled={isGenerating || batchProgress.nextStart > selectedScenes}
+                    disabled={isGenerating || scaleBlocked || batchProgress.nextStart > selectedScenes}
+                    title={scaleBlocked ? "Acknowledge the scale-feasibility risk in Blueprint Config (Step 2) first" : undefined}
                     onClick={handleGenerateSingleScene}
                     className="px-3.5 py-2 rounded-lg bg-canvas hover:bg-elevated border border-border text-obsidian-secondary text-xs font-bold transition-colors disabled:opacity-50"
                   >
@@ -2436,7 +2495,8 @@ export default function BlueprintModal({
                   </button>
                   <button
                     type="button"
-                    disabled={isGenerating || batchProgress.nextStart > selectedScenes}
+                    disabled={isGenerating || scaleBlocked || batchProgress.nextStart > selectedScenes}
+                    title={scaleBlocked ? "Acknowledge the scale-feasibility risk in Blueprint Config (Step 2) first" : undefined}
                     onClick={handleGenerateNextBatch}
                     className="flex items-center gap-2 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas text-xs font-bold shadow-glow transition-colors disabled:opacity-50"
                   >
@@ -2445,7 +2505,8 @@ export default function BlueprintModal({
                   </button>
                   <button
                     type="button"
-                    disabled={isGenerating || batchProgress.nextStart > selectedScenes}
+                    disabled={isGenerating || scaleBlocked || batchProgress.nextStart > selectedScenes}
+                    title={scaleBlocked ? "Acknowledge the scale-feasibility risk in Blueprint Config (Step 2) first" : undefined}
                     onClick={handleAutoRunAllBatches}
                     className="flex items-center gap-2 px-4 py-2 rounded-lg bg-canvas hover:bg-elevated border border-amber-500/40 text-amber-300 text-xs font-bold transition-colors disabled:opacity-50"
                   >

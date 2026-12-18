@@ -26,6 +26,10 @@ from backend.app.domain.master_screenwriter_blueprint import (  # noqa: E402
     MASTER_BLUEPRINT_ID,
     build_retention_skeleton,
 )
+from backend.app.domain.scale_feasibility import (  # noqa: E402
+    clamp_cold_open_range,
+    remap_anchor,
+)
 
 ColdOpenModeType = Literal[
     "in_media_res_30s",
@@ -684,6 +688,7 @@ def resolve_blueprint_contract(
     premise: str = "",
     genre_tone: str = "",
     structure_type: str = "4_act",
+    remap_from_total: int | None = None,
 ) -> BlueprintRuntimeContract:
     """STEP 2 resolver: the Master Screenwriter Blueprint is canonical.
 
@@ -738,6 +743,23 @@ def resolve_blueprint_contract(
     if overrides.cold_open_scene_range is not None:
         s_a, s_b = overrides.cold_open_scene_range
         cold_open_dict["scene_range"] = (max(1, s_a), max(1, min(s_b, safe_total)))
+    # Scale recalibration: a cold-open span authored for another total
+    # (preset/contract_raw/saved overrides) is clamped into Act 1 at the
+    # resolved total so it can never overlap later acts.
+    _orig_co_range = cold_open_dict.get("scene_range") or (1, 3)
+    try:
+        _orig_co_tuple = (int(_orig_co_range[0]), int(_orig_co_range[1]))
+    except (TypeError, ValueError, IndexError, KeyError):
+        _orig_co_tuple = (1, 3)
+    _clamped_co = clamp_cold_open_range(
+        _orig_co_tuple, safe_total, f"{len(bounds)}_act"
+    )
+    if _clamped_co != _orig_co_tuple:
+        sanity_warnings.append(
+            f"cold_open_scene_range_recalibrated:{_orig_co_tuple}->{_clamped_co} "
+            f"at {safe_total} scenes"
+        )
+        cold_open_dict["scene_range"] = _clamped_co
     cold_open_cfg = ColdOpenConfig(**cold_open_dict)
     dlg_dict = dict(raw["dialogue_calibration"])
     if dlg_dict["spoken_dialogue_allowed"]:
@@ -764,10 +786,50 @@ def resolve_blueprint_contract(
     retention_list.sort(key=lambda b: b.order_index)
     for idx, blk in enumerate(retention_list):
         blk.order_index = idx
-    if not overrides.retention_blocks:
-        # Phase 0 re-anchor guard: default skeleton anchors must sit inside
-        # their labeled act windows at the resolved total (fail loud).
-        assert_retention_anchors_in_windows(retention_list, bounds)
+    # Scale recalibration: retention anchors authored for another total
+    # (saved-contract/preset overrides) are proportionally remapped when
+    # the origin total is known, then any anchor outside its act window
+    # at the resolved total is re-anchored (skeleton position for known
+    # block ids, else clamped into the window). Mechanics/order/act
+    # labels are preserved; only the scene anchor moves.
+    _remap_old_total: int | None = None
+    if remap_from_total:
+        try:
+            _candidate = int(remap_from_total)
+            if _candidate != int(safe_total) and _candidate >= 1:
+                _remap_old_total = _candidate
+        except (TypeError, ValueError):
+            _remap_old_total = None
+    _skeleton_by_id = {
+        b["block_id"]: b
+        for b in build_retention_skeleton(safe_total, act_bounds=bounds)
+    }
+    for blk in retention_list:
+        _changed = False
+        if _remap_old_total is not None:
+            _remapped = remap_anchor(
+                int(blk.scene_anchor), _remap_old_total, int(safe_total)
+            )
+            if _remapped != int(blk.scene_anchor):
+                blk.scene_anchor = _remapped
+                _changed = True
+        if 1 <= int(blk.act_number) <= len(bounds):
+            _ws, _we = bounds[int(blk.act_number) - 1]
+            if not (_ws <= int(blk.scene_anchor) <= _we):
+                _skel = _skeleton_by_id.get(blk.block_id)
+                if _skel is not None and int(_skel["act_number"]) == int(blk.act_number):
+                    blk.scene_anchor = int(_skel["scene_anchor"])
+                else:
+                    blk.scene_anchor = max(_ws, min(_we, int(blk.scene_anchor)))
+                _changed = True
+        if _changed:
+            sanity_warnings.append(
+                f"retention_block_reanchored:{blk.block_id} -> scene "
+                f"{blk.scene_anchor} at {safe_total} scenes"
+            )
+    # Phase 0 re-anchor guard: every anchor must sit inside its labeled
+    # act window at the resolved total (fail loud after recalibration).
+    assert_retention_anchors_in_windows(retention_list, bounds)
     tr_dict = dict(raw["transition_rules"])
     if overrides.transition_rules_override:
         for k, v in overrides.transition_rules_override.items():

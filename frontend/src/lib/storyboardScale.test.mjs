@@ -11,6 +11,8 @@ import {
   resolveScaleMismatch,
   computeScaledActBounds,
   resolveActTabDisplay,
+  evaluateScaleFeasibility,
+  formatScaleTierLabel,
 } from "./storyboardScale.ts";
 
 describe("scale persistence helpers", () => {
@@ -287,5 +289,106 @@ describe("resolveActTabDisplay (loaded vs planned act tabs)", () => {
     });
     assert.equal(d.sublabel, "Awaiting scale");
     assert.equal(d.badgeCount, 0);
+  });
+});
+
+describe("evaluateScaleFeasibility (backend mirror)", () => {
+  const THIN =
+    "A lone guard escorts a courier across the desert to deliver one sealed letter.";
+  const RICH =
+    "Across a kingdom torn by war and empire, rival factions of a dynasty court " +
+    "conspire around a prophecy of betrayal. An ensemble of heirs journeys through " +
+    "generations of revenge and romance, as guilds and armies collide in a quest " +
+    "for the crown. ".repeat(3);
+
+  it("classifies format tiers across 50/100/150/200/400", () => {
+    const tiers = {
+      50: "short_feature",
+      100: "standard_feature",
+      150: "standard_feature",
+      200: "extended_cut",
+      400: "multi_arc_saga",
+      450: "multi_arc_saga",
+    };
+    for (const [total, tier] of Object.entries(tiers)) {
+      const r = evaluateScaleFeasibility({
+        totalScenes: Number(total), castCount: 8, premise: RICH,
+        subplotCount: 4, factionCount: 3,
+      });
+      assert.equal(r.formatTier, tier, `total=${total}`);
+      assert.equal(r.paddingRisk, "LOW", `total=${total}`);
+      assert.ok(r.estimatedRuntimeSec > 0);
+    }
+    assert.equal(formatScaleTierLabel("multi_arc_saga"), "Multi Arc Saga");
+  });
+
+  it("thin single-escort premise: LOW at 50/100, MEDIUM 150, HIGH 200, CRITICAL 400", () => {
+    const at = (n) =>
+      evaluateScaleFeasibility({ totalScenes: n, castCount: 2, premise: THIN });
+    assert.equal(at(50).paddingRisk, "LOW");
+    assert.equal(at(100).paddingRisk, "LOW");
+    assert.equal(at(150).paddingRisk, "MEDIUM");
+    assert.equal(at(200).paddingRisk, "HIGH");
+    assert.equal(at(200).isBlocked, true);
+    assert.equal(at(200).requiresAcknowledgement, true);
+    assert.equal(at(200).recommendedTotalScenes, 100);
+    assert.equal(at(400).paddingRisk, "CRITICAL");
+    assert.ok(at(50).feasibilityScore > at(200).feasibilityScore);
+  });
+
+  it("one-lead 100-scene feature warns (MEDIUM) but does not block", () => {
+    const r = evaluateScaleFeasibility({
+      totalScenes: 100, castCount: 1,
+      premise: "A rogue operative seeks to liberate an imprisoned synthetic mind.",
+    });
+    assert.equal(r.paddingRisk, "MEDIUM");
+    assert.equal(r.isBlocked, false);
+  });
+
+  it("flat and explicit duration modes drive runtime/tier", () => {
+    const flat = evaluateScaleFeasibility({
+      totalScenes: 50, durationMode: "flat_15s", castCount: 8, premise: RICH,
+    });
+    assert.equal(flat.durationSecondsPerScene, 15);
+    assert.equal(flat.estimatedRuntimeSec, 750);
+    assert.ok(flat.warnings.some((w) => w.code === "legacy_flat_duration_mode"));
+
+    const explicit = evaluateScaleFeasibility({
+      totalScenes: 50, durationSeconds: 90, castCount: 8, premise: RICH,
+    });
+    assert.equal(explicit.estimatedRuntimeSec, 4500);
+    assert.equal(explicit.formatTier, "extended_cut");
+  });
+
+  it("400+ rich premise still requires acknowledgement or arc manifest", () => {
+    const base = { totalScenes: 400, castCount: 8, premise: RICH };
+    const blocked = evaluateScaleFeasibility(base);
+    assert.equal(blocked.paddingRisk, "LOW");
+    assert.equal(blocked.requiresArcManifest, true);
+    assert.equal(blocked.isBlocked, true);
+    const acked = evaluateScaleFeasibility({ ...base, acknowledged: true });
+    assert.equal(acked.isBlocked, false);
+    const manifested = evaluateScaleFeasibility({ ...base, hasArcManifest: true });
+    assert.equal(manifested.isBlocked, false);
+  });
+
+  it("preset mismatch is flagged, bounds/cold-open recalibrate per total", () => {
+    const r = evaluateScaleFeasibility({
+      totalScenes: 200, castCount: 8, premise: RICH, presetTotalScenes: 50,
+    });
+    assert.equal(r.presetScaleOverridden, true);
+    assert.ok(r.warnings.some((w) => w.code === "preset_scale_mismatch"));
+    assert.equal(r.actBounds[0].start, 1);
+    assert.equal(r.actBounds[r.actBounds.length - 1].end, 200);
+    assert.ok(r.coldOpenSceneRange[1] <= r.actBounds[0].end);
+    assert.equal(r.beatSheetBudget.mode, "per_act_fill");
+    const r50 = evaluateScaleFeasibility({ totalScenes: 50, castCount: 8, premise: RICH });
+    assert.equal(r50.beatSheetBudget.mode, "single_call");
+  });
+
+  it("unknown cast/premise at 50 does not hard-block", () => {
+    const r = evaluateScaleFeasibility({ totalScenes: 50 });
+    assert.equal(r.isBlocked, false);
+    assert.equal(r.castThreadsAssumed, true);
   });
 });

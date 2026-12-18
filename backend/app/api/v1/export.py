@@ -114,8 +114,35 @@ def _export_status(
     if evaluation.get("status") != "evaluated" and readiness["production_ready"]:
         readiness = {**readiness, "production_ready": False, "status": "DRAFT_UNVERIFIED",
                        "reasons": [*readiness["reasons"], "judge not evaluated"]}
+    # Scale contract audit: stored artifact wins; legacy treatments get a
+    # freshly evaluated (non-blocking) report so the audit view never
+    # hides a scale mismatch. This is additive metadata only — the
+    # DRAFT_UNVERIFIED / PARTIAL_DRAFT certification gating above is
+    # unchanged.
+    _stored_scale = (
+        treatment.get("scale_contract")
+        if isinstance(treatment, dict) and isinstance(treatment.get("scale_contract"), dict)
+        else None
+    )
+    if _stored_scale is not None:
+        scale_contract: dict[str, Any] | None = _stored_scale
+    elif isinstance(treatment, dict) and treatment.get("total_scenes"):
+        from backend.app.domain.scale_feasibility import evaluate_scale_feasibility
+
+        scale_contract = evaluate_scale_feasibility(
+            int(treatment["total_scenes"]),
+            cast_count=len([n for n in (cast_names or []) if str(n or "").strip()]),
+            premise_signals=" ".join(
+                str(treatment.get(k) or "")
+                for k in ("premise", "logline", "dramatic_premise", "theme")
+            ),
+            structure_type=str(treatment.get("structure_type") or "4_act"),
+        ).to_scale_contract()
+    else:
+        scale_contract = None
     return {
         "status": readiness["status"],
+        "scale_contract": scale_contract,
         "certified": bool(readiness["production_ready"]),
         "watermark": None if readiness["production_ready"] else "DRAFT / UNVERIFIED",
         "completeness_status": completeness.get("status"),
@@ -229,6 +256,16 @@ def _generate_production_markdown(
                 f"- **Dramatic Premise:** {treatment.get('dramatic_premise') or 'N/A'}",
             ]
         )
+        _scale_contract = _top_status.get("scale_contract") if isinstance(_top_status, dict) else None
+        if isinstance(_scale_contract, dict):
+            lines.append(
+                f"- **Scale Contract:** `{_scale_contract.get('format_tier')}` | "
+                f"~{_scale_contract.get('estimated_runtime_sec')}s | "
+                f"feasibility {_scale_contract.get('feasibility_score')}/100 "
+                f"({ _scale_contract.get('padding_risk')} padding risk"
+                + (f", preset scale {_scale_contract.get('preset_total_scenes')} overridden" if _scale_contract.get("preset_scale_overridden") else "")
+                + ")"
+            )
         cold_open = treatment.get("cold_open_30s")
         if isinstance(cold_open, dict) and cold_open.get("enabled"):
             hook = cold_open.get("hook_preview") or "30s High-Velocity Visual Hook Montage (Scenes 01–03)"

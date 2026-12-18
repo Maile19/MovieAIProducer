@@ -31,6 +31,8 @@ import json
 import re
 from typing import Any, Iterable
 
+from backend.app.domain.scale_feasibility import clamp_cold_open_range
+
 # Keys inside preset_data.project_defaults.settings that carry ORIGIN-project
 # state. None of these may be hydrated into another project (unless the
 # project is explicitly flagged as a template clone of that preset).
@@ -299,6 +301,30 @@ def detect_canon_drift(
                     ),
                 }
             )
+        # Cold-open span authored for another scale must not overlap Acts 2+.
+        _co = sd.get("cold_open_30s")
+        if isinstance(_co, dict):
+            _rng = _co.get("scene_range") or _co.get("range")
+            _act1_end = None
+            if canon["act_bounds"]:
+                _act1_end = canon["act_bounds"][0].get("end_scene")
+            _co_end = None
+            try:
+                _co_end = int(_rng[1])  # type: ignore[index]
+            except (TypeError, ValueError, IndexError, KeyError):
+                _co_end = None
+            if _co_end is not None and _act1_end is not None and _co_end > _act1_end:
+                findings.append(
+                    {
+                        "code": "cold_open_span_mismatch",
+                        "severity": "conflict",
+                        "detail": (
+                            "preset storyboard_defaults.cold_open_30s scene_range "
+                            f"ends at {_co_end}, beyond Act 1 end {_act1_end} of the "
+                            f"active {canon['total_scenes']}-scene treatment"
+                        ),
+                    }
+                )
 
     top_gates = [k for k in TOP_LEVEL_GATE_KEYS if k in s]
     if top_gates:
@@ -399,6 +425,29 @@ def _sanitize_preset_block_inplace(
                 "from": before,
                 "to": canon["total_scenes"],
             }
+        # Reconcile a stale preset cold-open span into Act 1 of the canon
+        # (equal-partition clamp, then the canon's own Act 1 end if known).
+        _co = sd.get("cold_open_30s")
+        if isinstance(_co, dict):
+            _rng = _co.get("scene_range") or _co.get("range")
+            if isinstance(_rng, (list, tuple)) and len(_rng) >= 2:
+                _clamped = clamp_cold_open_range(
+                    _rng,
+                    int(canon["total_scenes"]),
+                    str(canon.get("structure_type") or "4_act"),
+                )
+                if canon["act_bounds"]:
+                    _act1_end = canon["act_bounds"][0].get("end_scene")
+                    if _act1_end is not None:
+                        _end = min(_clamped[1], int(_act1_end))
+                        _start = max(1, min(_clamped[0], _end))
+                        _clamped = (_start, _end)
+                if list(_clamped) != list(_rng):
+                    _key = "scene_range" if _co.get("scene_range") is not None else "range"
+                    _co[_key] = list(_clamped)
+                    audit["reconciled"][
+                        "storyboard_defaults.cold_open_30s.scene_range"
+                    ] = {"from": list(_rng), "to": list(_clamped)}
 
     bb = cleaned.get("bible_blueprint")
     wr = bb.get("world_rules") if isinstance(bb, dict) else None
