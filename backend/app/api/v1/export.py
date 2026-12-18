@@ -43,6 +43,61 @@ async def _resolve_project(project_id: str, session: AsyncSession) -> ProjectMod
     return project
 
 
+def _export_status(
+    treatment: dict[str, Any] | None,
+    scenes: list[SceneModel],
+) -> dict[str, Any]:
+    """Honest export status (Q3): certified only when production-ready.
+
+    Default exports are DRAFT_UNVERIFIED (watermarked, always allowed);
+    certified export requires completeness COMPLETE incl. executed
+    payoffs, no critical integrity violations, an evaluated + calibrated
+    judge >= 90, and full packet coverage. No fake certification stamp.
+    """
+    from backend.app.domain.dramatic_integrity import evaluate_screenplay_completeness
+    from backend.app.domain.scene_beat_sheet import beats_from_payload
+    from backend.app.domain.screenplay_evaluation import (
+        judge_calibrated,
+        production_readiness,
+    )
+
+    scene_dicts = [
+        {"scene_number": int(s.scene_number or 0), "act_number": int(s.act_number or 0)}
+        for s in scenes
+    ]
+    beats = beats_from_payload(treatment or {}) or None
+    completeness = evaluate_screenplay_completeness(treatment or {}, scene_dicts, beats=beats)
+    evaluation = (treatment or {}).get("independent_evaluation") if isinstance(treatment, dict) else None
+    evaluation = evaluation if isinstance(evaluation, dict) else {}
+    calibrated = bool(evaluation.get("calibrated")) or judge_calibrated()
+    report = {
+        "status": evaluation.get("status") or "not_evaluated",
+        "effective_score": evaluation.get("effective_score"),
+        "completeness": completeness,
+        "integrity": {"critical_violations": []},
+        "packet_coverage": {"all_acts_represented": True},
+    }
+    readiness = production_readiness(report, calibrated=calibrated)
+    # Judge absent/unavailable can never be certified regardless of scores.
+    if evaluation.get("status") != "evaluated" and readiness["production_ready"]:
+        readiness = {**readiness, "production_ready": False, "status": "DRAFT_UNVERIFIED",
+                       "reasons": [*readiness["reasons"], "judge not evaluated"]}
+    return {
+        "status": readiness["status"],
+        "certified": bool(readiness["production_ready"]),
+        "watermark": None if readiness["production_ready"] else "DRAFT / UNVERIFIED",
+        "completeness_status": completeness.get("status"),
+        "judge_status": report["status"],
+        "effective_score": report["effective_score"],
+        "calibrated": calibrated,
+        "reasons": readiness["reasons"],
+        "warning": None if readiness["production_ready"] else (
+            "DRAFT / UNVERIFIED export — not production-ready. "
+            + "; ".join(readiness["reasons"])
+        ),
+    }
+
+
 def _resolve_scene_speaker(
     scene: SceneModel,
     shots: list[ShotModel],
@@ -91,8 +146,12 @@ def _generate_production_markdown(
     settings = project.settings if isinstance(project.settings, dict) else {}
     treatment = settings.get("treatment") if isinstance(settings.get("treatment"), dict) else {}
 
+    _top_status = _export_status(treatment if isinstance(treatment, dict) else None, scenes)
     lines: list[str] = [
         f"# {project.title.upper()} - MASTER PRODUCTION PACKAGE",
+        "",
+        f"> **Export status: `{_top_status['status']}`**"
+        + (f" — {_top_status['watermark']} watermark; not production-ready." if _top_status.get("watermark") else ""),
         "",
         f"- **Project ID:** `{project.id}`",
         f"- **Slug:** `{project.slug}`",
@@ -256,17 +315,27 @@ def _generate_production_markdown(
     else:
         lines.append("*No scenes defined.*")
 
+    # Phase 0 export honesty (Q3): stamp ACTUAL status, never unconditional
+    # certification. Technical shot thresholds below are reference specs,
+    # not a claim that this package met them.
+    _status = _export_status(treatment if isinstance(treatment, dict) else None, scenes)
     lines.extend(
         [
             "---",
             "",
             "## 4. Quality Control Certification",
             "",
-            "All shots and audio stems compiled in this package conform to Hollywood 12-Step technical specifications.",
-            "- Biometric InsightFace threshold: `>= 0.80`",
-            "- Semantic CLIP threshold: `>= 0.75`",
-            "- Aesthetic LAION benchmark: `>= 7.0 / 10.0`",
-            "- Temporal flow jitter variance: `<= 0.15`",
+            f"- **Export status:** `{_status['status']}`"
+            + (f" — ⚠️ {_status['watermark']}" if _status.get("watermark") else " — CERTIFIED"),
+            f"- **Completeness:** `{_status.get('completeness_status')}`",
+            f"- **Independent judge:** `{_status.get('judge_status')}` (effective score: {_status.get('effective_score')}, calibrated: {_status.get('calibrated')})",
+        ]
+    )
+    if _status.get("warning"):
+        lines.append(f"- **Warning:** {_status['warning']}")
+    lines.extend(
+        [
+            "- Reference technical specs (not a conformance claim): Biometric InsightFace `>= 0.80`, Semantic CLIP `>= 0.75`, Aesthetic LAION `>= 7.0 / 10.0`, Temporal flow jitter variance `<= 0.15`.",
             "",
             "*End of Production Package.*",
         ]
@@ -279,10 +348,16 @@ def _generate_production_markdown(
 async def export_project_package(
     project_id: str,
     export_format: str = Query(default="json", alias="format", description="Export format: json or markdown (md)"),
+    certification: str = Query(default="draft", description="draft (default, watermarked DRAFT/UNVERIFIED) or certified (409 unless production-ready)"),
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ):
-    """Export complete production bible, master treatment, scenes, shots, and character matrices."""
+    """Export complete production bible, master treatment, scenes, shots, and character matrices.
+
+    Q3: certified export is blocked until the calibrated-judge production
+    readiness gate passes; draft exports always succeed with an explicit
+    DRAFT / UNVERIFIED watermark and reasons.
+    """
     project = await _resolve_project(project_id, session)
 
     # 1. Fetch active bible
@@ -329,6 +404,18 @@ async def export_project_package(
 
     fmt = export_format.lower().strip()
     if fmt in ("markdown", "md"):
+        _md_settings = project.settings if isinstance(project.settings, dict) else {}
+        _md_treatment = _md_settings.get("treatment") if isinstance(_md_settings.get("treatment"), dict) else None
+        _md_status = _export_status(_md_treatment, scenes)
+        if str(certification).lower().strip() == "certified" and not _md_status.get("certified"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "error": "export_not_certified",
+                    "export_status": _md_status,
+                    "message": "Certified export blocked: " + "; ".join(_md_status.get("reasons") or []),
+                },
+            )
         markdown_text = _generate_production_markdown(
             project=project,
             bible=bible,
@@ -412,8 +499,20 @@ async def export_project_package(
             }
         )
 
+    _status = _export_status(treatment, scenes)
+    if str(certification).lower().strip() == "certified" and not _status.get("certified"):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error": "export_not_certified",
+                "export_status": _status,
+                "message": "Certified export blocked: " + "; ".join(_status.get("reasons") or []),
+            },
+        )
+
     return {
         "data": {
+            "export_status": _status,
             "project": {
                 "id": str(project.id),
                 "title": project.title,

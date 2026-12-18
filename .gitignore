@@ -92,3 +92,8 @@ backups/
 concat.txt
 print_prompts*.py
 backend/app/templates/seamless_upstream/
+
+# rotated logs
+*.log.*
+# Next.js generated types at repo root
+next-env.d.ts

@@ -27,6 +27,39 @@ from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.main import create_app
 
 
+@pytest.fixture(autouse=True)
+def _restore_logger_state():
+    """Undo global logging pollution (e.g. Alembic fileConfig) between tests.
+
+    fileConfig with disable_existing_loggers=True sets disabled=True on every
+    existing logger not named in the ini file; disabled loggers silently drop
+    records even when caplog adds a handler, which made caplog.text empty for
+    later tests in full-suite order. Snapshot and restore disabled/level/
+    propagate for all known loggers around every test.
+    """
+    import logging
+
+    def _snapshot() -> dict[str, tuple[bool, int, bool]]:
+        state: dict[str, tuple[bool, int, bool]] = {}
+        for name, obj in list(logging.Logger.manager.loggerDict.items()):
+            if isinstance(obj, logging.Logger):
+                state[name] = (obj.disabled, obj.level, obj.propagate)
+        return state
+
+    before = _snapshot()
+    yield
+    after = _snapshot()
+    for name, (disabled, level, propagate) in before.items():
+        logger = logging.getLogger(name)
+        logger.disabled = disabled
+        logger.level = level
+        logger.propagate = propagate
+    # Loggers created during the test that were then disabled also get cleared.
+    for name, obj in after.items():
+        if name not in before and isinstance(obj, logging.Logger) and obj.disabled:
+            obj.disabled = False
+
+
 @pytest.fixture(scope="session", autouse=True)
 def guard_test_db():
     """Ensure tests run strictly on an isolated test database, never on production."""

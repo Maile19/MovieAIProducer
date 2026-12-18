@@ -6,9 +6,10 @@
 set -euo pipefail
 cd /home/ubuntu/MovieAIProducer
 export SCREENWRITER_MODEL_TREATMENT=geminis
-export SCREENWRITER_MODEL_ACT=muse
-export SCREENWRITER_MODEL_SCENE=muse
-export SCREENWRITER_MODEL_DIALOGUE=muse
+export SCREENWRITER_MODEL_BEAT_SHEET=geminis
+export SCREENWRITER_MODEL_ACT=geminis
+export SCREENWRITER_MODEL_SCENE=geminis
+export SCREENWRITER_MODEL_DIALOGUE=geminis
 export LLM_TIMEOUT_SECONDS=600
 exec .venv/bin/uvicorn backend.app.main:app \
   --host 127.0.0.1 --port 8090 \

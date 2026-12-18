@@ -16,26 +16,32 @@ from backend.app.domain.screenwriter import PolyaScreenwriterEngine
 
 _SFX_OR_NON_VERBAL_RE = re.compile(r"^\s*(?:\[(?:SFX|NON-VERBAL|SILENT)[^\]]*\]|\([^)]*\))\s*$", re.IGNORECASE)
 
-# Single source of truth for character-name resolution inside bracketed cues
-_CAST_FIRST_NAME_TO_FULL = {
-    "kiran": "Kiran Brightshield",
-    "maren": "Maren Kross",
-    "orin": "Orin Weaver-Born",
-    "soren": "Soren Ashwood",
-    "jareth": "Jareth Thorne",
-    "vespera": "Vespera Vane",
-    "bram": "Bram Hollowed",
-}
+# Character-name resolution is DYNAMIC: maps are built per export from the
+# actual cast/speaker names in the script data (see _build_cast_name_maps),
+# never from a static name table.
+def _build_cast_name_maps(
+    cast_names: list[str] | None,
+) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Build (first-token -> full name, full-name-lower -> alias tokens) maps.
 
-_NAME_ALIASES: dict[str, list[str]] = {
-    "vespera vane": ["vespera", "vane", "justiciar"],
-    "jareth thorne": ["jareth", "thorne"],
-    "orin weaver-born": ["orin", "weaver-born", "weaver"],
-    "maren kross": ["maren", "kross"],
-    "kiran brightshield": ["kiran", "brightshield"],
-    "soren ashwood": ["soren", "ashwood"],
-    "bram hollowed": ["bram", "hollowed"],
-}
+    Aliases are every alphabetic token of the full name (so hyphenated
+    surnames contribute each part), derived from the name itself — no
+    character-specific hardcoded entries.
+    """
+    first_to_full: dict[str, str] = {}
+    aliases_by_full: dict[str, set[str]] = {}
+    for raw in cast_names or []:
+        full = " ".join(str(raw or "").split()).strip(" ,")
+        if not full or full.lower() in ("narrator", "sfx / ambience"):
+            continue
+        words = re.findall(r"[A-Za-z]+", full)
+        if not words:
+            continue
+        first_to_full.setdefault(words[0].lower(), full)
+        aliases = {w.lower() for w in words}
+        aliases.add(full.lower())
+        aliases_by_full[full.lower()] = aliases
+    return first_to_full, aliases_by_full
 
 
 def _format_srt_timestamp(seconds: float) -> str:
@@ -410,12 +416,25 @@ class AudioScriptCompiler:
         return "\n".join(lines)
 
     @staticmethod
-    def _sanitize_srt_text(final_blocks: list[tuple[int, str, str, str]]) -> str:
+    def _sanitize_srt_text(
+        final_blocks: list[tuple[int, str, str, str]],
+        cast_names: list[str] | None = None,
+    ) -> str:
         """HOTFIX V3.2 — run all pre-write strip/clamp checks on rendered SRT cue payloads.
 
         Input rows are ``(old_index, start_srt, end_srt, content)`` already
         rendered with a speaker prefix. Output is re-indexed SRT or ``""``.
+        ``cast_names`` supplies the dynamic cast for [ACTION:] speaker
+        resolution and self-address stripping; when omitted, speaker
+        prefixes already present in the rows are used.
         """
+        derived_names = list(cast_names or [])
+        for _i, _s, _e, _text in final_blocks:
+            if ": " in _text:
+                cand = _text.split(": ", 1)[0].strip()
+                if cand and cand[0].isupper() and len(cand) <= 40 and "[" not in cand:
+                    derived_names.append(cand)
+        first_to_full, aliases_by_full = _build_cast_name_maps(derived_names)
         cleaned: list[tuple[float, float, str]] = []
         last_end = 0.0
         for _old_index, start_str, end_str, content in final_blocks:
@@ -452,8 +471,8 @@ class AudioScriptCompiler:
             payload = payload.strip()
 
             # Remember the original terminal punctuation so vocative stripping
-            # (which removes ", Jareth.") cannot replace a normal "." / "!"
-            # / "?" with a blanket "...".
+            # (which removes a trailing ", <Name>.") cannot replace a normal
+            # "." / "!" / "?" with a blanket "...".
             term_match = re.search(r"([.!?])[\"']?\s*$", payload)
             original_terminal = term_match.group(1) if term_match else ""
 
@@ -461,24 +480,22 @@ class AudioScriptCompiler:
             if payload.startswith('"') and payload.endswith('"') and len(payload) >= 2:
                 payload = payload[1:-1].strip()
 
-            # 2) Extract speaker from [ACTION: <Name> ...] when prefix missing
+            # 2) Extract speaker from [ACTION: <Name> ...] when prefix missing,
+            # resolved against the dynamic cast map built above.
             if not speaker:
                 m = re.match(r"\[(?:ACTION|SFX)\s*:\s*([A-Za-z]+)", payload, flags=re.IGNORECASE)
                 if m:
-                    speaker = _CAST_FIRST_NAME_TO_FULL.get(m.group(1).lower()) or "Narrator"
+                    speaker = first_to_full.get(m.group(1).lower()) or "Narrator"
                 else:
                     speaker = "Narrator"
 
-            # 3) Self-addressing strip — all name tokens + aliases (first name, last name, title)
-            aliases = set(_NAME_ALIASES.get(speaker.lower(), []))
+            # 3) Self-addressing strip — all name tokens + aliases derived
+            # dynamically from this speaker's own full cast name.
+            aliases = set(aliases_by_full.get(speaker.lower(), set()))
             for tok in speaker.split():
                 aliases.add(tok.lower().strip("-"))
-            # Add title aliases that map through the known cast dictionary
-            for full, als in _NAME_ALIASES.items():
-                if speaker.lower() == full:
-                    aliases.update(als)
 
-            # Sort longest-first so "Weaver-Born" beats "Weaver"
+            # Sort longest-first so full hyphenated tokens beat their parts
             for token in sorted(aliases, key=len, reverse=True):
                 if not token:
                     continue
@@ -546,6 +563,7 @@ class AudioScriptCompiler:
         script_data: dict[str, Any],
         include_sfx: bool = False,
         fmt: str = "srt",
+        cast_names: list[str] | None = None,
     ) -> str:
         """Single unified SRT/VTT export entry point (HOTFIX V3.2).
 
@@ -638,6 +656,14 @@ class AudioScriptCompiler:
             prev_end = end_ts
 
         # ---- render to (idx, start, end, content) rows, then sanitize ----
+        # Dynamic cast for this export: explicit cast_names win, unioned
+        # with every distinct speaker already present in the script cues.
+        effective_cast_names = list(cast_names or [])
+        for _cue in script_data.get("cues", []):
+            _spk = str(_cue.get("speaker") or "").strip()
+            if _spk:
+                effective_cast_names.append(_spk)
+        first_to_full, _aliases_by_full = _build_cast_name_maps(effective_cast_names)
         rows: list[tuple[int, str, str, str]] = []
         for idx, cue in enumerate(processed, start=1):
             start_s = float(cue["start_seconds"])
@@ -655,18 +681,21 @@ class AudioScriptCompiler:
             # [ACTION:] body. The spec requires "{Character_Name}:" on every
             # block; a filler has no character, so use the neutral "Narrator"
             # owner only when the body is a synthetic pan (no cast name inside).
-            # Cast-named [ACTION: Kiran ...] cues resolve via the map below.
+            # Cast-named [ACTION: <FirstName> ...] cues resolve via the
+            # dynamic cast map built from this script's own speakers.
             if not speaker:
                 m = re.match(r"\[(?:ACTION|SFX)\s*:\s*([A-Za-z]+)", text, flags=re.IGNORECASE)
                 if m:
-                    speaker = _CAST_FIRST_NAME_TO_FULL.get(m.group(1).lower()) or "Narrator"
+                    speaker = first_to_full.get(m.group(1).lower()) or "Narrator"
                 else:
                     speaker = "Narrator"
 
             content = f"{speaker}: {text}"
             rows.append((idx, _format_srt_timestamp(start_s), _format_srt_timestamp(end_s), content))
 
-        cleaned_srt = AudioScriptCompiler._sanitize_srt_text(rows)
+        cleaned_srt = AudioScriptCompiler._sanitize_srt_text(
+            rows, cast_names=effective_cast_names
+        )
 
         if target_fmt == "vtt":
             # Reuse the identical sanitized block list; only the header/timestamp
@@ -692,6 +721,7 @@ class AudioScriptCompiler:
         script_data: dict[str, Any],
         fmt: str = "srt",
         include_sfx: bool = False,
+        cast_names: list[str] | None = None,
     ) -> str:
         """Legacy alias — delegates to the single unified exporter.
 
@@ -700,5 +730,5 @@ class AudioScriptCompiler:
         Kept only for backward compatibility with existing callers/tests.
         """
         return AudioScriptCompiler.export_clean_srt(
-            script_data, include_sfx=include_sfx, fmt=fmt
+            script_data, include_sfx=include_sfx, fmt=fmt, cast_names=cast_names
         )
