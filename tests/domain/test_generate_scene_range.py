@@ -172,7 +172,10 @@ def test_generate_scene_range_cross_act_with_contract():
     assert [s["act_number"] for s in result["scenes"]] == [1, 1, 2, 2, 2]
     assert result["start_scene"] == 11 and result["end_scene"] == 15
     assert result["act_summary"]
-    assert result["diagnostics"]["chunks"] == [{"start_scene": 11, "end_scene": 15}]
+    assert result["diagnostics"]["chunks"] == [
+        {"start_scene": 11, "end_scene": 13},
+        {"start_scene": 14, "end_scene": 15},
+    ]
     assert result["scenes"][0]["scene_beat"]["narrative_goal"].startswith("BEATGOAL11")
     prompt = mock.call_args_list[0][0][0][1]["content"]
     assert "Scene 11 to Scene 15 of 50 total scenes" in prompt
