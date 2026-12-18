@@ -11,7 +11,7 @@
 | **Phase 0**  | R0: Discovery           | Stage 00          | 3           | 3         | 0           | 0       |
 | **Phase 1**  | R1: Foundation          | Stage 00          | 4           | 4         | 0           | 0       |
 | **Phase 2**  | R2: Project Mgmt        | Stage 01          | 3           | 3         | 0           | 0       |
-| **Phase 3**  | R3: Story & Screenplay  | Stage 02–04       | 3           | 1         | 0           | 2       |
+| **Phase 3**  | R3: Story & Screenplay  | Stage 02–04       | 3           | 2         | 0           | 1       |
 | **Phase 4**  | R4: Production Bible    | Stage 05–08       | 4           | 0         | 0           | 4       |
 | **Phase 5**  | R5: Visual Direction    | Stage 10–14       | 4           | 0         | 0           | 4       |
 | **Phase 6**  | R6: Previs & Storyboard | Stage 09          | 3           | 0         | 0           | 3       |
@@ -20,7 +20,7 @@
 | **Phase 9**  | R9: Audio & Voice       | Stage 13          | 2           | 0         | 0           | 2       |
 | **Phase 10** | R10: Continuity & QC    | Stage 16          | 3           | 0         | 0           | 3       |
 | **Phase 11** | R11: Delivery & Export  | Stage 16          | 2           | 0         | 0           | 2       |
-| **Total**    |                         |                   | **38**      | **11**    | **0**       | **27**  |
+| **Total**    |                         |                   | **38**      | **12**    | **0**       | **26**  |
 
 ---
 
@@ -128,9 +128,11 @@ _Verification_
 - [ ] **TASK-012: 50-Scene Structural Breakdown Engine**
   - _Scope:_ Decompose screenplay into exactly 50 scenes, each strictly calibrated to 5.0-second durations.
   - _Verification:_ `uv run pytest tests/application/test_scene_breakdown.py`
-- [ ] **TASK-013: Dialogue Calibration & Audio Transition Planner**
+- [x] **TASK-013: Dialogue Calibration & Audio Transition Planner**
   - _Scope:_ Implement word-per-minute pacing validator (max 14 words per 5s cut) and plan J/L audio cut bridges.
-  - _Verification:_ `uv run pytest tests/application/test_audio_timing.py`
+  - _Implementation:_ `backend/app/application/story/audio_timing.py` — pure application planner mirroring TASK-012's shape: `validate_dialogue_pacing` (canonical screenwriter v6.1 band `wps_min=1.8` / `wps_max=2.8`, `max_words_by_duration` 14 words per 5s cut; statuses `ok` / `over_limit` / `sparse` / `silent`), `derive_dialogue_window` (scene-local spoken sub-window; out-of-bounds rejected with `AUDIO_TIMING_DIALOGUE_WINDOW_OUT_OF_BOUNDS`), `plan_audio_bridges` (canonical primary `J_CUT` lead -1.2s + secondary `L_CUT` carry +1.5s per boundary; explicit offsets clamp into the safe [0.5, 3.0] band, lead clamped at 0.0s, carry at total duration), `build_audio_timing_plan` (silent fills for unscored scenes, duplicate/out-of-range lines rejected), and `AudioTimingService` (reads durations from the persisted TASK-012 breakdown, stores the plan in the project settings bag, commits via transactor; rollback on any failure). `recommended_bridge_type()` is exposed as a standalone density preference helper.
+  - _Verification:_ `uv run pytest tests/application/test_audio_timing.py` → `23 passed`; application + architecture suites → `80 passed`, 0 regressions.
+  - _Notes:_ Supersedes the legacy dict-returning `AudioTimelinePlanner` in `backend/app/services/audio_timeline.py` (2.2-2.8 WPS, 10s segments) for the application layer; the legacy service is untouched.
 
 ---
 
