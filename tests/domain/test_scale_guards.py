@@ -153,6 +153,18 @@ def test_run_claim_none_is_noop_and_wrong_release_keeps_holder():
         scenes_api._claim_generation_run(PID, "run-B")
 
 
+def test_act_payload_default_run_claim_still_blocks_second_run():
+    from backend.app.api.v1.scenes import BlueprintActGenerateRequest
+
+    first = BlueprintActGenerateRequest(
+        act_number=1, total_scenes=100, generation_run_id="run-act-A"
+    )
+    scenes_api._claim_generation_run(PID, first.generation_run_id)
+    with pytest.raises(HTTPException) as excinfo:
+        scenes_api._claim_generation_run(PID, "run-act-B")
+    assert excinfo.value.status_code == 409
+
+
 def test_expired_run_claim_frees_project():
     scenes_api._generation_runs[PID] = {
         "run_id": "run-old",
@@ -184,6 +196,29 @@ def test_log_run_survives_batch_boundary_with_keep_open():
 
     genlog.finish_session(PID, "completed")
     assert genlog.snapshot(PID)["run_id"] is None
+
+
+def test_failed_run_closes_log_and_new_run_starts_fresh():
+    import asyncio
+
+    async def _boom():
+        async with scenes_api._tracked_generation(PID, "generate-range", run_id="run-fail"):
+            genlog.emit(PID, "range", "run-fail entry")
+            raise RuntimeError("provider down")
+
+    with pytest.raises(RuntimeError):
+        asyncio.run(_boom())
+    snap = genlog.snapshot(PID)
+    assert snap["run_id"] is None
+    assert snap["finished_at"] is not None
+    status = scenes_api._generation_status(PID)
+    assert status["status"] == "failed"
+    assert status["running"] is False
+
+    genlog.start_session(PID, "generate-range", run_id="run-next")
+    snap2 = genlog.snapshot(PID)
+    assert snap2["run_id"] == "run-next"
+    assert all("run-fail entry" not in e["message"] for e in snap2["entries"])
 
 
 def test_log_truncation_is_detected_not_silent():

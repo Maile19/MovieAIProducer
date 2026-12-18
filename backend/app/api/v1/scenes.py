@@ -370,11 +370,11 @@ async def _tracked_generation(project_id: str, kind: str, *, run_id: str | None 
         yield event
     except asyncio.CancelledError as exc:
         if owned:
-            _finish_generation(project_id, event, "cancelled", detail=str(exc) or "cancelled", keep_open=run_id is not None)
+            _finish_generation(project_id, event, "cancelled", detail=str(exc) or "cancelled")
         raise
     except TimeoutError as exc:
         if owned:
-            _finish_generation(project_id, event, "timeout", detail=str(exc), keep_open=run_id is not None)
+            _finish_generation(project_id, event, "timeout", detail=str(exc))
         raise
     except Exception as exc:
         if owned:
@@ -382,7 +382,7 @@ async def _tracked_generation(project_id: str, kind: str, *, run_id: str | None 
                 "generation failed project=%s kind=%s: %s",
                 project_id, kind, exc, exc_info=True,
             )
-            _finish_generation(project_id, event, "failed", detail=str(exc), keep_open=run_id is not None)
+            _finish_generation(project_id, event, "failed", detail=str(exc))
         raise
     else:
         if owned:
@@ -769,6 +769,7 @@ class BlueprintActGenerateRequest(BaseModel):
         default=None,
         description="Optional per-request LLM overrides; empty fields use backend .env defaults",
     )
+    generation_run_id: str | None = Field(default=None, description="Optional run id (one UUID per browser run); claimed so a second run cannot interleave")
 
 
     @field_validator("duration_mode", mode="before")
@@ -1905,8 +1906,9 @@ async def generate_blueprint_act(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    _claim_generation_run(project_id, payload.generation_run_id)
     with _project_generation_lock(project_id):
-        async with _tracked_generation(project_id, "generate-act"):
+        async with _tracked_generation(project_id, "generate-act", run_id=payload.generation_run_id):
             return await _generate_blueprint_act_impl(
                 project_id, payload, current_user, session
             )

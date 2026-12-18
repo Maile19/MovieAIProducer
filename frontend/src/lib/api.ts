@@ -2758,6 +2758,7 @@ export const api = {
         preset_id?: string;
         user_overrides?: Record<string, any>;
         llm_config?: LlmConfig;
+        generation_run_id?: string;
       }
     ): Promise<{
       data: {

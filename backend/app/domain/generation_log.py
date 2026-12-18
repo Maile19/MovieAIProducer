@@ -86,8 +86,14 @@ def start_session(project_id: str, kind: str | None, *, run_id: str | None = Non
                 session["started_monotonic"] = time.monotonic()
             emit(project_id, "start", f"Lanjut generasi batch: {kind or 'generation'} (run {run_id})")
             return
+        previous_run = session.get("run_id")
         session["run_id"] = run_id
-        if session["status"] != "running":
+        # A different run never inherits the previous run's entries, even
+        # when that session still looks "running" (keep-open batch boundary
+        # of a failed/abandoned run). Same-run continuation returned above.
+        if session["status"] != "running" or (
+            run_id is not None and previous_run not in (None, run_id)
+        ):
             fresh = _new_session(project_id, kind)
             fresh["run_id"] = run_id
             _sessions[str(project_id)] = fresh

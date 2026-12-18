@@ -6640,7 +6640,10 @@ Return valid JSON in this exact structure:
             rag_style_code = treatment.get("style_code") or ""
         if contract is not None:
             rag_style_code = contract.director_matrix_defaults.default_style_code or rag_style_code
-        CHUNK_SIZE = 6
+        # 3 scenes per LLM call (was 6): direct-reasoning models truncate
+        # 6-scene JSON outputs (finish_reason=length), wasting full
+        # repair-retry rounds; smaller chunks complete in one call.
+        CHUNK_SIZE = 3
         chunks: list[tuple[int, int]] = []
         _curr = start_scene
         while _curr <= end_scene:

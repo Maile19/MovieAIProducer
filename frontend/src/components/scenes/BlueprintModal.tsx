@@ -259,7 +259,11 @@ export default function BlueprintModal({
 
   // Core Configuration State
   const [selectedScenes, setSelectedScenes] = useState<number>(
-    storyboardScale ?? initialTotalScenes ?? presetDefaults?.total_scenes ?? 50
+    storyboardScale ??
+      initialTotalScenes ??
+      presetDefaults?.total_scenes ??
+      presetDefaults?.screenwriter_config?.total_scenes ??
+      50
   );
   // Dynamic-only: legacy flat presets (flat_5s/flat_10s/flat_15s) normalize to dynamic.
   const [selectedMode, setSelectedMode] = useState<DurationMode>("dynamic");
@@ -826,6 +830,7 @@ export default function BlueprintModal({
       preset_id: selectedPresetId,
       user_overrides: buildUserOverridesPayload(),
       llm_config: llmConfig,
+      generation_run_id: currentRunId(),
     });
 
     if (Array.isArray(actRes?.data?.rag_telemetry)) {
@@ -878,6 +883,7 @@ export default function BlueprintModal({
           : prev
       );
     } finally {
+      await releaseCurrentRun();
       setIsGenerating(false);
     }
   };
