@@ -2911,6 +2911,17 @@ class PolyaScreenwriterEngine:
                 try:
                     data = resp.json()
                     raw_content = data["choices"][0]["message"]["content"]
+                    _finish_reason = data["choices"][0].get("finish_reason")
+                    self.last_call_provenance["finish_reason"] = _finish_reason
+                    if _finish_reason == "length":
+                        logger.warning(
+                            "Polya AI LLM output truncated phase=%s model=%s (finish_reason=length)",
+                            phase, active_model,
+                        )
+                        _record_model_failure(
+                            phase, active_model, "truncated",
+                            "finish_reason=length", "chunk_retry",
+                        )
                 except Exception as exc:
                     last_exc = exc
                     raise RuntimeError(
@@ -6958,6 +6969,11 @@ Return valid JSON in this exact structure:
                 # Strict mode still forbids mock data for failed scenes.
                 for _record in _scene_failure_records(missing_scenes, chunk_errors, chunk_fallback_error):
                     _scene_failures[int(_record["scene_number"])] = str(_record["error"])
+                _record_model_failure(
+                    "scene_range", self.model, "chunk_partial",
+                    f"scenes={c_start}-{c_end} kept={sorted(scenes_dict)} failed={missing_scenes} errors={chunk_errors}",
+                    "partial_keep",
+                )
                 logger.error(
                     "range chunk partial scenes=%d-%d kept=%s failed=%s",
                     c_start, c_end, sorted(scenes_dict), missing_scenes,

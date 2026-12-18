@@ -182,7 +182,7 @@ def test_generate_scene_range_cross_act_with_contract():
     assert "COLD OPEN ARCHITECTURE" not in prompt
 
 
-def test_generate_scene_range_subchunks_at_six():
+def test_generate_scene_range_subchunks_at_three():
     engine = PolyaScreenwriterEngine()
     mock = AsyncMock(side_effect=_chunk_payload_from_prompt)
     with patch.object(engine, "_call_llm", new=mock):
@@ -193,10 +193,12 @@ def test_generate_scene_range_subchunks_at_six():
             )
         )
     assert [s["scene_number"] for s in result["scenes"]] == list(range(1, 14))
-    assert mock.call_count == 3
+    assert mock.call_count == 5
     assert result["diagnostics"]["chunks"] == [
-        {"start_scene": 1, "end_scene": 6},
-        {"start_scene": 7, "end_scene": 12},
+        {"start_scene": 1, "end_scene": 3},
+        {"start_scene": 4, "end_scene": 6},
+        {"start_scene": 7, "end_scene": 9},
+        {"start_scene": 10, "end_scene": 12},
         {"start_scene": 13, "end_scene": 13},
     ]
     second_prompt = mock.call_args_list[1][0][0][1]["content"]
@@ -222,7 +224,7 @@ def test_generate_scene_range_chunk_callback_fires_per_chunk():
             )
         )
     assert [s["scene_number"] for s in result["scenes"]] == list(range(1, 14))
-    assert seen == [list(range(1, 7)), list(range(7, 13)), [13]]
+    assert seen == [[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12], [13]]
 
 
 def test_generate_scene_range_repair_retry_recovers_missing_scene():

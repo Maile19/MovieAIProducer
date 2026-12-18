@@ -20,12 +20,12 @@ from backend.app.domain.screenwriter import PolyaScreenwriterEngine
 
 
 class _FakeResp:
-    def __init__(self, status=200, body="", headers=None):
+    def __init__(self, status=200, body="", headers=None, finish_reason=None):
         self.status_code = status
         self.text = body
         self.headers = headers or {}
         self._payload = (
-            {"choices": [{"message": {"content": json.dumps({"ok": True})}}]}
+            {"choices": [{"message": {"content": json.dumps({"ok": True})}, "finish_reason": finish_reason}]}
             if status == 200
             else {}
         )
@@ -371,6 +371,17 @@ def test_offrouter_card_falls_back_to_configured_endpoint(monkeypatch):
     assert _FakeClient.urls[1].startswith("http://127.0.0.1:8080/v1")
     assert _FakeClient.calls == ["geminis", "muse"]
     assert engine.last_call_provenance["base_url"].startswith("http://127.0.0.1:8080/v1")
+
+
+def test_truncated_output_detected_and_recorded(monkeypatch, tmp_path):
+    engine = _engine(monkeypatch)
+    _FakeClient.queue = [_FakeResp(200, finish_reason="length")]
+
+    asyncio.run(engine._call_llm(MSG, phase="scene"))
+
+    assert engine.last_call_provenance["finish_reason"] == "length"
+    text = (tmp_path / "llm-model-failures.log").read_text(encoding="utf-8")
+    assert "error=truncated" in text
 
 
 def test_all_transport_errors_raise_runtimeerror_not_nameerror(monkeypatch):

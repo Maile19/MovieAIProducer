@@ -337,7 +337,9 @@ class ForensicBlueprintLinter:
 class PolyaDirectorBlueprintEngine:
     """Sequence-clustered Polya AI Director shot planner with bounded retry/repair."""
 
-    BATCH_SIZE = 5
+    # 10 scenes per director LLM call (was 5): halves shot-planning calls
+    # per range; the RAG retrieve stays once per range.
+    BATCH_SIZE = 10
     MAX_RETRIES = 2
 
     def __init__(

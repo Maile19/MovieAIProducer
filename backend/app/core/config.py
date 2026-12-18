@@ -179,13 +179,13 @@ class Settings(BaseSettings):
     # planning depth; retrieval speed comes from the trainer embedding path.
     # Env: SCREENWRITER_MODEL_DIRECTOR.
     screenwriter_model_director: str = "geminis"
-    # Character/cast generation (Polya Bible endpoints) runs on the "geminis"
-    # NineRouter combo by default: verified fast through the same router the
-    # 50-Scene provider card targets. A per-request llm_config.model from
-    # that card (explicit override) still wins; gemini-3.5-flash-lite is
-    # never used for character naming (see screenwriter._phase_model guard).
+    # Character/cast generation (Polya Bible endpoints) runs on the "open1"
+    # NineRouter combo by default: the "geminis" pool repeatedly timed out
+    # (90s) on cast prompts (see logs/llm-model-failures.log), while open1
+    # free-pool members answer in seconds. A per-request llm_config.model
+    # from the 50-Scene provider card still wins when set.
     # Env: SCREENWRITER_MODEL_CHARACTER_CAST.
-    screenwriter_model_character_cast: str = "geminis"
+    screenwriter_model_character_cast: str = "open1"
     llm_timeout_seconds: float = 180.0
     # Measured batch deadline (Agent 2): bounds one whole scene generation
     # (generate-range / generate-act: every chunk, transport retry and
