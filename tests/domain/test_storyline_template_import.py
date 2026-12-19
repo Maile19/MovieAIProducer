@@ -173,12 +173,19 @@ def test_validate_required_field_empty_fails(field):
     assert any(f"'{field}'" in e and "scene 3" in e for e in errors)
 
 
-def test_validate_unknown_character_fails_and_lists_name():
+def test_validate_unknown_character_warns_and_preserves_name():
+    # Roster drift is a WARNING (not a hard error): the name is preserved
+    # verbatim in the scene so the user can auto-sync the roster or fix
+    # the exact scenes listed in the warning.
     scenes = [_scene(n) for n in range(1, 13)]
     scenes[0] = _scene(1, characters_present=["Aria", "Ghost NPC"])
-    errors, _w, normalized = validate_storyline(_storyline(scenes=scenes), ROSTER, _bounds())
-    assert normalized is None
-    assert any("Ghost NPC" in e for e in errors)
+    errors, warnings, normalized = validate_storyline(_storyline(scenes=scenes), ROSTER, _bounds())
+    assert errors == []
+    assert normalized is not None
+    assert normalized["scenes"][0]["characters_present"] == ["Aria", "Ghost NPC"]
+    assert normalized["unknown_characters"] == ["Ghost NPC"]
+    assert normalized["unknown_character_scenes"] == {"Ghost NPC": [1]}
+    assert any("Ghost NPC" in w and "scenes [1]" in w for w in warnings)
 
 
 def test_validate_character_case_normalized_with_warning():
@@ -310,6 +317,31 @@ def test_template_contains_roster_with_five_states_and_n_slots():
     assert template["master_blueprint"]["quality_aspects"] == list(CANONICAL_QUALITY_ASPECTS)
     assert template["instructions"]["rules"]
     assert all(1 <= p["payoff_scene"] <= 12 for p in template["plant_and_payoff_map"])
+    # Canonical round-trip shape: root total mirrors project, roster and
+    # preserved blocks are declared, and scene slots are minimal-valid
+    # (non-empty required fields, closing transition_out) so the
+    # untouched template itself imports cleanly.
+    assert template["total_scenes"] == 12
+    assert template["project"]["character_roster"] == ["Aria", "Ben"]
+    assert isinstance(template["director_sync"], list)
+    assert len(template["director_sync"]) == 12
+    assert template["director_sync"][0]["recommended_character_state"] == "#State 01"
+    assert template["director_sync"][0]["backdrop_policy"] == "studio_gray_D4D4D4"
+    assert template["anti_loop_markers"]
+    assert template["render_pipeline_policy"]["render_pipeline"]
+    assert template["strict_non_verbal_lock"] == {
+        "enabled": False,
+        "characters": [],
+        "dialogue_mode": "NON_VERBAL_ONLY",
+    }
+    for character in template["characters"]:
+        assert character["dialogue_mode"] == "VERBAL_ALLOWED"
+    for slot in template["scenes"]:
+        for field in ("title", "location", "beat_goal", "plot_summary", "transition_out"):
+            assert slot[field].strip(), (slot["scene_number"], field)
+    errors, _w, normalized = validate_storyline(template, ["Aria", "Ben"], _bounds())
+    assert errors == []
+    assert normalized["total_scenes"] == 12
 
 
 def test_blue_screen_partial_states_filled_and_mapped():
@@ -539,17 +571,46 @@ def test_import_handler_422_on_gap_and_nothing_persisted():
     session.add.assert_not_called()
 
 
-def test_import_handler_422_on_unknown_character():
+def test_import_handler_unknown_character_warns_and_imports():
     project = _fake_project()
     session = _fake_session()
     p_resolve, p_cast = _patched(project, session)
     scenes = [_scene(n) for n in range(1, 13)]
     scenes[0] = _scene(1, characters_present=["Mystery Guest"])
     payload = BlueprintImportStorylineRequest(storyline=_storyline(scenes=scenes))
-    with p_resolve, p_cast, pytest.raises(HTTPException) as exc_info:
-        asyncio.run(import_blueprint_storyline("p-1", payload, current_user=MagicMock(), session=session))
-    assert exc_info.value.status_code == 422
-    assert any("Mystery Guest" in e for e in exc_info.value.detail["errors"])
-    session.commit.assert_not_awaited()
+    with p_resolve, p_cast:
+        result = asyncio.run(
+            import_blueprint_storyline("p-1", payload, current_user=MagicMock(), session=session)
+        )
+    data = result["data"]
+    assert data["imported"] is True
+    assert data["unknown_characters"] == ["Mystery Guest"]
+    assert data["roster_synced"] == []
+    assert any("Mystery Guest" in w for w in data["warnings"])
+    session.commit.assert_awaited_once()
+    added = [call.args[0] for call in session.add.call_args_list]
+    assert added[0].scene_metadata["characters_present"] == ["Mystery Guest"]
+
+
+def test_import_handler_auto_sync_roster_creates_cast_rows():
+    project = _fake_project()
+    session = _fake_session()
+    p_resolve, p_cast = _patched(project, session)
+    scenes = [_scene(n) for n in range(1, 13)]
+    scenes[0] = _scene(1, characters_present=["Aria", "Mystery Guest"])
+    payload = BlueprintImportStorylineRequest(storyline=_storyline(scenes=scenes), auto_sync_roster=True)
+    with p_resolve, p_cast:
+        result = asyncio.run(
+            import_blueprint_storyline("p-1", payload, current_user=MagicMock(), session=session)
+        )
+    data = result["data"]
+    assert data["imported"] is True
+    assert data["roster_synced"] == ["Mystery Guest"]
+    assert any("Auto-synced" in w and "Mystery Guest" in w for w in data["warnings"])
+    added = [call.args[0] for call in session.add.call_args_list]
+    cast_rows = [obj for obj in added if getattr(obj, "name", None) == "Mystery Guest"]
+    assert len(cast_rows) == 1
+    assert cast_rows[0].role == "SUPPORTING"
+    assert cast_rows[0].sheet_metadata["source"] == "storyline_import_auto_sync"
 
 

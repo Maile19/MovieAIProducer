@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 import uuid
 
@@ -10,6 +11,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.domain.storyline_template import (
+    TEMPLATE_KIND,
+    TEMPLATE_VERSION,
+    build_canonical_storyline,
+    canonical_character_spelling,
+    canonicalize_export_scene,
+    carry_scene_extras,
+    characters_to_blue_screen,
+    dialogue_mode_for_name,
+)
 from backend.app.domain.canon_sanitizer import (
     active_canon,
     apply_canon_sanitization,
@@ -522,13 +533,49 @@ async def export_project_package(
     settings = project.settings if isinstance(project.settings, dict) else {}
     treatment = settings.get("treatment") if isinstance(settings.get("treatment"), dict) else None
 
+    # Treatment beats carry the canonical per-scene text (title, location,
+    # plot_summary, ...); joining them here is what makes Export JSON
+    # re-importable without deriving from sluglines alone.
+    _beat_map: dict[int, dict[str, Any]] = {}
+    if isinstance(treatment, dict):
+        for _beat in treatment.get("scene_beat_sheet") or []:
+            if isinstance(_beat, dict):
+                try:
+                    _beat_map[int(_beat.get("scene_number"))] = _beat
+                except (TypeError, ValueError):
+                    continue
+    _canon_bounds = (active_canon(treatment) or {}).get("act_bounds") or []
+    _roster_names = [c.name for c in characters if getattr(c, "name", None)]
+
     scenes_json = []
+    canonical_scenes: list[dict[str, Any]] = []
     for sc in scenes:
         shots = scene_shots.get(sc.id, [])
         sc_meta = _extract_scene_dialogue_meta(shots)
         speaker = _resolve_scene_speaker(sc, shots, characters)
+        _legacy_scene = {
+            "scene_number": sc.scene_number,
+            "act_number": sc.act_number,
+            "slugline": sc.slugline,
+            "narrative_goal": sc.narrative_goal,
+            "speaking_character": speaker,
+            "dialogue": sc_meta["dialogue"],
+            "transition_type": sc_meta["transition_type"],
+        }
+        # Per-scene director extras persisted in scene_metadata by a
+        # prior import ride back into the canonical scene (beat wins).
+        _scene_meta = getattr(sc, "scene_metadata", None)
+        if isinstance(_scene_meta, dict):
+            carry_scene_extras(_legacy_scene, _scene_meta)
+        _canonical_scene = canonicalize_export_scene(
+            _legacy_scene,
+            _beat_map.get(int(sc.scene_number or 0)),
+            _canon_bounds,
+            roster_names=_roster_names,
+        )
+        canonical_scenes.append(_canonical_scene)
         scenes_json.append(
-            {
+            {**_canonical_scene,
                 "id": str(sc.id),
                 "act_number": sc.act_number,
                 "scene_number": sc.scene_number,
@@ -581,10 +628,17 @@ async def export_project_package(
                 "name": c.name,
                 "canon_status": _canon_status,
                 "role": c.role,
+                "dialogue_mode": dialogue_mode_for_name(
+                    c.name,
+                    (c.sheet_metadata or {}).get("dialogue_mode")
+                    if isinstance(getattr(c, "sheet_metadata", None), dict)
+                    else None,
+                ),
                 "narrative_summary": c.narrative_summary,
                 "voice_dna_profile": c.voice_dna_profile,
                 "dna_seed": c.dna_seed,
                 "base_prompt": c.base_prompt,
+                "base_visual_prompt": c.base_prompt,
                 "states": [
                     {
                         "id": str(s.id),
@@ -626,9 +680,137 @@ async def export_project_package(
             },
         )
 
+    # Canonical storyline block: the SAME builder behind the downloadable
+    # template (build_canonical_storyline). It is emitted BOTH at the
+    # document root (below) and under data.storyline alongside the legacy
+    # data.scenes package fields, so a downloaded Export JSON file
+    # re-imports through Import Preview via root 'scenes' with no legacy
+    # unwrapping and no spurious unwrap warning, while older importers
+    # still find data.storyline.scenes. Genuinely legacy files (only
+    # data.* / storyline.* envelopes) keep unwrapping with warnings.
+    _treatment_dict = treatment if isinstance(treatment, dict) else {}
+    _cast_data = [
+        {
+            "name": c.name,
+            "role": c.role,
+            "base_prompt": c.base_prompt,
+            "narrative_summary": c.narrative_summary or "",
+            "voice_dna_profile": c.voice_dna_profile or "",
+            "dialogue_mode": (
+                (c.sheet_metadata or {}).get("dialogue_mode")
+                if isinstance(getattr(c, "sheet_metadata", None), dict)
+                else None
+            ),
+            "states": [
+                {
+                    "state_code": s.state_code,
+                    "state_label": s.state_label or "",
+                    "wardrobe": s.wardrobe,
+                    "injuries_and_wear": s.injuries_and_wear or "",
+                    "expression_anchor": s.expression_anchor or "",
+                }
+                for s in char_states.get(c.id, [])
+            ],
+        }
+        for c in characters
+    ]
+    _bible_style = bible.style_parameters if bible and isinstance(bible.style_parameters, dict) else {}
+    _render_policy = _treatment_dict.get("render_pipeline_policy") or (
+        {"render_pipeline": _bible_style.get("render_pipeline"), "certification": "draft"}
+        if _bible_style.get("render_pipeline")
+        else None
+    )
+    # Anti-loop markers: prefer the treatment copy (the 55/65/113/158
+    # escalation markers on 200-scene 6.1.0 projects), then a copy carried
+    # on the blueprint block, then project settings. The builder passes
+    # any supplied markers through verbatim and only defaults to [1, N]
+    # when none exist anywhere.
+    _blueprint_dict = (
+        _treatment_dict.get("master_blueprint")
+        if isinstance(_treatment_dict.get("master_blueprint"), dict)
+        else {}
+    )
+    _anti_loop_markers = (
+        _treatment_dict.get("anti_loop_markers")
+        or _blueprint_dict.get("anti_loop_markers")
+        or settings.get("anti_loop_markers")
+    )
+    _storyline = build_canonical_storyline(
+        project_id=str(project.id),
+        title=project.title or "",
+        premise=str(
+            _treatment_dict.get("premise")
+            or _treatment_dict.get("logline")
+            or _treatment_dict.get("dramatic_premise")
+            or settings.get("synopsis")
+            or ""
+        ),
+        total_scenes=len(canonical_scenes),
+        structure_type=str(_canon.get("structure_type") or _treatment_dict.get("structure_type") or "4_act"),
+        act_bounds=_canon.get("act_bounds") or [],
+        characters=characters_to_blue_screen(_cast_data),
+        scenes=canonical_scenes,
+        plant_and_payoff_map=_treatment_dict.get("plant_and_payoff_map"),
+        master_blueprint=_treatment_dict.get("master_blueprint"),
+        director_sync=_treatment_dict.get("director_sync"),
+        anti_loop_markers=_anti_loop_markers,
+        strict_non_verbal_lock=_treatment_dict.get("strict_non_verbal_lock"),
+        render_pipeline_policy=_render_policy,
+    )
+
+    _bible_out = (
+        {
+            "version": bible.version,
+            "is_locked": bible.is_locked,
+            "locked_at": bible.locked_at.isoformat() if bible.locked_at else None,
+            "style_parameters": bible.style_parameters,
+            "world_rules": _sanitized_world_rules(bible, treatment, characters),
+        }
+        if bible
+        else None
+    )
+    # Read-only export manifest: provenance + non-binary references only.
+    # Import normalizers ignore unknown root keys, so this (and the root
+    # export_status/bible mirrors below) cannot break re-import; the
+    # legacy data.* package remains the production-package source.
+    _export_manifest = {
+        "manifest_version": "1.0",
+        "kind": TEMPLATE_KIND,
+        "template_version": TEMPLATE_VERSION,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "source_project_id": str(project.id),
+        "source_project_slug": project.slug,
+        "certification": str(certification or "draft").lower().strip(),
+        "total_scenes": _storyline.get("total_scenes"),
+        "character_roster": (_storyline.get("project") or {}).get("character_roster") or [],
+        "act_bounds": (_storyline.get("project") or {}).get("act_bounds") or [],
+        "references": {
+            "bible_version": bible.version if bible else None,
+            "scene_count": len(scenes),
+            "shot_count": sum(len(_shots) for _shots in scene_shots.values()),
+            "character_count": len(characters),
+            "generation_run_ref": None,
+            "binaries_included": False,
+            "render_logs_included": False,
+        },
+    }
+
     return {
+        **_storyline,
+        "export_status": _status,
+        "bible": _bible_out,
+        "export_manifest": _export_manifest,
         "data": {
             "export_status": _status,
+            "kind": TEMPLATE_KIND,
+            "template_version": TEMPLATE_VERSION,
+            "storyline": _storyline,
+            "master_blueprint": _storyline.get("master_blueprint"),
+            "plant_and_payoff_map": _storyline.get("plant_and_payoff_map"),
+            "director_sync": _storyline.get("director_sync"),
+            "anti_loop_markers": _storyline.get("anti_loop_markers"),
+            "strict_non_verbal_lock": _storyline.get("strict_non_verbal_lock"),
+            "render_pipeline_policy": _storyline.get("render_pipeline_policy"),
             "project": {
                 "id": str(project.id),
                 "title": project.title,
@@ -638,20 +820,17 @@ async def export_project_package(
                 "target_style_code": project.target_style_code,
                 "operational_stage": project.operational_stage,
                 "structure_type": _canon["structure_type"],
+                "total_scenes": _storyline.get("total_scenes"),
+                "character_roster": [
+                    canonical_character_spelling(_name, _roster_names)
+                    for _name in _roster_names
+                ],
                 "total_scenes_canon": _canon["total_scenes"],
                 "act_bounds": _canon["act_bounds"],
                 "settings": _settings_out,
             },
             "treatment": treatment,
-            "bible": {
-                "version": bible.version if bible else 1,
-                "is_locked": bible.is_locked if bible else False,
-                "locked_at": bible.locked_at.isoformat() if (bible and bible.locked_at) else None,
-                "style_parameters": bible.style_parameters if bible else {},
-                "world_rules": _sanitized_world_rules(bible, treatment, characters) if bible else {},
-            }
-            if bible
-            else None,
+            "bible": _bible_out,
             "characters": characters_json,
             "scenes": scenes_json,
             "total_scenes": len(scenes_json),

@@ -1586,11 +1586,24 @@ export interface BlueprintGenerationStatusResult {
   log?: BlueprintGenerationLogSnapshot;
 }
 
+export type {
+  CanonicalCharacter,
+  CanonicalScene,
+  CanonicalStoryline,
+  DialogueMode,
+} from "./storylineImport";
+
+export { PRESERVED_SCENE_EXTRA_KEYS } from "./storylineImport";
+
 export interface StorylineImportResult {
   data: {
     imported: boolean;
     total_scenes: number;
     characters_matched: string[];
+    unknown_characters?: string[];
+    roster_synced?: string[];
+    unwrapped_from?: string | null;
+    inspected_paths?: string[];
     warnings: string[];
     treatment_updated?: boolean;
   };
@@ -3003,13 +3016,17 @@ export const api = {
     },
     importStoryline: async (
       projectId: string,
-      storyline: unknown
+      storyline: unknown,
+      options?: { autoSyncRoster?: boolean }
     ): Promise<StorylineImportResult> => {
       return apiRequest<StorylineImportResult>(
         `/projects/${projectId}/blueprint/import-storyline`,
         {
           method: "POST",
-          body: JSON.stringify({ storyline }),
+          body: JSON.stringify({
+            storyline,
+            ...(options?.autoSyncRoster ? { auto_sync_roster: true } : {}),
+          }),
         }
       );
     },

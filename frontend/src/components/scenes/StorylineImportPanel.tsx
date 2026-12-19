@@ -13,6 +13,13 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
+import {
+  normalizeStorylinePayload,
+  parseStorylineJson,
+  previewStoryline,
+  storylinePreviewBanner,
+  type StorylinePreview,
+} from "@/lib/storylineImport";
 
 interface StorylineImportPanelProps {
   projectId: string;
@@ -21,140 +28,15 @@ interface StorylineImportPanelProps {
   onImported?: () => void | Promise<void>;
 }
 
-export interface StorylinePreview {
-  sceneCount: number;
-  errors: string[];
-  warnings: string[];
-  matchedCharacters: string[];
-  unknownCharacters: string[];
-  rosterKnown: boolean;
-}
-
-/**
- * Client-side pre-validation preview (mirrors the backend rules in
- * storyline_template.validate_storyline): scenes array, integer
- * scene_number values, contiguous 1..N, and characters_present against
- * the project roster when known. Pure — unit-testable without the DOM.
- */
-export function previewStoryline(
-  storyline: unknown,
-  rosterNames?: string[]
-): StorylinePreview {
-  const errors: string[] = [];
-  const warnings: string[] = [];
-  const roster = (rosterNames || []).filter((n) => n && n.trim());
-  const rosterKnown = roster.length > 0;
-  const rosterByLower = new Map(roster.map((n) => [n.trim().toLowerCase(), n.trim()]));
-
-  if (!storyline || typeof storyline !== "object" || Array.isArray(storyline)) {
-    return {
-      sceneCount: 0,
-      errors: ["Storyline JSON must be an object with a \"scenes\" array."],
-      warnings,
-      matchedCharacters: [],
-      unknownCharacters: [],
-      rosterKnown,
-    };
-  }
-
-  const scenes = (storyline as Record<string, unknown>).scenes;
-  if (!Array.isArray(scenes) || scenes.length === 0) {
-    return {
-      sceneCount: 0,
-      errors: ["No scenes found: \"scenes\" must be a non-empty array."],
-      warnings,
-      matchedCharacters: [],
-      unknownCharacters: [],
-      rosterKnown,
-    };
-  }
-
-  const numbers: number[] = [];
-  const present = new Set<string>();
-  const unknown = new Set<string>();
-
-  scenes.forEach((rawScene, idx) => {
-    if (!rawScene || typeof rawScene !== "object" || Array.isArray(rawScene)) {
-      errors.push(`scene at position ${idx + 1}: must be an object.`);
-      return;
-    }
-    const scene = rawScene as Record<string, unknown>;
-    const n = scene.scene_number;
-    if (typeof n !== "number" || !Number.isInteger(n)) {
-      errors.push(`scene at position ${idx + 1}: scene_number must be an integer.`);
-    } else {
-      numbers.push(n);
-    }
-    const chars = scene.characters_present;
-    if (chars !== undefined && !Array.isArray(chars)) {
-      errors.push(`scene ${typeof n === "number" ? n : idx + 1}: 'characters_present' must be a list of character names.`);
-    } else if (Array.isArray(chars)) {
-      for (const entry of chars) {
-        if (typeof entry !== "string" || !entry.trim()) {
-          errors.push(`scene ${typeof n === "number" ? n : idx + 1}: 'characters_present' entries must be non-empty strings.`);
-          continue;
-        }
-        const name = entry.trim();
-        if (!rosterKnown) {
-          present.add(name);
-        } else if (rosterByLower.has(name.toLowerCase())) {
-          present.add(rosterByLower.get(name.toLowerCase()) as string);
-        } else {
-          unknown.add(name);
-        }
-      }
-    }
-  });
-
-  const total = scenes.length;
-  const duplicates = [...new Set(numbers.filter((n, i) => numbers.indexOf(n) !== i))].sort(
-    (a, b) => a - b
-  );
-  if (duplicates.length > 0) {
-    errors.push(`duplicate scene_number(s): ${duplicates.join(", ")}.`);
-  }
-  const numberSet = new Set(numbers);
-  const missing = Array.from({ length: total }, (_, i) => i + 1).filter(
-    (n) => !numberSet.has(n)
-  );
-  if (missing.length > 0) {
-    errors.push(
-      `missing scene_number(s) ${missing.join(", ")}: scenes must be contiguous 1..${total} with no gaps.`
-    );
-  }
-  const outOfRange = [...new Set(numbers.filter((n) => n < 1 || n > total))].sort(
-    (a, b) => a - b
-  );
-  if (outOfRange.length > 0) {
-    errors.push(`scene_number(s) out of range 1..${total}: ${outOfRange.join(", ")}.`);
-  }
-
-  if (!rosterKnown) {
-    warnings.push(
-      "Character roster unknown — matched/unknown preview is unavailable; the server will validate names on import."
-    );
-  } else if (unknown.size > 0) {
-    errors.push(
-      `Unknown character(s) in characters_present (not in project roster): ${[...unknown].sort().join(", ")}.`
-    );
-  }
-
-  return {
-    sceneCount: scenes.length,
-    errors,
-    warnings,
-    matchedCharacters: [...present].sort(),
-    unknownCharacters: [...unknown].sort(),
-    rosterKnown,
-  };
-}
+export type { StorylinePreview } from "@/lib/storylineImport";
+export { previewStoryline } from "@/lib/storylineImport";
 
 type PanelState =
   | { status: "idle" }
   | { status: "downloading" }
   | { status: "ready"; storyline: unknown; fileName: string; preview: StorylinePreview }
   | { status: "importing"; storyline: unknown; fileName: string; preview: StorylinePreview }
-  | { status: "done"; totalScenes: number; matched: string[]; warnings: string[] }
+  | { status: "done"; totalScenes: number; matched: string[]; warnings: string[]; rosterSynced?: string[] }
   | { status: "error"; message: string; storyline?: unknown; fileName?: string; preview?: StorylinePreview };
 
 export default function StorylineImportPanel({
@@ -167,6 +49,7 @@ export default function StorylineImportPanel({
   const [state, setState] = useState<PanelState>({ status: "idle" });
   const [dragActive, setDragActive] = useState(false);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [autoSyncRoster, setAutoSyncRoster] = useState(false);
 
   const preview = useMemo<StorylinePreview | null>(() => {
     if (state.status === "ready" || state.status === "importing") return state.preview;
@@ -184,7 +67,10 @@ export default function StorylineImportPanel({
     setState((prev) => (prev.status === "downloading" ? prev : { status: "downloading" }));
     try {
       const template = await api.blueprint.getStorylineTemplate(projectId, totalScenes);
-      const blob = new Blob([JSON.stringify(template, null, 2)], {
+      // Download the canonical root shape even if the API ever wraps it.
+      const downloadable =
+        normalizeStorylinePayload(template).storyline ?? template;
+      const blob = new Blob([JSON.stringify(downloadable, null, 2)], {
         type: "application/json",
       });
       const url = URL.createObjectURL(blob);
@@ -204,6 +90,7 @@ export default function StorylineImportPanel({
 
   const readStorylineFile = async (file: File) => {
     setDownloadError(null);
+    setAutoSyncRoster(false);
     let text: string;
     try {
       text = await file.text();
@@ -211,20 +98,32 @@ export default function StorylineImportPanel({
       setState({ status: "error", message: `Could not read file "${file.name}".` });
       return;
     }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(text);
-    } catch (err: any) {
+    const parsedResult = parseStorylineJson(text);
+    if (!parsedResult.ok) {
       setState({
         status: "error",
-        message: `Malformed JSON in "${file.name}": ${err?.message || "invalid JSON"}. Fix the file and try again.`,
+        message: `Malformed JSON in "${file.name}": ${parsedResult.error}`,
       });
       return;
     }
+    const parsed = parsedResult.storyline;
     const filePreview = previewStoryline(parsed, rosterNames);
+    if (process.env.NODE_ENV === "development") {
+      console.debug("[storyline-import] preview", {
+        sceneCount: filePreview.sceneCount,
+        detectedKeys: filePreview.detectedKeys,
+        envelopePath: filePreview.envelopePath,
+        rawSceneType: filePreview.rawSceneType,
+        inspectedPaths: filePreview.inspectedPaths,
+        errors: filePreview.errors,
+      });
+    }
+    // Send the normalized (unwrapped, canonically derived) storyline so
+    // the server validates exactly what the preview showed.
+    const normalized = normalizeStorylinePayload(parsed);
     setState({
       status: "ready",
-      storyline: parsed,
+      storyline: normalized.storyline ?? parsed,
       fileName: file.name,
       preview: filePreview,
     });
@@ -246,13 +145,16 @@ export default function StorylineImportPanel({
       preview,
     });
     try {
-      const res = await api.blueprint.importStoryline(projectId, pendingStoryline);
+      const res = await api.blueprint.importStoryline(projectId, pendingStoryline, {
+        autoSyncRoster,
+      });
       const data = res?.data;
       setState({
         status: "done",
         totalScenes: data?.total_scenes ?? preview.sceneCount,
         matched: data?.characters_matched ?? preview.matchedCharacters,
         warnings: data?.warnings ?? [],
+        rosterSynced: data?.roster_synced ?? [],
       });
       await onImported?.();
     } catch (err: any) {
@@ -279,10 +181,12 @@ export default function StorylineImportPanel({
   const handleReset = () => {
     setState({ status: "idle" });
     setDownloadError(null);
+    setAutoSyncRoster(false);
   };
 
   const isBusy = state.status === "downloading" || state.status === "importing";
   const canConfirm = Boolean(pendingStoryline) && preview !== null && preview.errors.length === 0 && !isBusy;
+  const banner = preview ? storylinePreviewBanner(preview) : null;
 
   return (
     <div className="rounded-xl border border-border bg-panel p-4 space-y-3">
@@ -375,11 +279,34 @@ export default function StorylineImportPanel({
               </button>
             )}
           </div>
-          <p className="text-obsidian-muted">
-            {preview.sceneCount > 0
-              ? `Scene numbers must be contiguous 1..${preview.sceneCount} with no gaps or duplicates.`
-              : "No scenes detected."}
-          </p>
+          {banner &&
+            (banner.tone === "idle" ? (
+              <p className="text-obsidian-muted">{banner.text}</p>
+            ) : (
+              <div
+                role={banner.tone === "error" ? "alert" : "status"}
+                className={cn(
+                  "flex items-start gap-1.5 rounded-md px-2 py-1.5",
+                  banner.tone === "pass" && "bg-emerald-500/10 text-emerald-300",
+                  banner.tone === "warning" && "bg-amber-500/10 text-amber-300",
+                  banner.tone === "error" && "bg-rose-500/10 text-rose-300"
+                )}
+              >
+                {banner.tone === "pass" ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                )}
+                <span>{banner.text}</span>
+              </div>
+            ))}
+          {preview.sceneCount === 0 && (
+            <p className="text-obsidian-muted font-mono text-[11px] break-all">
+              Diagnostics — keys: [{preview.detectedKeys.join(", ") || "none"}] · envelope:{" "}
+              {preview.envelopePath ?? "none"} · scenes: {preview.rawSceneType} · inspected:{" "}
+              {preview.inspectedPaths.join(" → ")}
+            </p>
+          )}
           {preview.rosterKnown ? (
             <p className="text-obsidian-secondary">
               Characters matched: {preview.matchedCharacters.length > 0 ? preview.matchedCharacters.join(", ") : "none"}
@@ -393,6 +320,21 @@ export default function StorylineImportPanel({
             <p className="text-amber-300">
               Character roster unknown — preview shows scene count only; the server validates names on import.
             </p>
+          )}
+          {preview.unknownCharacters.length > 0 && (
+            <label className="flex items-start gap-2 text-amber-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={autoSyncRoster}
+                onChange={(e) => setAutoSyncRoster(e.target.checked)}
+                disabled={isBusy}
+                className="mt-0.5"
+              />
+              <span>
+                Auto-sync roster: add {preview.unknownCharacters.join(", ")} to the
+                project cast on import (otherwise the names are kept in scenes as-is).
+              </span>
+            </label>
           )}
           {preview.errors.map((error) => (
             <div key={error} className="flex items-start gap-1.5 text-rose-300">
@@ -416,6 +358,9 @@ export default function StorylineImportPanel({
             <span>
               Imported {state.totalScenes} scene{state.totalScenes === 1 ? "" : "s"}.
               {state.matched.length > 0 ? ` Matched: ${state.matched.join(", ")}.` : ""}
+              {state.rosterSynced && state.rosterSynced.length > 0
+                ? ` Roster synced: ${state.rosterSynced.join(", ")}.`
+                : ""}
             </span>
           </div>
           {state.warnings.map((warning) => (

@@ -1,17 +1,37 @@
 """JSON storyline template export + import validation for Blue Screen projects.
 
 Pure helpers shared by the ``storyline-template`` (download) and
-``import-storyline`` (upload) blueprint endpoints in ``scenes.py``. This
-module owns no DB access: callers pass roster names, act bounds (tuples
-from ``screenwriter.get_act_bounds``), and cast rows already loaded from
-the database, and receive plain dicts.
+``import-storyline`` (upload) blueprint endpoints in ``scenes.py``, and by
+the production-package exporter in ``export.py``. This module owns no DB
+access: callers pass roster names, act bounds (tuples from
+``screenwriter.get_act_bounds``), and cast rows already loaded from the
+database, and receive plain dicts.
+
+Canonical schema (single source of truth, mirrored by
+``CANONICAL_STORYLINE_JSON_SCHEMA`` below and the TypeScript types in
+``frontend/src/lib/storylineImport.ts`` / ``frontend/src/lib/api.ts``):
+``movieai_blue_screen_storyline`` at ``template_version`` ``"1.0"`` with
+root ``scenes`` (1..N contiguous), ``project`` (incl. ``character_roster``
+and ``total_scenes``), ``characters`` (each with ``dialogue_mode``),
+``master_blueprint``, ``plant_and_payoff_map``, ``director_sync``,
+``anti_loop_markers``, ``strict_non_verbal_lock`` and
+``render_pipeline_policy``. A file produced by Export JSON or by the
+template download MUST re-import through Import Preview cleanly:
+``normalize_storyline_payload`` deterministically unwraps known legacy
+envelopes (``data.scenes``, ``storyline.scenes``, ``project.scenes``,
+``acts[].scenes`` ...) and derives canonical scene fields from legacy
+export fields before ``validate_storyline`` runs, so round-trip fidelity
+holds for both fresh and previously-downloaded files.
 
 Import contract (see ``validate_storyline``): scenes must be numbered
-contiguously 1..N, required text fields must be non-empty, and every
-``characters_present`` entry must match the project roster
-case-insensitively. Soft problems (missing optional fields, missing or
-out-of-range acts, casing drift) are repaired with warnings instead of
-failing the import.
+contiguously 1..N and required text fields must be non-empty (hard
+errors, reported with inspected candidate paths and scene counts).
+``characters_present`` entries missing from the project roster are
+roster WARNINGS, not hard errors: the names are preserved verbatim so
+the user can auto-sync the roster on import or fix the names by
+inspecting the exact scenes listed. Soft problems (missing optional
+fields, missing or out-of-range acts, casing drift) are repaired with
+warnings instead of failing the import.
 """
 
 from __future__ import annotations
@@ -30,6 +50,328 @@ from backend.app.domain.screenwriter_v61_content import (
 
 TEMPLATE_VERSION = "1.0"
 TEMPLATE_KIND = "movieai_blue_screen_storyline"
+
+# Canonical dialogue modes (mirror: frontend/src/lib/storylineImport.ts).
+VERBAL_ALLOWED = "VERBAL_ALLOWED"
+NON_VERBAL_ONLY = "NON_VERBAL_ONLY"
+DIALOGUE_MODES = (VERBAL_ALLOWED, NON_VERBAL_ONLY)
+
+# Characters locked to NON_VERBAL_ONLY whenever present on the roster.
+STRICT_NON_VERBAL_LOCK_NAMES = ("Mother", "Ignis", "Umbra", "Cinder")
+
+DEFAULT_RENDER_PIPELINE = "Photorealistic 35mm Film Grain"
+
+# Top-level blocks carried verbatim across export -> import -> re-export.
+PRESERVED_BLOCK_KEYS = (
+    "master_blueprint",
+    "plant_and_payoff_map",
+    "director_sync",
+    "anti_loop_markers",
+    "strict_non_verbal_lock",
+    "render_pipeline_policy",
+)
+
+CANONICAL_SCENE_FIELDS = (
+    "scene_number",
+    "act",
+    "title",
+    "location",
+    "time_of_day",
+    "characters_present",
+    "beat_goal",
+    "conflict",
+    "plot_summary",
+    "transition_out",
+)
+
+# Optional per-scene director fields carried verbatim when present on an
+# input scene (real 200-scene storylines ship director_sync guidance plus
+# director_note / camera_blocking / mood / tags per scene). They ride
+# alongside the canonical fields through validation, the beat sheet, DB
+# scene metadata, and re-export — never invented, never stripped.
+# Arbitrary untyped keys (e.g. a generic "custom_key") stay OUT of this
+# allowlist on purpose: unknown keys are dropped at validation/export
+# canonicalization rather than silently persisted.
+PRESERVED_SCENE_EXTRA_KEYS = (
+    "director_sync",
+    "recommended_character_state",
+    "backdrop_policy",
+    "pacing_weight",
+    "estimated_duration_sec",
+    "spatial_anchor",
+    "exposition_budget",
+    "director_note",
+    "camera_blocking",
+    "mood",
+    "tags",
+)
+
+
+def carry_scene_extras(target: dict[str, Any], *sources: Any) -> dict[str, Any]:
+    """Copy preserved per-scene director extras from sources into target.
+
+    Later sources win, so callers pass lower-priority sources first
+    (e.g. legacy scene, then treatment beat).
+    """
+    for source in sources:
+        if isinstance(source, dict):
+            for key in PRESERVED_SCENE_EXTRA_KEYS:
+                if key in source and source[key] is not None:
+                    target[key] = copy.deepcopy(source[key])
+    return target
+
+# Scene-list candidate paths, in priority order (first non-empty wins).
+# Mirrored by normalize_storyline_payload in storylineImport.ts.
+SCENE_CANDIDATE_PATHS = (
+    "scenes",
+    "data.storyline.scenes",
+    "data.scenes",
+    "storyline.scenes",
+    "result.scenes",
+    "output.scenes",
+    "project.scenes",
+    "data.project.scenes",
+    "acts[].scenes",
+    "data.acts[].scenes",
+    "storyline.acts[].scenes",
+)
+
+CANONICAL_STORYLINE_JSON_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "movieai_blue_screen_storyline@1.0",
+    "title": "movieai_blue_screen_storyline",
+    "type": "object",
+    "required": ["template_version", "kind", "project", "characters", "scenes"],
+    "properties": {
+        "template_version": {"const": TEMPLATE_VERSION},
+        "kind": {"const": TEMPLATE_KIND},
+        "total_scenes": {"type": "integer", "minimum": 1},
+        "project": {
+            "type": "object",
+            "required": ["id", "title", "total_scenes", "structure_type"],
+            "properties": {
+                "id": {"type": "string"},
+                "title": {"type": "string"},
+                "premise": {"type": "string"},
+                "total_scenes": {"type": "integer", "minimum": 1},
+                "structure_type": {"type": "string"},
+                "character_roster": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                },
+                "act_bounds": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "required": ["act_number", "start_scene", "end_scene"],
+                    },
+                },
+            },
+        },
+        "master_blueprint": {"type": "object"},
+        "characters": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["name", "dialogue_mode"],
+                "properties": {
+                    "name": {"type": "string", "minLength": 1},
+                    "role": {"type": "string"},
+                    "dialogue_mode": {"enum": list(DIALOGUE_MODES)},
+                    "narrative_summary": {"type": "string"},
+                    "base_visual_prompt": {"type": "string"},
+                    "voice_dna_profile": {"type": "string"},
+                    "states": {"type": "array"},
+                },
+            },
+        },
+        "plant_and_payoff_map": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["plant", "payoff", "payoff_scene"],
+            },
+        },
+        "director_sync": {
+            "description": "Summary block or per-scene list; preserved verbatim.",
+            "anyOf": [{"type": "object"}, {"type": "array"}],
+        },
+        "anti_loop_markers": {"type": "array"},
+        "strict_non_verbal_lock": {
+            "description": "Canonical lock object, or a bare list of locked names; preserved verbatim.",
+            "anyOf": [
+                {
+                    "type": "object",
+                    "required": ["enabled", "characters", "dialogue_mode"],
+                    "properties": {
+                        "enabled": {"type": "boolean"},
+                        "characters": {"type": "array", "items": {"type": "string"}},
+                        "dialogue_mode": {"const": NON_VERBAL_ONLY},
+                    },
+                },
+                {"type": "array", "items": {"type": "string"}},
+            ],
+        },
+        "render_pipeline_policy": {"type": "object"},
+        "scenes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "required": [
+                    "scene_number",
+                    "act",
+                    "title",
+                    "location",
+                    "characters_present",
+                    "beat_goal",
+                    "plot_summary",
+                ],
+                "properties": {
+                    "scene_number": {"type": "integer", "minimum": 1},
+                    "act": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string", "minLength": 1},
+                    "location": {"type": "string", "minLength": 1},
+                    "time_of_day": {"type": "string"},
+                    "characters_present": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                    },
+                    "beat_goal": {"type": "string", "minLength": 1},
+                    "conflict": {"type": "string"},
+                    "plot_summary": {"type": "string", "minLength": 1},
+                    "transition_out": {"type": "string"},
+                    "director_sync": {"type": "object"},
+                    "recommended_character_state": {"type": "string"},
+                    "backdrop_policy": {"type": "string"},
+                    "pacing_weight": {"type": "number"},
+                    "estimated_duration_sec": {"type": "number"},
+                    "spatial_anchor": {"type": "string"},
+                    "exposition_budget": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
+
+def canonical_storyline_json_schema() -> dict[str, Any]:
+    """Deep copy of the canonical storyline JSON Schema (v1.0)."""
+    return copy.deepcopy(CANONICAL_STORYLINE_JSON_SCHEMA)
+
+
+def dialogue_mode_for_name(name: Any, explicit: Any = None) -> str:
+    """Canonical dialogue mode for a character name.
+
+    An explicit valid mode always wins; otherwise roster members of the
+    strict non-verbal lock (Mother/Ignis/Umbra/Cinder, case-insensitive)
+    are NON_VERBAL_ONLY and everyone else is VERBAL_ALLOWED.
+    """
+    if isinstance(explicit, str) and explicit.strip().upper() in DIALOGUE_MODES:
+        return explicit.strip().upper()
+    clean = str(name or "").strip()
+    if clean.lower() in {n.lower() for n in STRICT_NON_VERBAL_LOCK_NAMES}:
+        return NON_VERBAL_ONLY
+    return VERBAL_ALLOWED
+
+
+_LOCK_BY_LOWER = {n.lower(): n for n in STRICT_NON_VERBAL_LOCK_NAMES}
+
+
+def canonical_lock_spelling(name: Any) -> str | None:
+    """Canonical spelling for a strict-lock name, or None if not locked."""
+    return _LOCK_BY_LOWER.get(_text(name).lower())
+
+
+def canonical_character_spelling(
+    name: Any, roster_names: Iterable[Any] = ()
+) -> str:
+    """Resolve a character name to its canonical spelling.
+
+    Strict-lock names (Mother/Ignis/Umbra/Cinder) always resolve to the
+    canonical lock spelling — a lowercase ``ignis`` entry or a lowercase
+    roster row is casing drift, normalized here so characters_present,
+    roster sync, the lock block, and every display agree. Other names
+    resolve to the roster spelling on a case-insensitive match, else
+    pass through verbatim (unknown names are preserved, never invented).
+    Callers that rewrite a name record the verbatim original in a
+    warning, keeping the audit trail intact.
+    """
+    clean = _text(name)
+    if not clean:
+        return clean
+    lock = _LOCK_BY_LOWER.get(clean.lower())
+    if lock is not None:
+        return lock
+    for roster_name in roster_names or []:
+        candidate = _text(roster_name)
+        if candidate and candidate.lower() == clean.lower():
+            return candidate
+    return clean
+
+
+def strict_non_verbal_lock_for_roster(roster_names: Iterable[Any]) -> dict[str, Any]:
+    """Canonical strict_non_verbal_lock block derived from a roster."""
+    roster = [str(n).strip() for n in roster_names or [] if str(n or "").strip()]
+    locked: list[str] = []
+    for name in roster:
+        lock = _LOCK_BY_LOWER.get(name.lower())
+        if lock is not None and lock not in locked:
+            locked.append(lock)
+    return {
+        "enabled": bool(locked),
+        "characters": locked,
+        "dialogue_mode": NON_VERBAL_ONLY,
+    }
+
+
+def default_render_pipeline_policy(render_pipeline: Any = None) -> dict[str, Any]:
+    """Canonical render_pipeline_policy block (preserved verbatim)."""
+    pipeline = str(render_pipeline or "").strip() or DEFAULT_RENDER_PIPELINE
+    return {"render_pipeline": pipeline, "certification": "draft"}
+
+
+def default_director_sync(
+    act_bounds: Iterable[Any], scenes: Iterable[Any] | None = None
+) -> dict[str, Any] | list[dict[str, Any]]:
+    """Canonical director_sync default.
+
+    With scenes: one entry per scene (the shape real 200-scene
+    storylines ship), aligned to the act bounds. Without scenes: the
+    summary block. A supplied director_sync (dict or per-scene list)
+    always passes through the builder verbatim instead of this default.
+    """
+    scene_list = [s for s in (scenes or []) if isinstance(s, dict)]
+    if not scene_list:
+        return {
+            "sync_mode": "act_aligned",
+            "act_bounds": act_bounds_dicts(act_bounds),
+        }
+    entries: list[dict[str, Any]] = []
+    for scene in scene_list:
+        number = _coerce_int(scene.get("scene_number")) or (len(entries) + 1)
+        entries.append(
+            {
+                "scene_number": number,
+                "recommended_character_state": "#State 01",
+                "backdrop_policy": "studio_gray_D4D4D4",
+                "pacing_weight": 1.0,
+                "estimated_duration_sec": 9.0,
+                "spatial_anchor": f"<scene {number} spatial anchor>",
+                "exposition_budget": f"<scene {number} exposition budget>",
+            }
+        )
+    return entries
+
+
+def default_anti_loop_markers(total_scenes: int) -> list[dict[str, Any]]:
+    """Canonical anti-loop markers: cold-open plant echoed at the close."""
+    total = max(1, int(total_scenes))
+    markers = [
+        {"scene_number": 1, "marker": "cold_open_plant"},
+        {"scene_number": total, "marker": "echo_cold_open"},
+    ]
+    return markers if total > 1 else markers[:1]
 
 # Same default labels the screenwriter uses when an LLM cast omits states
 # (screenwriter.py state_labels_default); kept identical so template,
@@ -69,6 +411,8 @@ _TEMPLATE_INSTRUCTIONS = {
         "Every payoff_scene in plant_and_payoff_map must fall inside 1..total_scenes.",
         "Keep exactly 5 states per character (#State 01..#State 05) and the #D4D4D4 studio backdrop in base_visual_prompt.",
         "Conflicts, time_of_day (DAY/NIGHT/...), and transition_out may be left empty when a scene needs none.",
+        "Keep dialogue_mode per character (VERBAL_ALLOWED / NON_VERBAL_ONLY); Mother, Ignis, Umbra and Cinder stay NON_VERBAL_ONLY under strict_non_verbal_lock.",
+        "Keep the canonical blocks (master_blueprint, plant_and_payoff_map, director_sync, anti_loop_markers, strict_non_verbal_lock, render_pipeline_policy) so export/import round-trips preserve them; fill the closing scene's transition_out.",
     ],
 }
 
@@ -221,7 +565,10 @@ def characters_to_blue_screen(characters: Iterable[Any]) -> list[dict[str, Any]]
     """
     blue_screen: list[dict[str, Any]] = []
     for character in characters or []:
-        name = _text(_get(character, "name", default="")) or "Unnamed"
+        name = (
+            canonical_character_spelling(_text(_get(character, "name", default="")))
+            or "Unnamed"
+        )
         role = _text(_get(character, "role", default="")) or "SUPPORTING"
         narrative_summary = _text(
             _get(character, "narrative_summary", "summary", default="")
@@ -265,6 +612,9 @@ def characters_to_blue_screen(characters: Iterable[Any]) -> list[dict[str, Any]]
             {
                 "name": name,
                 "role": role,
+                "dialogue_mode": dialogue_mode_for_name(
+                    name, _get(character, "dialogue_mode", default=None)
+                ),
                 "narrative_summary": narrative_summary,
                 "base_visual_prompt": base_prompt,
                 "voice_dna_profile": voice_dna,
@@ -301,8 +651,20 @@ def build_storyline_template(
     act_bounds: Iterable[Any],
     characters: list[dict[str, Any]],
     plant_and_payoff_map: Any = None,
+    master_blueprint: Any = None,
+    director_sync: Any = None,
+    anti_loop_markers: Any = None,
+    strict_non_verbal_lock: Any = None,
+    render_pipeline_policy: Any = None,
 ) -> dict[str, Any]:
-    """Build the downloadable fill-in template for one project."""
+    """Build the downloadable fill-in template for one project.
+
+    The template IS a canonical storyline (``build_canonical_storyline``)
+    whose scene slots carry realistic minimal-valid placeholder text, so
+    downloading the template and importing it unchanged succeeds through
+    Import Preview; the user/LLM then replaces the ``<...>`` guidance
+    with real story content per scene.
+    """
     total = clamp_total_scenes(total_scenes)
     bounds = normalize_bounds(act_bounds)
     roster_names = [str(c.get("name") or "") for c in characters if str(c.get("name") or "").strip()]
@@ -320,43 +682,485 @@ def build_storyline_template(
                 "payoff_scene": max(2, total // 2),
             },
         ]
+    scenes = []
+    for number in range(1, total + 1):
+        is_closing = number == total
+        scenes.append(
+            {
+                "scene_number": number,
+                "act": act_for_scene(number, bounds),
+                "title": f"Scene {number}: <working title>",
+                "location": f"<INT./EXT. location for scene {number} — e.g. INT. Lisbon Apartment Kitchen>",
+                "time_of_day": "DAY" if number % 2 else "NIGHT",
+                "characters_present": list(roster_names),
+                "beat_goal": (
+                    f"<beat goal for scene {number}: the want-versus-need pressure "
+                    "this scene must change>"
+                ),
+                "conflict": f"<scene {number} conflict: concrete opposition to the beat goal>",
+                "plot_summary": (
+                    f"<scene {number} plot summary: action taken, information "
+                    "revealed, and the turn by scene end>"
+                ),
+                "transition_out": (
+                    "FADE OUT."
+                    if is_closing
+                    else f"<transition out of scene {number} into the next scene>"
+                ),
+            }
+        )
+    return build_canonical_storyline(
+        project_id=project_id,
+        title=title,
+        premise=premise,
+        total_scenes=total,
+        structure_type=structure_type or "4_act",
+        act_bounds=bounds,
+        characters=characters,
+        scenes=scenes,
+        plant_and_payoff_map=plants,
+        master_blueprint=master_blueprint,
+        director_sync=director_sync,
+        anti_loop_markers=anti_loop_markers,
+        strict_non_verbal_lock=strict_non_verbal_lock,
+        render_pipeline_policy=render_pipeline_policy,
+        instructions=copy.deepcopy(_TEMPLATE_INSTRUCTIONS),
+    )
+
+
+def _first_present_text(scene: dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = scene.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return ""
+
+
+def derive_canonical_scene_fields(scene: Any) -> tuple[Any, bool]:
+    """Fill missing canonical scene fields from legacy export fields.
+
+    Only empty/missing targets are filled, only from real legacy sources
+    (slugline, narrative_goal, dialogue, speaking_character,
+    transition_type, act_number) — never from synthetic placeholders — so
+    a canonical scene with a genuinely empty required field still fails
+    validation instead of being silently masked. Returns (copy, derived).
+    """
+    if not isinstance(scene, dict):
+        return scene, False
+    out = copy.deepcopy(scene)
+    derived = False
+
+    def _fill(field: str, value: Any) -> None:
+        nonlocal derived
+        current = out.get(field)
+        if isinstance(current, str) and current.strip():
+            return
+        if current not in (None, "") and field != "characters_present":
+            return
+        if value not in (None, "", []):
+            out[field] = value
+            derived = True
+
+    _fill("act", out.get("act_number"))
+    _fill("beat_goal", _first_present_text(out, "narrative_goal", "dramatic_objective", "goal"))
+    _fill(
+        "plot_summary",
+        _first_present_text(
+            out, "summary", "information_revealed", "dialogue", "narrative_goal", "slugline"
+        ),
+    )
+    _fill("title", _first_present_text(out, "slugline"))
+    _fill("location", _first_present_text(out, "slugline"))
+    _fill("time_of_day", _first_present_text(out, "time"))
+    transition_type = _first_present_text(out, "transition_to_next_scene", "transition", "transition_type")
+    _fill("transition_out", "" if transition_type == "NONE" else transition_type)
+    if not isinstance(out.get("characters_present"), list) or not out.get("characters_present"):
+        present = out.get("characters") if isinstance(out.get("characters"), list) else None
+        speaker = _first_present_text(out, "speaking_character")
+        if present:
+            names = [
+                e.strip()
+                for e in present
+                if isinstance(e, str) and e.strip()
+            ]
+            _fill("characters_present", names)
+        elif speaker:
+            _fill("characters_present", [speaker])
+    return out, derived
+
+
+def canonicalize_export_scene(
+    legacy_scene: dict[str, Any],
+    beat: dict[str, Any] | None = None,
+    act_bounds: Iterable[Any] | None = None,
+    roster_names: Iterable[Any] | None = None,
+) -> dict[str, Any]:
+    """Map one legacy Export-JSON scene (+ optional treatment beat) to the
+    canonical import scene shape. Beat-sheet text wins where present;
+    otherwise deterministic fallbacks from slugline/narrative_goal/
+    dialogue/speaker keep previously-downloaded exports importable.
+    ``characters_present`` entries resolve through
+    ``canonical_character_spelling`` against the project roster (locked
+    names always use their canonical lock spelling), so an export never
+    re-emits casing drift such as a lowercase ``ignis``."""
+    beat = beat if isinstance(beat, dict) else {}
+    scene_number = _coerce_int(legacy_scene.get("scene_number")) or _coerce_int(
+        beat.get("scene_number")
+    ) or 0
+    act = (
+        _coerce_int(beat.get("act_number"))
+        or _coerce_int(legacy_scene.get("act_number"))
+        or _coerce_int(legacy_scene.get("act"))
+        or (act_for_scene(scene_number, act_bounds) if act_bounds else 1)
+    )
+    slugline = _first_present_text(legacy_scene, "slugline") or _first_present_text(beat, "slugline")
+    title = (
+        _first_present_text(beat, "title")
+        or _first_present_text(legacy_scene, "title")
+        or slugline
+        or (f"Scene {scene_number}" if scene_number else "")
+    )
+    location = (
+        _first_present_text(beat, "location")
+        or _first_present_text(legacy_scene, "location")
+        or slugline
+        or title
+    )
+    beat_goal = (
+        _first_present_text(beat, "beat_goal", "narrative_goal", "dramatic_objective")
+        or _first_present_text(legacy_scene, "beat_goal", "narrative_goal")
+    )
+    plot_summary = (
+        _first_present_text(beat, "plot_summary", "information_revealed")
+        or _first_present_text(
+            legacy_scene, "plot_summary", "summary", "dialogue", "narrative_goal"
+        )
+        or beat_goal
+        or slugline
+    )
+    characters_present: list[str] = []
+    for source in (beat.get("characters_present"), legacy_scene.get("characters_present")):
+        if isinstance(source, list) and source:
+            characters_present = [
+                canonical_character_spelling(str(e).strip(), roster_names or ())
+                for e in source
+                if isinstance(e, str) and e.strip()
+            ]
+            break
+    if not characters_present:
+        speaker = _first_present_text(legacy_scene, "speaking_character")
+        characters_present = (
+            [canonical_character_spelling(speaker, roster_names or ())] if speaker else []
+        )
+    transition_out = (
+        _first_present_text(beat, "transition_out", "transition_to_next_scene")
+        or _first_present_text(
+            legacy_scene, "transition_out", "transition_to_next_scene", "transition"
+        )
+        or ""
+    )
+    if not transition_out:
+        legacy_transition = _first_present_text(legacy_scene, "transition_type")
+        transition_out = "" if legacy_transition == "NONE" else legacy_transition
+    canonical = {
+        "scene_number": scene_number,
+        "act": act,
+        "title": title,
+        "location": location,
+        "time_of_day": _first_present_text(beat, "time_of_day")
+        or _first_present_text(legacy_scene, "time_of_day", "time"),
+        "characters_present": characters_present,
+        "beat_goal": beat_goal,
+        "conflict": _first_present_text(beat, "conflict")
+        or _first_present_text(legacy_scene, "conflict"),
+        "plot_summary": plot_summary,
+        "transition_out": transition_out,
+    }
+    # Per-scene director extras ride along (beat wins over legacy scene).
+    return carry_scene_extras(canonical, legacy_scene, beat)
+
+
+def _dig_mapping(obj: Any, *keys: str) -> dict[str, Any] | None:
+    current = obj
+    for key in keys:
+        if not isinstance(current, dict) or not isinstance(current.get(key), dict):
+            return None
+        current = current[key]
+    return current
+
+
+def _flatten_act_scenes(container: Any) -> list[Any]:
+    acts = container.get("acts") if isinstance(container, dict) else None
+    if not isinstance(acts, list):
+        return []
+    flattened: list[Any] = []
+    for act in acts:
+        if isinstance(act, dict) and isinstance(act.get("scenes"), list):
+            flattened.extend(act["scenes"])
+    return flattened
+
+
+def _merge_chain(chain: list[dict[str, Any]]) -> dict[str, Any]:
+    """Merge outer->inner containers; inner keys win, wrappers skipped."""
+    merged: dict[str, Any] = {}
+    for container in reversed(chain):
+        for key, value in (container or {}).items():
+            if key in ("data", "storyline", "result", "output", "scenes"):
+                continue
+            merged.setdefault(key, copy.deepcopy(value))
+    return merged
+
+
+def normalize_storyline_payload(raw: Any) -> dict[str, Any]:
+    """Deterministically unwrap known envelopes to canonical root scenes.
+
+    Returns a JSON-serializable diagnostics dict:
+    ``{storyline, warnings, inspected_paths, unwrapped_from, scene_count}``.
+    The first non-empty scene list among ``SCENE_CANDIDATE_PATHS`` wins;
+    every inspected path is recorded so failures can name exactly where
+    scenes were (and were not) found. Legacy per-scene fields are derived
+    via ``derive_canonical_scene_fields``. Mirrored in
+    ``frontend/src/lib/storylineImport.ts``.
+    """
+    inspected: list[str] = []
+    warnings: list[str] = []
+    detected_keys = list(raw.keys())[:20] if isinstance(raw, dict) else []
+    if not isinstance(raw, dict):
+        raw_scene_type = "null" if raw is None else type(raw).__name__
+    elif "scenes" not in raw:
+        raw_scene_type = "missing"
+    elif isinstance(raw.get("scenes"), list):
+        raw_scene_type = f"array({len(raw['scenes'])})"
+    else:
+        raw_scene_type = type(raw.get("scenes")).__name__
+    if not isinstance(raw, dict):
+        return {
+            "storyline": raw,
+            "warnings": warnings,
+            "inspected_paths": ["$"],
+            "unwrapped_from": None,
+            "scene_count": 0,
+            "detected_keys": detected_keys,
+            "envelope_path": None,
+            "raw_scene_type": raw_scene_type,
+        }
+
+    candidates: list[tuple[str, Any, list[dict[str, Any]]]] = []
+
+    def _add(path: str, scenes: Any, chain: list[dict[str, Any]]) -> None:
+        candidates.append((path, scenes, chain))
+
+    storyline_block = raw.get("storyline") if isinstance(raw.get("storyline"), dict) else None
+    data_block = raw.get("data") if isinstance(raw.get("data"), dict) else None
+    data_storyline = (
+        data_block.get("storyline") if isinstance(data_block, dict) and isinstance(data_block.get("storyline"), dict) else None
+    )
+    project_block = raw.get("project") if isinstance(raw.get("project"), dict) else None
+    data_project = (
+        data_block.get("project") if isinstance(data_block, dict) and isinstance(data_block.get("project"), dict) else None
+    )
+
+    _add("scenes", raw.get("scenes"), [raw])
+    if data_block is not None and data_storyline is not None:
+        _add("data.storyline.scenes", data_storyline.get("scenes"), [raw, data_block, data_storyline])
+    if data_block is not None:
+        _add("data.scenes", data_block.get("scenes"), [raw, data_block])
+    if storyline_block is not None:
+        _add("storyline.scenes", storyline_block.get("scenes"), [raw, storyline_block])
+    for wrapper in ("result", "output"):
+        block = raw.get(wrapper) if isinstance(raw.get(wrapper), dict) else None
+        if block is not None:
+            _add(f"{wrapper}.scenes", block.get("scenes"), [raw, block])
+    if project_block is not None:
+        _add("project.scenes", project_block.get("scenes"), [raw, {"project": project_block}])
+    if data_block is not None and data_project is not None:
+        _add("data.project.scenes", data_project.get("scenes"), [raw, data_block, {"project": data_project}])
+    _add("acts[].scenes", _flatten_act_scenes(raw), [raw])
+    if data_block is not None:
+        _add("data.acts[].scenes", _flatten_act_scenes(data_block), [raw, data_block])
+    if storyline_block is not None:
+        _add("storyline.acts[].scenes", _flatten_act_scenes(storyline_block), [raw, storyline_block])
+
+    for path, scenes, chain in candidates:
+        inspected.append(path)
+        if isinstance(scenes, list) and scenes:
+            merged = _merge_chain(chain)
+            derived_any = False
+            derived_scenes: list[Any] = []
+            for scene in scenes:
+                derived_scene, did_derive = derive_canonical_scene_fields(scene)
+                derived_any = derived_any or did_derive
+                derived_scenes.append(derived_scene)
+            merged["scenes"] = derived_scenes
+            if path != "scenes":
+                warnings.append(
+                    f"Unwrapped storyline from legacy envelope '{path}': scenes found at {path} "
+                    f"(scene_count={len(scenes)}). Re-export will emit canonical root 'scenes'."
+                )
+            if derived_any:
+                warnings.append(
+                    "Derived canonical scene fields (beat_goal/plot_summary/title/location/"
+                    "characters_present/transition_out) from legacy export field aliases "
+                    "(narrative_goal/slugline/dialogue/speaking_character/transition_type) "
+                    "where they were missing."
+                )
+            return {
+                "storyline": merged,
+                "warnings": warnings,
+                "inspected_paths": inspected,
+                "unwrapped_from": path,
+                "scene_count": len(scenes),
+                "detected_keys": detected_keys,
+                "envelope_path": path,
+                "raw_scene_type": raw_scene_type,
+            }
+
+    for path in SCENE_CANDIDATE_PATHS:
+        if path not in inspected:
+            inspected.append(path)
     return {
-        "template_version": TEMPLATE_VERSION,
-        "kind": TEMPLATE_KIND,
-        "instructions": copy.deepcopy(_TEMPLATE_INSTRUCTIONS),
-        "project": {
-            "id": str(project_id),
-            "title": str(title or ""),
-            "premise": str(premise or ""),
-            "total_scenes": total,
-            "structure_type": str(structure_type or "4_act"),
-            "act_bounds": act_bounds_dicts(bounds),
-        },
-        "master_blueprint": {
+        "storyline": copy.deepcopy(raw),
+        "warnings": warnings,
+        "inspected_paths": inspected,
+        "unwrapped_from": None,
+        "scene_count": 0,
+        "detected_keys": detected_keys,
+        "envelope_path": None,
+        "raw_scene_type": raw_scene_type,
+    }
+
+
+def build_canonical_storyline(
+    *,
+    project_id: str,
+    title: str,
+    premise: str,
+    total_scenes: int,
+    structure_type: str,
+    act_bounds: Iterable[Any],
+    characters: list[dict[str, Any]],
+    scenes: list[dict[str, Any]],
+    plant_and_payoff_map: Any = None,
+    master_blueprint: Any = None,
+    director_sync: Any = None,
+    anti_loop_markers: Any = None,
+    strict_non_verbal_lock: Any = None,
+    render_pipeline_policy: Any = None,
+    instructions: Any = None,
+) -> dict[str, Any]:
+    """Build the canonical ``movieai_blue_screen_storyline`` v1.0 object.
+
+    Single builder behind both the downloadable template and the Export
+    JSON ``data.storyline`` block, so the two artifacts cannot drift.
+    Preserved blocks pass through verbatim when supplied; safe defaults
+    are derived from the roster/bounds/total when they are absent.
+    ``total_scenes`` (root and ``project``) always equals ``len(scenes)``
+    when scenes are supplied, which is what import validation requires.
+    """
+    bounds = normalize_bounds(act_bounds)
+    scene_list = copy.deepcopy(scenes) if isinstance(scenes, list) else []
+    total = len(scene_list) if scene_list else clamp_total_scenes(total_scenes)
+    canonical_characters: list[dict[str, Any]] = []
+    for character in characters or []:
+        if isinstance(character, dict):
+            entry = copy.deepcopy(character)
+            if _text(entry.get("name")):
+                entry["name"] = canonical_character_spelling(entry.get("name"))
+            entry["dialogue_mode"] = dialogue_mode_for_name(
+                entry.get("name"), entry.get("dialogue_mode")
+            )
+            canonical_characters.append(entry)
+    roster_names = [
+        str(c.get("name") or "").strip()
+        for c in canonical_characters
+        if str(c.get("name") or "").strip()
+    ]
+    # Canonical invariant: scenes reference characters by their canonical
+    # spelling (locked names always in lock spelling; roster matched
+    # case-insensitively), whichever caller built the scene list.
+    for scene in scene_list:
+        if isinstance(scene, dict) and isinstance(scene.get("characters_present"), list):
+            scene["characters_present"] = [
+                canonical_character_spelling(entry, roster_names)
+                if isinstance(entry, str)
+                else entry
+                for entry in scene["characters_present"]
+            ]
+    # 6.1.0 closing-transition contract: the final scene always closes
+    # on FADE OUT. when it carries no transition of its own, so
+    # export -> import -> re-export never loses the closing transition.
+    # An existing non-empty transition is preserved verbatim.
+    if scene_list:
+        closing_scene = max(
+            (s for s in scene_list if isinstance(s, dict)),
+            key=lambda s: _coerce_int(s.get("scene_number")) or 0,
+            default=None,
+        )
+        if closing_scene is not None and not _text(closing_scene.get("transition_out")):
+            closing_scene["transition_out"] = "FADE OUT."
+    # Anti-loop markers supplied by the blueprint/treatment (e.g. the
+    # 55/65/113/158 escalation markers on 200-scene 6.1.0 projects) pass
+    # through verbatim in whatever shape they arrive; a
+    # {"markers": [...]} wrapper unwraps to its list. Defaults apply
+    # only when no markers were supplied at all.
+    resolved_anti_loop_markers = anti_loop_markers
+    if isinstance(resolved_anti_loop_markers, dict) and isinstance(
+        resolved_anti_loop_markers.get("markers"), list
+    ):
+        resolved_anti_loop_markers = resolved_anti_loop_markers.get("markers")
+    blueprint = (
+        copy.deepcopy(master_blueprint)
+        if isinstance(master_blueprint, dict) and master_blueprint
+        else {
             "slug": V61_SLUG,
             "version": V61_VERSION,
             "name": V61_NAME,
             "quality_aspects": list(CANONICAL_QUALITY_ASPECTS),
             "guidance": _BLUEPRINT_GUIDANCE,
-        },
-        "characters": copy.deepcopy(characters),
-        "plant_and_payoff_map": plants,
-        "scenes": [
-            {
-                "scene_number": number,
-                "act": act_for_scene(number, bounds),
-                "title": "",
-                "location": "",
-                "time_of_day": "",
-                "characters_present": list(roster_names),
-                "beat_goal": "",
-                "conflict": "",
-                "plot_summary": "",
-                "transition_out": "",
-            }
-            for number in range(1, total + 1)
-        ],
+        }
+    )
+    plants = _clean_plant_map(plant_and_payoff_map, total) if plant_and_payoff_map is not None else []
+    result: dict[str, Any] = {
+        "template_version": TEMPLATE_VERSION,
+        "kind": TEMPLATE_KIND,
     }
+    if instructions is not None:
+        result["instructions"] = copy.deepcopy(instructions)
+    result.update(
+        {
+            "project": {
+                "id": str(project_id),
+                "title": str(title or ""),
+                "premise": str(premise or ""),
+                "total_scenes": total,
+                "structure_type": str(structure_type or "4_act"),
+                "character_roster": roster_names,
+                "act_bounds": act_bounds_dicts(bounds),
+            },
+            "total_scenes": total,
+            "master_blueprint": blueprint,
+            "characters": canonical_characters,
+            "plant_and_payoff_map": plants,
+            # Preserved blocks pass through verbatim in WHATEVER shape
+            # the source carries (dict, per-scene list, or scalar) —
+            # shape-narrowing here previously dropped list-shaped
+            # director_sync / strict_non_verbal_lock on re-export.
+            "director_sync": copy.deepcopy(director_sync)
+            if director_sync is not None and director_sync != ""
+            else default_director_sync(bounds, scene_list),
+            "anti_loop_markers": copy.deepcopy(resolved_anti_loop_markers)
+            if resolved_anti_loop_markers is not None and resolved_anti_loop_markers != ""
+            else default_anti_loop_markers(total),
+            "strict_non_verbal_lock": copy.deepcopy(strict_non_verbal_lock)
+            if strict_non_verbal_lock is not None and strict_non_verbal_lock != ""
+            else strict_non_verbal_lock_for_roster(roster_names),
+            "render_pipeline_policy": copy.deepcopy(render_pipeline_policy)
+            if render_pipeline_policy is not None and render_pipeline_policy != ""
+            else default_render_pipeline_policy(),
+            "scenes": scene_list,
+        }
+    )
+    return result
 
 
 def _pick_field(scene: dict[str, Any], field: str) -> tuple[Any, str | None, bool]:
@@ -374,15 +1178,34 @@ def validate_storyline(
 ) -> tuple[list[str], list[str], dict[str, Any] | None]:
     """Validate an uploaded storyline; return (errors, warnings, normalized).
 
+    The payload is first unwrapped/derived by
+    ``normalize_storyline_payload`` (legacy envelopes such as the Export
+    JSON ``{data: {scenes: [...]}}`` package are accepted with warnings).
     ``normalized`` is None whenever ``errors`` is non-empty. On success it
     carries ``total_scenes``, ``structure_type``, ``logline``, ``theme``,
     ``acts`` (raw passthrough or None), ``plant_and_payoff_map`` (cleaned
-    entries or None), ``characters_matched`` (roster-order names used by at
-    least one scene), and ``scenes`` sorted by scene_number with canonical
-    keys and acts derived/corrected from ``act_bounds``.
+    entries or None), ``characters``/``character_roster`` (canonical
+    passthrough with ``dialogue_mode`` filled), the preserved canonical
+    blocks (``master_blueprint``, ``director_sync``, ``anti_loop_markers``,
+    ``strict_non_verbal_lock``, ``render_pipeline_policy`` — verbatim or
+    derived defaults), ``characters_matched`` (roster-order names used by
+    at least one scene), ``unknown_characters`` (roster-warning names,
+    preserved in scenes), normalization diagnostics
+    (``unwrapped_from``/``inspected_paths``), and ``scenes`` sorted by
+    scene_number with canonical keys and acts derived/corrected from
+    ``act_bounds``. ``plot_summary``/``beat_goal``/``conflict`` text is
+    never wiped: required-field failures are hard errors naming the scene.
     """
     errors: list[str] = []
     warnings: list[str] = []
+    if not isinstance(storyline, dict):
+        return ["storyline must be a JSON object (inspected_paths=['$'], scene_count=0)."], warnings, None
+
+    normalized_payload = normalize_storyline_payload(storyline)
+    warnings.extend(normalized_payload["warnings"])
+    inspected_paths = list(normalized_payload["inspected_paths"])
+    unwrapped_from = normalized_payload["unwrapped_from"]
+    storyline = normalized_payload["storyline"]
     if not isinstance(storyline, dict):
         return ["storyline must be a JSON object."], warnings, None
 
@@ -390,7 +1213,16 @@ def validate_storyline(
 
     raw_scenes = storyline.get("scenes")
     if not isinstance(raw_scenes, list) or not raw_scenes:
-        return ["storyline.scenes must be a non-empty list."], warnings, None
+        return (
+            [
+                "No scenes found: scenes must be a non-empty array at one of "
+                f"{', '.join(SCENE_CANDIDATE_PATHS)} "
+                f"(scene_count=0, inspected_paths={inspected_paths!r}). "
+                "Upload the canonical storyline/template JSON or an Export JSON package."
+            ],
+            warnings,
+            None,
+        )
     total = len(raw_scenes)
     bounds = normalize_bounds(act_bounds)
 
@@ -412,12 +1244,18 @@ def validate_storyline(
             )
 
     roster = [_text(name) for name in roster_names if _text(name)]
-    roster_by_lower: dict[str, str] = {}
-    for name in roster:
-        roster_by_lower.setdefault(name.lower(), name)
+    # Canonical roster spellings (locked names in lock spelling, deduped,
+    # roster order preserved) — the single spelling every layer agrees on.
+    roster_canonical: list[str] = []
+    for _roster_name in roster:
+        _canonical_roster_name = canonical_character_spelling(_roster_name, roster)
+        if _canonical_roster_name not in roster_canonical:
+            roster_canonical.append(_canonical_roster_name)
+    roster_canonical_set = set(roster_canonical)
 
     numbers: list[int] = []
     unknown_characters: set[str] = set()
+    unknown_scenes: dict[str, list[int]] = {}
     normalized_scenes: list[dict[str, Any]] = []
 
     for position, raw_scene in enumerate(raw_scenes, start=1):
@@ -473,16 +1311,25 @@ def validate_storyline(
                     errors.append(f"{label}: 'characters_present' entries must be non-empty strings.")
                     continue
                 cleaned = entry.strip()
-                canonical = roster_by_lower.get(cleaned.lower())
-                if canonical is None:
-                    if roster:
-                        unknown_characters.add(cleaned)
+                canonical = canonical_character_spelling(cleaned, roster)
+                if roster and canonical not in roster_canonical_set:
+                    # Roster warning, not a hard error: preserve the name
+                    # (in canonical spelling — locked variants such as
+                    # 'ignis' become 'Ignis') so plot/beat text is never
+                    # wiped and the user can auto-sync the roster or fix
+                    # exact scenes. The verbatim entry is named in the
+                    # casing warning below when it was rewritten.
+                    unknown_characters.add(canonical)
+                    unknown_scenes.setdefault(canonical, []).append(scene_number)
+                if canonical != cleaned:
+                    if canonical_lock_spelling(cleaned) is not None:
+                        warnings.append(
+                            f"{label}: character '{cleaned}' normalized to canonical lock spelling '{canonical}'."
+                        )
                     else:
-                        canonical = cleaned
-                elif canonical != cleaned:
-                    warnings.append(
-                        f"{label}: character '{cleaned}' normalized to roster spelling '{canonical}'."
-                    )
+                        warnings.append(
+                            f"{label}: character '{cleaned}' normalized to roster spelling '{canonical}'."
+                        )
                 if canonical is not None and canonical not in canonical_present:
                     canonical_present.append(canonical)
 
@@ -501,27 +1348,39 @@ def validate_storyline(
         else:
             act_value = supplied_act
 
-        normalized_scenes.append(
-            {
-                "scene_number": scene_number,
-                "act": act_value,
-                "title": values.get("title", ""),
-                "location": values.get("location", ""),
-                "time_of_day": values.get("time_of_day", ""),
-                "characters_present": canonical_present,
-                "beat_goal": values.get("beat_goal", ""),
-                "conflict": values.get("conflict", ""),
-                "plot_summary": values.get("plot_summary", ""),
-                "transition_out": values.get("transition_out", ""),
-            }
-        )
+        normalized_scene = {
+            "scene_number": scene_number,
+            "act": act_value,
+            "title": values.get("title", ""),
+            "location": values.get("location", ""),
+            "time_of_day": values.get("time_of_day", ""),
+            "characters_present": canonical_present,
+            "beat_goal": values.get("beat_goal", ""),
+            "conflict": values.get("conflict", ""),
+            "plot_summary": values.get("plot_summary", ""),
+            "transition_out": values.get("transition_out", ""),
+        }
+        normalized_scenes.append(carry_scene_extras(normalized_scene, raw_scene))
 
     if unknown_characters:
-        errors.append(
-            "Unknown character(s) in characters_present (not in project roster): "
-            + ", ".join(sorted(unknown_characters))
-            + "."
+        details = "; ".join(
+            f"{name} (scenes {sorted(set(unknown_scenes.get(name, [])))})"
+            for name in sorted(unknown_characters)
         )
+        warnings.append(
+            "Unknown character(s) in characters_present (not in project roster): "
+            + details
+            + ". Preserved verbatim on import — enable auto_sync_roster to add "
+            "them to the project cast, or fix the names in those scenes."
+        )
+
+    if normalized_scenes:
+        closing_scene = max(normalized_scenes, key=lambda s: s["scene_number"])
+        if not _text(closing_scene.get("transition_out")):
+            warnings.append(
+                f"scene {closing_scene['scene_number']}: closing scene has no transition_out; "
+                "expected 'FADE OUT.' per the 6.1.0 contract (re-export fills it)."
+            )
 
     # Contiguity: unique 1..N with no gaps, duplicates, or out-of-range values.
     duplicates = sorted({n for n in numbers if numbers.count(n) > 1})
@@ -542,7 +1401,9 @@ def validate_storyline(
 
     normalized_scenes.sort(key=lambda s: s["scene_number"])
     used = {name for scene in normalized_scenes for name in scene["characters_present"]}
-    characters_matched = [name for name in roster if name in used] if roster else sorted(used)
+    characters_matched = (
+        [name for name in roster_canonical if name in used] if roster else sorted(used)
+    )
 
     plant_map: list[dict[str, Any]] | None = None
     if "plant_and_payoff_map" in storyline:
@@ -566,6 +1427,124 @@ def validate_storyline(
     raw_acts = storyline.get("acts")
     acts = [dict(a) for a in raw_acts if isinstance(a, dict)] if isinstance(raw_acts, list) else None
 
+    # Canonical characters passthrough: dialogue_mode filled/coerced so
+    # re-export speaks the same modes the template declared.
+    raw_characters = storyline.get("characters") if isinstance(storyline.get("characters"), list) else None
+    canonical_characters: list[dict[str, Any]] | None = None
+    if raw_characters is not None:
+        canonical_characters = []
+        for entry in raw_characters:
+            if not isinstance(entry, dict):
+                continue
+            character = copy.deepcopy(entry)
+            explicit = character.get("dialogue_mode")
+            if explicit is not None and not (
+                isinstance(explicit, str) and explicit.strip().upper() in DIALOGUE_MODES
+            ):
+                warnings.append(
+                    f"character '{_text(character.get('name'))}': invalid dialogue_mode "
+                    f"{explicit!r}; coerced via strict non-verbal lock rules."
+                )
+            raw_character_name = _text(character.get("name"))
+            canonical_name = canonical_character_spelling(raw_character_name, roster)
+            if canonical_name != raw_character_name:
+                warnings.append(
+                    f"character '{raw_character_name}': normalized to canonical spelling '{canonical_name}'."
+                )
+                character["name"] = canonical_name
+            character["dialogue_mode"] = dialogue_mode_for_name(character.get("name"), explicit)
+            canonical_characters.append(character)
+
+    project_roster_raw = project_block.get("character_roster")
+    file_roster = (
+        [canonical_character_spelling(_text(n), roster) for n in project_roster_raw if _text(n)]
+        if isinstance(project_roster_raw, list)
+        else []
+    )
+    if not file_roster and canonical_characters:
+        file_roster = [_text(c.get("name")) for c in canonical_characters if _text(c.get("name"))]
+    # Dedupe after canonicalization (e.g. a file listing both 'Ignis' and
+    # a drifted 'ignis' collapses to the single canonical spelling).
+    _deduped_roster: list[str] = []
+    for _roster_entry in file_roster:
+        if _roster_entry not in _deduped_roster:
+            _deduped_roster.append(_roster_entry)
+    character_roster = _deduped_roster or list(roster_canonical if roster else roster)
+
+    # Preserved canonical blocks: verbatim when the file carries them;
+    # strict_non_verbal_lock falls back to the roster-derived default.
+    preserved_present: list[str] = []
+    preserved: dict[str, Any] = {}
+    for key in PRESERVED_BLOCK_KEYS:
+        if key in storyline and storyline.get(key) is not None:
+            preserved[key] = copy.deepcopy(storyline.get(key))
+            preserved_present.append(key)
+        else:
+            preserved[key] = None
+    if canonical_characters is not None:
+        preserved_present.append("characters")
+    if preserved.get("strict_non_verbal_lock") is None:
+        preserved["strict_non_verbal_lock"] = strict_non_verbal_lock_for_roster(
+            roster or character_roster
+        )
+    elif isinstance(preserved["strict_non_verbal_lock"], dict):
+        lock_names = preserved["strict_non_verbal_lock"].get("characters")
+        if isinstance(lock_names, list):
+            canonical_lock_names = [
+                canonical_character_spelling(str(n).strip(), roster or character_roster)
+                if isinstance(n, str)
+                else n
+                for n in lock_names
+            ]
+            if canonical_lock_names != lock_names:
+                rewrites = [
+                    f"'{before}' -> '{after}'"
+                    for before, after in zip(lock_names, canonical_lock_names)
+                    if before != after
+                ]
+                warnings.append(
+                    "strict_non_verbal_lock characters normalized to canonical spelling: "
+                    + ", ".join(rewrites)
+                    + "."
+                )
+                preserved["strict_non_verbal_lock"] = {
+                    **preserved["strict_non_verbal_lock"],
+                    "characters": canonical_lock_names,
+                }
+                lock_names = canonical_lock_names
+            lock_roster = {n.lower() for n in (roster or character_roster)}
+            stray = [
+                str(n).strip()
+                for n in lock_names
+                if lock_roster and str(n).strip().lower() not in lock_roster
+            ]
+            if stray:
+                warnings.append(
+                    "strict_non_verbal_lock characters not in project roster (preserved verbatim): "
+                    + ", ".join(stray)
+                    + "."
+                )
+    elif isinstance(preserved["strict_non_verbal_lock"], list):
+        lock_list = preserved["strict_non_verbal_lock"]
+        canonical_lock_list = [
+            canonical_character_spelling(str(n).strip(), roster or character_roster)
+            if isinstance(n, str)
+            else n
+            for n in lock_list
+        ]
+        if canonical_lock_list != lock_list:
+            rewrites = [
+                f"'{before}' -> '{after}'"
+                for before, after in zip(lock_list, canonical_lock_list)
+                if before != after
+            ]
+            warnings.append(
+                "strict_non_verbal_lock characters normalized to canonical spelling: "
+                + ", ".join(rewrites)
+                + "."
+            )
+            preserved["strict_non_verbal_lock"] = canonical_lock_list
+
     normalized = {
         "total_scenes": total,
         "structure_type": structure_type,
@@ -573,7 +1552,27 @@ def validate_storyline(
         "theme": theme,
         "acts": acts,
         "plant_and_payoff_map": plant_map,
+        "characters": canonical_characters,
+        "character_roster": character_roster,
         "characters_matched": characters_matched,
+        "unknown_characters": sorted(unknown_characters),
+        "unknown_character_scenes": {
+            name: sorted(set(unknown_scenes.get(name, []))) for name in sorted(unknown_characters)
+        },
+        "master_blueprint": preserved.get("master_blueprint"),
+        "director_sync": preserved.get("director_sync"),
+        "anti_loop_markers": preserved.get("anti_loop_markers"),
+        "strict_non_verbal_lock": preserved.get("strict_non_verbal_lock"),
+        "render_pipeline_policy": preserved.get("render_pipeline_policy"),
+        "preserved_present": preserved_present,
+        "unwrapped_from": unwrapped_from,
+        "inspected_paths": inspected_paths,
+        "detected_keys": normalized_payload.get("detected_keys") or [],
+        "envelope_path": normalized_payload.get("envelope_path"),
+        "raw_scene_type": normalized_payload.get("raw_scene_type"),
+        "missing_scene_numbers": missing,
+        "duplicate_scene_numbers": duplicates,
+        "out_of_range_scene_numbers": out_of_range,
         "scenes": normalized_scenes,
     }
     return errors, warnings, normalized
@@ -643,6 +1642,7 @@ def build_beat_sheet(normalized_scenes: list[dict[str, Any]]) -> list[dict[str, 
                 "plot_summary": _text(scene.get("plot_summary")),
             }
         )
+        carry_scene_extras(beat_dict, scene)
         beats.append(beat_dict)
     beats.sort(key=lambda b: int(b["scene_number"]))
     return beats
