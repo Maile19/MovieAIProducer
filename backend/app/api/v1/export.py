@@ -9,8 +9,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from sqlalchemy.orm.attributes import flag_modified
+from pydantic import BaseModel, Field
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.domain.blueprint_pipeline import run_blueprint_pipeline
 from backend.app.domain.storyline_template import (
     TEMPLATE_KIND,
     TEMPLATE_VERSION,
@@ -836,6 +838,35 @@ async def export_project_package(
             "total_scenes": len(scenes_json),
         }
     }
+
+class BlueprintPipelineRequest(BaseModel):
+    """One export payload through Optimizer -> Validator (in that order)."""
+
+    model_config = {"extra": "allow"}
+
+    variant: str = Field(default="full_package", description="Export variant label (echoed in the report)")
+    payload: dict[str, Any] = Field(default_factory=dict, description="Storyline export payload to optimize + validate")
+
+
+@router.post("/projects/{project_id}/export/blueprint-pipeline", status_code=status.HTTP_200_OK)
+async def run_export_blueprint_pipeline(
+    project_id: str,
+    request: BlueprintPipelineRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    """Run Optimizer then Validator on one export payload (tempdir-isolated).
+
+    Returns stage results, the validator score/certification, and the
+    optimized payload. Callers must only offer download when
+    ``certified`` is true (score 100); there is no override flag.
+    """
+    await _resolve_project(project_id, session)
+    result = await run_in_threadpool(
+        run_blueprint_pipeline, request.payload, request.variant
+    )
+    return {"data": result}
+
 
 @router.get("/projects/{project_id}/canon-drift", status_code=status.HTTP_200_OK)
 async def get_canon_drift(

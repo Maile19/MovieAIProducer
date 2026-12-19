@@ -66,8 +66,11 @@ def test_treatment_call_receives_the_batch_abort_signal():
     assert treatment_idx < locked_idx
 
     # The shared batch controller drives treatment first, then the range.
+    # The current modal routes the range through ``callGenerateRange``
+    # (stale-claim release + retry wrapper), which still forwards the
+    # shared controller signal to ``api.blueprint.generateRange``.
     call_idx = code.index("await ensureTreatmentLocked({ signal: controller.signal });")
-    range_idx = code.index("await api.blueprint.generateRange(", call_idx)
+    range_idx = code.index("api.blueprint.generateRange(projectId, rangePayload, { signal: controller.signal });")
     assert call_idx < range_idx
 
     # api.ts forwards AbortSignal for both treatment and range requests.
