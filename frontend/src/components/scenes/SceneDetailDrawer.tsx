@@ -350,6 +350,7 @@ export default function SceneDetailDrawer({
   const [copyAllFeedback, setCopyAllFeedback] = useState<string | null>(null);
   const [isCopyingAll, setIsCopyingAll] = useState(false);
   const [compiledPromptText, setCompiledPromptText] = useState<string>("");
+  const [flowDryRun, setFlowDryRun] = useState<{ prompt: string; aspect_ratio: string; anchor_status: string } | null>(null);
   const [isCompilingPrompt, setIsCompilingPrompt] = useState<boolean>(false);
   const [compiledMeta, setCompiledMeta] = useState<{
     tokens?: number;
@@ -507,7 +508,16 @@ export default function SceneDetailDrawer({
         });
         if (!cancelled && res?.data) {
           const d = res.data as any;
-          setCompiledPromptText(d.positive || d.positive_prompt || "");
+          const compiled = d.positive || d.positive_prompt || "";
+          setCompiledPromptText(compiled);
+          if (compilerEngine === "google_flow" || compilerEngine === "flux") {
+            try {
+              const preview = await api.transpile.flowDryRun({ raw_prompt: compiled, negative_prompt: d.negative || d.negative_prompt || "", scope_mode: compileMode, aspect_ratio: previewAspectRatio, scene_id: scene.id, shot_id: targetShot?.id });
+              if (!cancelled) setFlowDryRun(preview.data);
+            } catch {
+              if (!cancelled) setFlowDryRun(null);
+            }
+          } else setFlowDryRun(null);
           setCompiledMeta({
             tokens: d.metadata?.prompt_tokens_est,
             characterName: d.metadata?.continuity_sources?.character_name,
@@ -523,9 +533,7 @@ export default function SceneDetailDrawer({
         }
       } catch {
         if (!cancelled) {
-          setCompiledPromptText(
-            `[${compilerEngine.toUpperCase()}]: ${slugline}. ${narrativeGoal}. ${styleCode}, ${cameraCode}, ${lightingCode}.`
-          );
+          setCompiledPromptText("Compiler unavailable");
           setCompiledMeta(null);
         }
       } finally {
@@ -2666,6 +2674,7 @@ export default function SceneDetailDrawer({
                 </div>
               )}
 
+              {flowDryRun ? <div className="text-[10px] text-emerald-300">Flow dry-run · {flowDryRun.aspect_ratio} · anchors: {flowDryRun.anchor_status}</div> : (compilerEngine === "google_flow" || compilerEngine === "flux") && !isCompilingPrompt ? <div className="text-[10px] text-amber-300">Compiler unavailable</div> : null}
               {/* Compiled Prompt Area */}
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">

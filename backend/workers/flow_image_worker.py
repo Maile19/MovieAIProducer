@@ -17,6 +17,7 @@ import base64
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import fcntl
+import hashlib
 import io
 import json
 import logging
@@ -1731,67 +1732,94 @@ def _unlock_dependent_jobs_for_parent_tx(
     return unlocked
 
 
-def refresh_live_reference_paths(conn: sqlite3.Connection, job: sqlite3.Row) -> list[str] | None:
+def refresh_live_reference_paths(conn: sqlite3.Connection, job: sqlite3.Row, *, job_id: str | None = None) -> list[str]:
     """Re-resolve visual anchors from current DB state right before a job executes.
 
     Snapshots stored in flow_image_jobs.reference_image_paths become stale when the user
     replaces a character anchor after the batch was enqueued. Scene/shot jobs reuse the
     canonical batch resolver; character-sheet jobs read the live character row directly.
     """
-    try:
-        keys = job.keys()
-        scene_id = str(job["scene_id"]) if "scene_id" in keys and job["scene_id"] else None
-        shot_id = str(job["shot_id"]) if "shot_id" in keys and job["shot_id"] else None
-        character_id = str(job["character_id"]) if "character_id" in keys and job["character_id"] else None
+    keys = job.keys()
+    scene_id = str(job["scene_id"]) if "scene_id" in keys and job["scene_id"] else None
+    shot_id = str(job["shot_id"]) if "shot_id" in keys and job["shot_id"] else None
+    character_id = str(job["character_id"]) if "character_id" in keys and job["character_id"] else None
 
-        if scene_id and _table_exists(conn, "scenes"):
-            scene_row = conn.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
-            shot_row = (
-                conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone()
-                if shot_id and _table_exists(conn, "shots") else None
-            )
-            primary_shot_row = (
-                conn.execute(
-                    "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC LIMIT 1",
-                    (scene_id,),
-                ).fetchone()
-                if _table_exists(conn, "shots") else None
-            )
-            ignore_prev = bool(job["ignore_existing_preview"]) if "ignore_existing_preview" in keys else True
-            refs = resolve_batch_target_reference_paths_sync(
-                conn,
-                scene_row=scene_row,
-                shot_row=shot_row,
-                primary_shot_row=primary_shot_row,
-                ignore_existing_preview=ignore_prev,
-                is_primary_or_first_shot=shot_row is None or shot_id == str(primary_shot_row["id"]) if primary_shot_row else True,
-            )
-            return refs or None
+    if scene_id and _table_exists(conn, "scenes"):
+        scene_row = conn.execute("SELECT * FROM scenes WHERE id = ?", (scene_id,)).fetchone()
+        if not scene_row:
+            raise LookupError(f"anchor scene not found: {scene_id}")
+        shot_row = conn.execute("SELECT * FROM shots WHERE id = ?", (shot_id,)).fetchone() if shot_id and _table_exists(conn, "shots") else None
+        if shot_id and (not shot_row or str(shot_row["scene_id"]) != scene_id):
+            raise LookupError(f"anchor shot does not belong to scene: {shot_id}")
+        primary_shot_row = conn.execute(
+            "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC LIMIT 1", (scene_id,)
+        ).fetchone() if _table_exists(conn, "shots") else None
+        ignore_prev = bool(job["ignore_existing_preview"]) if "ignore_existing_preview" in keys else True
+        refs = resolve_batch_target_reference_paths_sync(
+            conn, scene_row=scene_row, shot_row=shot_row, primary_shot_row=primary_shot_row,
+            ignore_existing_preview=ignore_prev,
+            is_primary_or_first_shot=shot_row is None or shot_id == str(primary_shot_row["id"]) if primary_shot_row else True,
+        )
+        if job_id:
+            details = [{"ref": p} for p in refs]
+            _persist_anchor_status(conn, job_id, details)
+        return refs
 
-        if character_id and _table_exists(conn, "characters"):
-            row = conn.execute(
-                "SELECT closeup_image_url, front_image_url, sheet_metadata FROM characters WHERE id = ?",
-                (character_id,),
-            ).fetchone()
-            if not row:
-                return None
-            try:
-                meta = json.loads(row["sheet_metadata"]) if isinstance(row["sheet_metadata"], str) else (row["sheet_metadata"] or {})
-            except Exception:
-                meta = {}
-            stale = bool(meta.get("downstream_anchor_stale"))
-            front = row["front_image_url"] if not stale else None
-            if stale and bool((meta.get("front") or {}).get("anchor_stale")):
-                front = None
-            refs: list[str] = []
-            for url in (row["closeup_image_url"], front):
-                local = resolve_url_to_local_path(url)
-                if local and Path(local).is_file() and Path(local).stat().st_size > 0:
-                    refs.append(local)
-            return refs[:4] or None
-    except Exception as exc:
-        logger.warning(f"[AnchorRefresh] gagal me-refresh referensi live: {exc}")
-    return None
+    if character_id and _table_exists(conn, "characters"):
+        row = conn.execute("SELECT closeup_image_url, front_image_url, sheet_metadata FROM characters WHERE id = ?", (character_id,)).fetchone()
+        if not row:
+            raise LookupError(f"anchor character not found: {character_id}")
+        try:
+            meta = json.loads(row["sheet_metadata"]) if isinstance(row["sheet_metadata"], str) else (row["sheet_metadata"] or {})
+        except Exception as exc:
+            raise ValueError("invalid character sheet_metadata for anchor resolution") from exc
+        stale = bool(meta.get("downstream_anchor_stale"))
+        front_url = row["front_image_url"]
+        front_stale = stale and bool((meta.get("front") or {}).get("anchor_stale", True))
+        front = front_url if not stale else None
+        refs: list[str] = []
+        details: list[dict[str, str]] = []
+        for label, url, is_stale in (("closeup", row["closeup_image_url"], False), ("front", front_url, front_stale)):
+            if not url:
+                details.append({"anchor": label, "ref": "", "reason": "missing"})
+                continue
+            local = resolve_url_to_local_path(url)
+            if is_stale:
+                details.append({"anchor": label, "ref": local or str(url), "reason": "stale"})
+            elif not local or not Path(local).is_file():
+                details.append({"anchor": label, "ref": local or str(url), "reason": "missing"})
+            elif Path(local).stat().st_size < 2048:
+                details.append({"anchor": label, "ref": local, "reason": "size_filtered"})
+            else:
+                refs.append(local)
+                details.append({"anchor": label, "ref": local})
+        if job_id:
+            _persist_anchor_status(conn, job_id, details)
+        return refs[:4]
+
+    if scene_id or character_id:
+        raise RuntimeError("anchor source table unavailable")
+    return []
+
+
+def _persist_anchor_refresh_error(conn: sqlite3.Connection, job_id: str, exc: Exception) -> None:
+    """Persist visible degraded anchor state in the JSON status field when available."""
+    cols = _get_table_columns(conn, "flow_image_jobs")
+    if "anchor_status_json" not in cols:
+        return
+    payload = json.dumps({"status": "anchor_degraded", "reasons": [f"refresh_error: {type(exc).__name__}: {exc}"]})
+    conn.execute("UPDATE flow_image_jobs SET anchor_status_json = ? WHERE id = ?", (payload, job_id))
+
+
+def _persist_anchor_status(conn: sqlite3.Connection, job_id: str, references: list[dict[str, str]]) -> dict[str, Any]:
+    """Store ordered per-reference degradation/optimization details."""
+    status = {
+        "status": "anchor_degraded" if any(r.get("reason") for r in references) else "present",
+        "references": references,
+    }
+    if "anchor_status_json" in _get_table_columns(conn, "flow_image_jobs"):
+        conn.execute("UPDATE flow_image_jobs SET anchor_status_json = ? WHERE id = ?", (json.dumps(status), job_id))
+    return status
 
 
 def _persist_refreshed_reference_paths(conn: sqlite3.Connection, job_id: str, refs: list[str] | None) -> None:
@@ -2978,6 +3006,78 @@ def dismiss_onboarding_dialogs(page: Page, max_attempts: int = 4) -> None:
         pass
 
 
+def _execution_prompt_from_job(job: Any) -> str:
+    """Validate and return the immutable canonical prompt stored on a Flow job.
+
+    Legacy rows without an envelope retain their historical stored-prompt behavior.
+    New rows fail closed if any execution-relevant field diverges from the envelope.
+    """
+    prompt = job["prompt"]
+    keys = set(job.keys()) if hasattr(job, "keys") else set()
+    if "prompt_snapshot" not in keys or not job["prompt_snapshot"]:
+        return prompt
+    raw_snapshot = job["prompt_snapshot"]
+    snapshot = json.loads(raw_snapshot) if isinstance(raw_snapshot, str) else raw_snapshot
+    if not isinstance(snapshot, dict):
+        raise ValueError("Prompt snapshot must be an object")
+
+    canonical_hash = snapshot.get("final_prompt_sha256")
+    stored_canonical_hash = None
+    if "final_prompt_sha256" in keys:
+        stored_canonical_hash = job["final_prompt_sha256"]
+    if not stored_canonical_hash and "prompt_final_sha256" in keys:
+        stored_canonical_hash = job["prompt_final_sha256"]  # legacy alias
+    actual_prompt_hash = hashlib.sha256(prompt.encode("utf-8")).hexdigest()
+    if canonical_hash != actual_prompt_hash:
+        raise ValueError("Prompt hash does not match immutable snapshot")
+    if stored_canonical_hash and stored_canonical_hash != actual_prompt_hash:
+        raise ValueError("Stored canonical prompt hash does not match prompt")
+    if "prompt_final_sha256" in keys and job["prompt_final_sha256"] and job["prompt_final_sha256"] != actual_prompt_hash:
+        raise ValueError("Legacy prompt hash alias does not match canonical prompt hash")
+    if snapshot.get("final_prompt") != prompt:
+        raise ValueError("Stored prompt differs from snapshot final_prompt")
+
+    expected_snapshot_hash = job["prompt_snapshot_hash"] if "prompt_snapshot_hash" in keys else None
+    if not expected_snapshot_hash:
+        raise ValueError("Prompt snapshot exists without prompt_snapshot_hash")
+    hash_payload = dict(snapshot)
+    stored_embedded_hash = hash_payload.pop("snapshot_hash", None)
+    actual_snapshot_hash = hashlib.sha256(
+        json.dumps(hash_payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    if stored_embedded_hash and stored_embedded_hash != expected_snapshot_hash:
+        raise ValueError("Embedded snapshot hash does not match persisted snapshot hash")
+    if actual_snapshot_hash != expected_snapshot_hash:
+        raise ValueError("Stored snapshot does not match prompt_snapshot_hash")
+
+    def _check(snapshot_key: str, *row_keys: str) -> None:
+        for row_key in row_keys:
+            if row_key in keys:
+                row_value = job[row_key]
+                if row_value is None:
+                    continue
+                if isinstance(row_value, str) and row_value[:1] in ("{", "["):
+                    try:
+                        row_value = json.loads(row_value)
+                    except json.JSONDecodeError:
+                        pass
+                expected_value = snapshot.get(snapshot_key)
+                if snapshot_key == "anchor_status" and isinstance(row_value, dict):
+                    row_value = row_value.get("status")
+                if row_value != expected_value:
+                    raise ValueError(f"Stored {row_key} differs from immutable snapshot {snapshot_key}")
+                return
+        raise ValueError(f"Stored envelope field {snapshot_key} is missing")
+
+    _check("negative_prompt", "negative_prompt", "negative_prompt_snapshot")
+    _check("seed", "seed", "prompt_seed")
+    _check("aspect_ratio", "aspect_ratio", "prompt_aspect_ratio")
+    _check("anchor_refs", "anchor_refs_json", "prompt_anchor_refs")
+    _check("anchor_status", "anchor_status_json", "prompt_anchor_status")
+    _check("compiler_version", "compiler_version", "prompt_compiler_version")
+    return prompt
+
+
 def execute_flow_generation(
     page: Page,
     selectors: dict[str, Any],
@@ -2995,7 +3095,7 @@ def execute_flow_generation(
     download_ms = 0.0
 
     job_id = str(job["id"])
-    prompt = job["prompt"]
+    prompt = _execution_prompt_from_job(job)
     aspect_ratio = job["aspect_ratio"] or "16:9"
     ref_paths = (
         live_ref_paths
@@ -3209,6 +3309,23 @@ def execute_flow_generation(
             p for p in ref_paths
             if os.path.exists(p) and os.path.getsize(p) > 2048 and "mock_" not in os.path.basename(p)
         ][:4]
+        # Keep exact reference ordering and expose upload filtering/optimization names.
+        anchor_details = []
+        for path in ref_paths:
+            item = {"ref": str(path)}
+            if not os.path.isfile(path):
+                item["reason"] = "missing"
+            elif os.path.getsize(path) < 2048:
+                item["reason"] = "size_filtered"
+            elif "mock_" in os.path.basename(path):
+                item["reason"] = "size_filtered"
+            else:
+                try:
+                    optimized = get_optimized_anchor_path(path)
+                    item["optimized"] = os.path.basename(optimized)
+                except Exception as exc:
+                    item["reason"] = f"optimization_error: {type(exc).__name__}"
+            anchor_details.append(item)
 
         if len(valid_paths) != len(ref_paths):
             logger.warning(
@@ -3218,6 +3335,21 @@ def execute_flow_generation(
         if valid_paths:
             # Optimasi anchor image ke JPEG 1024px quality 93 (reduksi ~88% ukuran transfer)
             optimized_paths = [get_optimized_anchor_path(p) for p in valid_paths]
+            optimized_by_source = {str(src): os.path.basename(dst) for src, dst in zip(valid_paths, optimized_paths)}
+            anchor_details = [
+                {"ref": item["ref"], **({"reason": item["reason"]} if item.get("reason") else {}),
+                 **({"optimized": optimized_by_source[item["ref"]]} if item["ref"] in optimized_by_source else {})}
+                for item in anchor_details
+            ]
+            try:
+                status_conn = get_db_connection()
+                try:
+                    _persist_anchor_status(status_conn, job_id, anchor_details)
+                    status_conn.commit()
+                finally:
+                    status_conn.close()
+            except Exception as exc:
+                logger.warning(f"[{job_id}] Could not persist anchor details: {exc}")
             anchor_summary = [
                 f"Image {idx + 1}={os.path.basename(orig)}->{os.path.basename(opt)}({os.path.getsize(opt) // 1024}KB)"
                 for idx, (orig, opt) in enumerate(zip(valid_paths, optimized_paths))
@@ -3772,8 +3904,12 @@ def worker_thread_loop(worker_slot_id: int):
                     live_refs = None
                     conn = get_db_connection()
                     try:
-                        live_refs = refresh_live_reference_paths(conn, subsequent_job)
+                        live_refs = refresh_live_reference_paths(conn, subsequent_job, job_id=job_id)
                         _persist_refreshed_reference_paths(conn, job_id, live_refs)
+                    except Exception as exc:
+                        logger.exception(f"[{job_id}] Live anchor refresh failed: {exc}")
+                        _persist_anchor_refresh_error(conn, job_id, exc)
+                        live_refs = []
                     finally:
                         conn.close()
                     with track_active_processing_job(job_id):
@@ -3926,8 +4062,12 @@ def worker_thread_loop(worker_slot_id: int):
                     live_refs = None
                     conn = get_db_connection()
                     try:
-                        live_refs = refresh_live_reference_paths(conn, job)
+                        live_refs = refresh_live_reference_paths(conn, job, job_id=job_id)
                         _persist_refreshed_reference_paths(conn, job_id, live_refs)
+                    except Exception as exc:
+                        logger.exception(f"[{job_id}] Live anchor refresh failed: {exc}")
+                        _persist_anchor_refresh_error(conn, job_id, exc)
+                        live_refs = []
                     finally:
                         conn.close()
                     raw_image = execute_flow_generation(

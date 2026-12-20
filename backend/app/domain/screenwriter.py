@@ -17,6 +17,8 @@ import os
 import random
 import re
 import time
+import uuid
+from urllib.parse import urlsplit, urlunsplit
 from typing import Any, Literal
 
 import httpx
@@ -49,6 +51,18 @@ from backend.app.domain.master_screenwriter_blueprint import (  # STEP 2 core dr
 )
 
 logger = logging.getLogger("polya.screenwriter")
+
+
+def _safe_llm_base_url(value: str) -> str:
+    """Remove userinfo/query/fragment from URLs before diagnostics."""
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname or ""
+        if parts.port:
+            host = f"{host}:{parts.port}"
+        return urlunsplit((parts.scheme, host, parts.path or "/", "", ""))
+    except Exception:
+        return "<invalid-url>"
 
 
 # ==============================================================================
@@ -2181,6 +2195,7 @@ class PolyaScreenwriterEngine:
         base_url: str | None = None,
         api_key: str | None = None,
         model: str | None = None,
+        provider_name: str | None = None,
         timeout: float | None = None,
         batch_timeout: float | None = None,
         cancel_event: asyncio.Event | None = None,
@@ -2190,6 +2205,11 @@ class PolyaScreenwriterEngine:
         self.base_url = (base_url or "").strip() or settings.effective_llm_base_url
         self.api_key = (api_key or "").strip() or settings.effective_llm_api_key
         _override_model = (model or "").strip()
+        self.provider_name = (provider_name or "").strip() or "default"
+        # Explicit card/request routing (model and/or provider chosen by the
+        # caller): retries must stay on this route instead of rotating to
+        # SCREENWRITER_MODEL_FALLBACKS combos (e.g. open1).
+        self._explicit_route = bool(_override_model) or bool((provider_name or "").strip())
         self.model = _override_model or getattr(settings, "screenwriter_llm_model", None) or settings.llm_model
         # An explicit per-request model overrides phase routing for this
         # request (see _phase_model); provenance still records the phase.
@@ -2208,6 +2228,7 @@ class PolyaScreenwriterEngine:
             and _configured_base
             and _own_base != _configured_base
         )
+        self._explicit_card_credentials = bool((api_key or "").strip())
         self._configured_base_url = _configured_base
         self._configured_api_key = settings.effective_llm_api_key
         env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS")
@@ -2238,6 +2259,7 @@ class PolyaScreenwriterEngine:
         self.last_call_provenance: dict[str, Any] = {
             "phase": "default",
             "model": self.model,
+            "provider_name": self.provider_name,
             "temperature": 0.3,
             "attempts": 0,
         }
@@ -2917,9 +2939,14 @@ class PolyaScreenwriterEngine:
         }
         routed_model = self._phase_model(phase)
         temperature = self.PHASE_TEMPERATURES.get(phase, 0.3)
+        _request_id = str(uuid.uuid4())
         self.last_call_provenance = {
+            "request_id": _request_id,
             "phase": phase,
+            "provider_name": self.provider_name,
             "model": routed_model,
+            "model_requested": self.model,
+            "model_resolved": routed_model,
             "temperature": temperature,
             "attempts": 0,
         }
@@ -2950,6 +2977,12 @@ class PolyaScreenwriterEngine:
             deadline = self._batch_deadline(batch_timeout)
 
         candidates = self._fallback_candidates(routed_model)
+        # A card-routed request (explicit api_key, model and/or provider_name)
+        # is authoritative. Never rotate it onto another combo from
+        # SCREENWRITER_MODEL_FALLBACKS (e.g. open1) behind the operator's
+        # back: surface the requested model's own error instead.
+        if self._explicit_card_credentials or getattr(self, "_explicit_route", False):
+            candidates = [routed_model]
         attempts_per_candidate = 2
         active_model = candidates[0]
         raw_content = ""
@@ -2974,7 +3007,9 @@ class PolyaScreenwriterEngine:
                     "Authorization": f"Bearer {self._configured_api_key}",
                     "Content-Type": "application/json",
                 }
-            self.last_call_provenance["base_url"] = url
+            self.last_call_provenance["base_url"] = _safe_llm_base_url(url)
+            self.last_call_provenance["model_actual"] = active_model
+            self.last_call_provenance["fallback_used"] = candidate_idx > 0
             self.last_call_provenance["candidates_tried"] = candidates[: candidate_idx + 1]
             if active_model != routed_model:
                 self.last_call_provenance["fallback_from"] = routed_model
@@ -3068,6 +3103,12 @@ class PolyaScreenwriterEngine:
                                     request=httpx.Request("POST", url),
                                 )
                             resp = post_task.result()
+                    self.last_call_provenance["http_status"] = int(resp.status_code)
+                    logger.info(
+                        "llm_attempt request_id=%s phase=%s provider_name=%s base_url=%s model_requested=%s model_resolved=%s model_actual=%s attempt=%s http_status=%s fallback_used=%s",
+                        _request_id, phase, self.provider_name, _safe_llm_base_url(url),
+                        self.model, routed_model, active_model, attempt, int(resp.status_code), candidate_idx > 0,
+                    )
                 except asyncio.CancelledError:
                     raise
                 except TimeoutError:
@@ -3159,9 +3200,12 @@ class PolyaScreenwriterEngine:
                     # this payload (dead member, no credentials, strict
                     # schema rejection) — rotate to the next combo.
                     last_http_error = (resp.status_code, active_model, resp.text[:300])
+                    _has_next = candidate_idx < len(candidates) - 1
                     logger.warning(
-                        "Polya AI LLM HTTP %s phase=%s model=%s; rotating to next fallback combo.",
+                        "Polya AI LLM HTTP %s phase=%s model=%s; %s.",
                         resp.status_code, phase, active_model,
+                        "rotating to next fallback combo" if _has_next
+                        else "no fallback configured for this explicit route, aborting",
                     )
                     _record_model_failure(
                         phase, active_model, f"http_{resp.status_code}",

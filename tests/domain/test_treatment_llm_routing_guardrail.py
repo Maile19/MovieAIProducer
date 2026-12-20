@@ -1,13 +1,11 @@
 """Treatment LLM routing guardrail: complete generate-page cards are honoured.
 
 Operator decision (2026-12-18): a COMPLETE browser LLM card (base_url +
-api_key + model, e.g. https://api.meta.ai/v1 with muse-ember-1.1) is the
-routing the generate page asked for, so treatment/scene/act/range/director
-writers receive it as-is. Inside the engine, an off-router card still
-rotates to the configured 9Router combos on failure. PARTIAL cards keep
-the Agent-2 guardrails: scene writers drop overrides whose base_url is
-outside the configured 9Router (or whose model is unknown) and fall back
-to phase routing; treatment falls back to full default backend routing.
+api_key + model) is the routing the generate page asked for, so
+ treatment/scene/act/range/director writers receive it as-is, including
+custom local-router model ids such as `muse`. Explicit card credentials do
+not rotate to Settings credentials on failure. Partial cards preserve
+historical backend phase/Settings routing. No live LLM calls are made.
 
 All handlers are called directly with mocked session/engine/director,
 following test_generate_scene_range.py and

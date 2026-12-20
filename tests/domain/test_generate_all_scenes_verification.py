@@ -369,15 +369,16 @@ def test_scene_engine_kwargs_sanitize_bad_and_keep_good():
         LlmConfigOverride(base_url=base, api_key="k", model="muse"))
     assert good == {"base_url": base, "api_key": "k", "model": "muse"}
     unknown_model = _scene_engine_kwargs_from_llm_config(
-        LlmConfigOverride(base_url=base, api_key="k", model="muse-ember-1.1"))
-    assert unknown_model == {"base_url": base, "api_key": "k"}  # model only dropped
+        LlmConfigOverride(provider_name="NineRouter", base_url=base, api_key="k", model="Mixtral"))
+    assert unknown_model == {
+        "provider_name": "NineRouter",
+        "base_url": base,
+        "api_key": "k",
+        "model": "Mixtral",
+    }
 
 
-def test_scene_engine_kwargs_drops_stale_muse_card_override(monkeypatch):
-    # Browser card persists model=muse (NineRouter preset default) and
-    # would win over env phase routing; once the operator reroutes the
-    # configured scene model away from muse, the stale override is
-    # dropped so phase routing (geminis) applies instead of 404s.
+def test_scene_engine_kwargs_preserves_explicit_card_override(monkeypatch):
     from types import SimpleNamespace
 
     base = get_settings().effective_llm_base_url
@@ -389,12 +390,16 @@ def test_scene_engine_kwargs_drops_stale_muse_card_override(monkeypatch):
         screenwriter_model_dialogue="geminis",
     )
     monkeypatch.setattr(scenes_api, "get_settings", lambda: fake)
-    stale = _scene_engine_kwargs_from_llm_config(
-        LlmConfigOverride(base_url=base, api_key="k", model="muse"))
-    assert stale == {"base_url": base, "api_key": "k"}  # model dropped only
-    kept = _scene_engine_kwargs_from_llm_config(
-        LlmConfigOverride(base_url=base, api_key="k", model="geminis"))
-    assert kept["model"] == "geminis"
+    override = _scene_engine_kwargs_from_llm_config(
+        LlmConfigOverride(provider_name="NineRouter", base_url=base, api_key="k", model="Mixtral"))
+    assert override == {
+        "provider_name": "NineRouter",
+        "base_url": base,
+        "api_key": "k",
+        "model": "Mixtral",
+    }
+    assert "open1" not in override["model"].lower()
+    assert "open-1" not in override["model"].lower()
 
 
 # --- (3) generation registry: cancel/status scoping ------------------------------

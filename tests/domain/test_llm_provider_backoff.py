@@ -74,6 +74,7 @@ class _FakeClient:
     errors: list[Exception] = []
     timeouts: list[float] = []
     urls: list[str] = []
+    headers_seen: list[dict] = []
 
     def __init__(self, timeout=None):
         _FakeClient.timeouts.append(timeout)
@@ -86,6 +87,7 @@ class _FakeClient:
 
     async def post(self, url, headers=None, json=None):
         _FakeClient.urls.append(url)
+        _FakeClient.headers_seen.append(dict(headers or {}))
         _FakeClient.calls.append((json or {}).get("model"))
         if _FakeClient.errors:
             raise _FakeClient.errors.pop(0)
@@ -94,6 +96,7 @@ class _FakeClient:
     @asynccontextmanager
     async def stream(self, method, url, headers=None, json=None):
         _FakeClient.urls.append(url)
+        _FakeClient.headers_seen.append(dict(headers or {}))
         _FakeClient.calls.append((json or {}).get("model"))
         if _FakeClient.errors:
             raise _FakeClient.errors.pop(0)
@@ -112,12 +115,14 @@ def _clean_provider_state(monkeypatch, tmp_path):
     _FakeClient.errors = []
     _FakeClient.timeouts = []
     _FakeClient.urls = []
+    _FakeClient.headers_seen = []
     yield
     _FakeClient.queue = []
     _FakeClient.calls = []
     _FakeClient.errors = []
     _FakeClient.timeouts = []
     _FakeClient.urls = []
+    _FakeClient.headers_seen = []
 
 
 def _engine(monkeypatch) -> PolyaScreenwriterEngine:
@@ -130,8 +135,60 @@ def _engine(monkeypatch) -> PolyaScreenwriterEngine:
     engine.batch_timeout = 0
     engine.cancel_event = None
     engine.last_call_provenance = {}
+    engine.provider_name = "TestProvider"
+    engine._explicit_card_credentials = False
+    engine._explicit_offrouter = False
+    engine._configured_base_url = engine.base_url
+    engine._configured_api_key = engine.api_key
     monkeypatch.setattr(sw.httpx, "AsyncClient", _FakeClient)
     return engine
+
+
+def test_explicit_card_api_key_is_preserved_and_fallback_disabled(monkeypatch):
+    engine = _engine(monkeypatch)
+    engine.base_url = "https://card.example/v1"
+    engine.api_key = "card-secret"
+    engine.model = "Mixtral"
+    engine.provider_name = "NineRouter"
+    engine._explicit_model_override = True
+    engine._explicit_card_credentials = True
+    engine._explicit_offrouter = False
+    engine._configured_base_url = "https://settings.example/v1"
+    engine._configured_api_key = "settings-secret"
+    engine.model_fallbacks = "open1"
+    engine._respect_provider_pacing = lambda *args: asyncio.sleep(0)
+    _FakeClient.queue = [_FakeResp(status=200, content='{"ok":true}')]
+    asyncio.run(engine._call_llm(MSG, phase="dialogue"))
+    assert _FakeClient.calls == ["Mixtral"]
+    assert _FakeClient.urls == ["https://card.example/v1/chat/completions"]
+    assert _FakeClient.headers_seen[0]["Authorization"] == "Bearer card-secret"
+
+
+def test_attempt_provenance_and_logs_are_redacted(monkeypatch, caplog):
+    engine = _engine(monkeypatch)
+    engine.model = "Mixtral"
+    engine.provider_name = "NineRouter"
+    engine._explicit_model_override = True
+    engine.api_key = "bearer-secret"
+    engine._explicit_card_credentials = True
+    engine.base_url = "https://user:pass@llm.test/v1?token=url-secret"
+    engine._respect_provider_pacing = lambda *args: asyncio.sleep(0)
+    _FakeClient.queue = [_FakeResp(status=200, content='{"ok":true}')]
+    prompt = "private raw prompt text"
+    caplog.set_level("INFO", logger="polya.screenwriter")
+    asyncio.run(engine._call_llm([{"role": "user", "content": prompt}], phase="dialogue"))
+    provenance = engine.last_call_provenance
+    assert provenance["model_requested"] == "Mixtral"
+    assert provenance["model_resolved"] == "Mixtral"
+    assert provenance["model_actual"] == "Mixtral"
+    assert provenance["http_status"] == 200
+    assert "user:pass" not in str(provenance)
+    assert "url-secret" not in str(provenance)
+    captured = caplog.text
+    for secret in ("bearer-secret", "url-secret", "private raw prompt text", "Authorization", "Cookie"):
+        assert secret not in captured
+    assert "model_actual=Mixtral" in captured
+    assert "base_url=https://llm.test/v1" in captured
 
 
 def _recording_sleep(engine, sleeps: list[float]):

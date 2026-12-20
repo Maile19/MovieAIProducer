@@ -10,6 +10,12 @@ import SceneCard from "@/components/scenes/SceneCard";
 import SceneDetailDrawer from "@/components/scenes/SceneDetailDrawer";
 import FullMovieExportWidget from "@/components/studio/FullMovieExportWidget";
 import BlueprintModal from "@/components/scenes/BlueprintModal";
+import ExportPipelineModal from "@/components/export/ExportPipelineModal";
+import {
+  buildExportVariantPayload,
+  type ExportPipelineVariant,
+} from "@/lib/exportPipeline";
+import { normalizeStorylinePayload } from "@/lib/storylineImport";
 import LlmConfigCard from "@/components/scenes/LlmConfigCard";
 import ContinuityAuditPanel from "@/components/scenes/ContinuityAuditPanel";
 import { ContinuousFlowStudio } from "@/components/studio/ContinuousFlowStudio";
@@ -57,6 +63,7 @@ export default function ScenesStoryboardPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [isBlueprintModalOpen, setIsBlueprintModalOpen] = useState(false);
+  const [exportVariant, setExportVariant] = useState<ExportPipelineVariant | null>(null);
   // Storyboard scale must be confirmed BEFORE entering Blueprint Config so
   // the blueprint initializes at the exact scale (no stale 50-scene retrofit).
   const [pendingStoryboardScale, setPendingStoryboardScale] = useState<number | null>(null);
@@ -321,53 +328,25 @@ export default function ScenesStoryboardPage() {
     setIsBlueprintModalOpen(true);
   };
 
-  // Export full package, TTS/SSML script, or SRT/VTT subtitles
-  const handleExportPackage = async (
-    format: "json" | "markdown" | "audio_ssml" | "subtitles_srt" | "subtitles_vtt"
-  ) => {
-    try {
-      let content = "";
-      let mimeType = "application/json";
-      let filename = `Hollywood_Storyboard_${projectId}.json`;
-
-      if (format === "audio_ssml") {
-        const res = await api.export.getAudioScript(projectId, "ssml");
-        content = typeof res === "string" ? res : JSON.stringify(res, null, 2);
-        mimeType = "application/ssml+xml";
-        filename = `TTS_Delivery_Script_${projectId}.ssml`;
-      } else if (format === "subtitles_srt") {
-        content = await api.export.getSubtitles(projectId, "srt", false);
-        mimeType = "application/x-subrip";
-        filename = `Subtitles_${projectId}.srt`;
-      } else if (format === "subtitles_vtt") {
-        content = await api.export.getSubtitles(projectId, "vtt", false);
-        mimeType = "text/vtt";
-        filename = `Subtitles_${projectId}.vtt`;
-      } else {
-        const res = await api.export.getProjectPackage(projectId, format);
-        content =
-          format === "json"
-            ? JSON.stringify(res, null, 2)
-            : typeof res === "string"
-            ? res
-            : JSON.stringify(res, null, 2);
-        mimeType = format === "json" ? "application/json" : "text/markdown";
-        filename = `Hollywood_Storyboard_${projectId}.${format === "json" ? "json" : "md"}`;
+  // Load the storyline payload for one Export JSON variant. The
+  // template variant comes from the template endpoint; every other
+  // variant is shaped client-side from the full Export JSON package.
+  // The payload then runs Optimizer -> Validator in the pipeline modal;
+  // download stays gated on certification (no direct-download path).
+  const loadExportVariantPayload = useCallback(
+    async (variant: ExportPipelineVariant) => {
+      if (variant === "template") {
+        const template = await api.blueprint.getStorylineTemplate(
+          projectId,
+          confirmedStoryboardScale ?? undefined
+        );
+        return normalizeStorylinePayload(template).storyline ?? template;
       }
-
-      const blob = new Blob([content], { type: mimeType });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    } catch (err) {
-      console.error(err);
-    }
-  };
+      const fullExport = await api.export.getProjectPackage(projectId, "json");
+      return buildExportVariantPayload(fullExport, variant);
+    },
+    [projectId, confirmedStoryboardScale]
+  );
 
   const handleFilterChange = (filter: ActFilterType) => {
     setCurrentFilter(filter);
@@ -732,7 +711,7 @@ export default function ScenesStoryboardPage() {
           structureType={structureType}
           onGenerateBlueprint={handleOpenBlueprintModal}
           isGeneratingBlueprint={false}
-          onExportPackage={handleExportPackage}
+          onExportJsonVariant={(variant) => setExportVariant(variant)}
         />
 
         {/* =========================================================================
@@ -1130,6 +1109,14 @@ export default function ScenesStoryboardPage() {
           storyboardScale={confirmedStoryboardScale ?? undefined}
           onStoryboardScaleChange={handleSelectStoryboardScale}
         />
+        {exportVariant && (
+          <ExportPipelineModal
+            projectId={projectId}
+            variant={exportVariant}
+            onClose={() => setExportVariant(null)}
+            loadPayload={loadExportVariantPayload}
+          />
+        )}
       </div>
     </AppShell>
   );

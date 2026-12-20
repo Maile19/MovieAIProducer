@@ -28,6 +28,7 @@ from backend.app.core.media_cleanup import (
 )
 
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
+from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt, COMPILER_VERSION, flow_job_provenance_fields
 from backend.app.domain.character_prompt_compiler import (
     build_scene_character_description,
     resolve_scene_cast,
@@ -922,13 +923,23 @@ async def enqueue_full_batch_async(
             depends_on = shot1_job_id_by_scene[scene.id]
             job_status = "waiting_parent"
 
+        provenance = compile_flow_image_prompt(
+            raw_prompt=transpile_res["positive_prompt"],
+            negative_prompt=transpile_res.get("negative_prompt"), scope_mode="single_block",
+            seed=spec.get("seed"), aspect_ratio=spec["aspect_ratio"], anchors=spec.get("validated_refs") or [],
+            project={"project_id": str(scene.project_id)}, scene_id=str(scene.id), shot_id=str(shot.id) if shot else None,
+        )
         job = FlowImageJobModel(
             id=job_id,
             project_id=scene.project_id,
             scene_id=scene.id,
             shot_id=shot.id if shot else None,
-            prompt=transpile_res["positive_prompt"],
-            aspect_ratio=spec["aspect_ratio"],
+            prompt=provenance["final_prompt"],
+            **flow_job_provenance_fields(
+                provenance, project_id=str(scene.project_id), scene_id=str(scene.id),
+                shot_id=str(shot.id) if shot else None,
+            ),
+            aspect_ratio=provenance["aspect_ratio"],
             reference_image_paths=spec["validated_refs"] or None,
             status=job_status,
             retry_count=0,

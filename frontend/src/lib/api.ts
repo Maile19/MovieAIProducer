@@ -4,6 +4,10 @@
  */
 
 import type { LlmConfig } from "./llmConfig";
+import type {
+  BlueprintPipelineResult,
+  ExportPipelineVariant,
+} from "./exportPipeline";
 
 export interface User {
   id: string;
@@ -3166,6 +3170,7 @@ export const api = {
         }),
       });
     },
+    flowDryRun: async (payload: { raw_prompt: string; negative_prompt?: string; scope_mode?: string; aspect_ratio?: string; anchors?: unknown[]; scene?: Record<string, unknown>; shot?: Record<string, unknown>; project?: Record<string, unknown>; scene_id?: string; shot_id?: string }): Promise<{ data: { prompt: string; negative_prompt: string; aspect_ratio: string; anchor_status: string; snapshot: Record<string, unknown>; snapshot_hash: string } }> => apiRequest("/flow/dry-run", { method: "POST", body: JSON.stringify(payload) }),
     transpilePrompt: async (payload: TranspileInput): Promise<{ data: TranspileResult }> => {
       return apiRequest<{ data: TranspileResult }>("/transpile", {
         method: "POST",
@@ -3219,6 +3224,19 @@ export const api = {
   export: {
     getProjectPackage: async (projectId: string, format: "json" | "markdown" = "json"): Promise<unknown> => {
       return apiRequest(`/projects/${projectId}/export?format=${format}`);
+    },
+    runBlueprintPipeline: async (
+      projectId: string,
+      payload: unknown,
+      variant: ExportPipelineVariant
+    ): Promise<{ data: BlueprintPipelineResult }> => {
+      return apiRequest<{ data: BlueprintPipelineResult }>(
+        `/projects/${projectId}/export/blueprint-pipeline`,
+        {
+          method: "POST",
+          body: JSON.stringify({ variant, payload }),
+        }
+      );
     },
     getCanonDrift: async (projectId: string): Promise<CanonDriftResponse> => {
       return apiRequest<CanonDriftResponse>(`/projects/${projectId}/canon-drift`);

@@ -62,6 +62,7 @@ export default function PromptTranspiler({
   >("9router");
   const [selected9RouterModel, setSelected9RouterModel] = useState<string>("ag/gemini-3.8-flash");
   const [transpileResult, setTranspileResult] = useState<TranspileResult | null>(null);
+  const [flowDryRun, setFlowDryRun] = useState<{ prompt: string; aspect_ratio: string; anchor_status: string } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -145,8 +146,15 @@ export default function PromptTranspiler({
         const res = await api.transpile.transpilePrompt(payload);
         if (!isCancelled && res?.data) {
           const raw = res.data as any;
+          const positive = raw.positive || raw.positive_prompt || "";
+          if (selectedEngine === "flux" || selectedEngine === "veo") {
+            try {
+              const dryRun = await api.transpile.flowDryRun({ raw_prompt: positive, negative_prompt: raw.negative || raw.negative_prompt || "", aspect_ratio: aspectRatio });
+              if (!isCancelled) setFlowDryRun(dryRun.data);
+            } catch { if (!isCancelled) setFlowDryRun(null); }
+          } else setFlowDryRun(null);
           setTranspileResult({
-            positive: raw.positive || raw.positive_prompt || "",
+            positive,
             negative: raw.negative || raw.negative_prompt || "",
             engine:
               raw.engine ||
@@ -158,19 +166,7 @@ export default function PromptTranspiler({
           });
         }
       } catch {
-        if (!isCancelled) {
-          const subjectFallback = characterDna.trim() || "No character DNA selected yet";
-          const actionFallback = actionDescription.trim() || slugline.trim() || "Awaiting scene beat";
-          setTranspileResult({
-            positive: `[${selectedEngine.toUpperCase()}]: ${styleCode}, ${camCode}, ${lensCode}, ${compCode}, ${lightCode}, ${speedCode}. Subject: ${subjectFallback}. Beat: ${actionFallback}.`,
-            negative: "lowres, bad anatomy, bad hands, text, blurry, watermark",
-            engine: selectedEngine === "9router" ? `9Router • ${selected9RouterModel}` : selectedEngine,
-            metadata: {
-              aspect_ratio: aspectRatio,
-              engine_params: { aspect_ratio: aspectRatio },
-            },
-          });
-        }
+        if (!isCancelled) setTranspileResult(null);
       } finally {
         if (!isCancelled) setIsLoading(false);
       }
@@ -222,6 +218,8 @@ export default function PromptTranspiler({
 
   return (
     <div className="bg-panel border border-border rounded-xl p-3.5 shadow-studio space-y-3 font-sans">
+      {(selectedEngine === "flux" || selectedEngine === "veo") && !isLoading && !flowDryRun && <div className="text-[10px] text-amber-300">Compiler unavailable</div>}
+      {flowDryRun && <div className="text-[10px] text-emerald-300">Flow dry-run · {flowDryRun.aspect_ratio} · anchors: {flowDryRun.anchor_status}</div>}
       {/* Header */}
       <div className="flex items-center justify-between border-b border-border pb-2.5">
         <div className="flex items-center gap-2">
@@ -297,6 +295,7 @@ export default function PromptTranspiler({
           </label>
           <button
             type="button"
+            disabled={!transpileResult?.positive || isLoading}
             onClick={() => handleCopy(transpileResult?.positive || "", "positive")}
             className="flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono bg-canvas hover:bg-elevated text-obsidian-secondary hover:text-amber-400 border border-border transition-colors"
           >
@@ -314,7 +313,7 @@ export default function PromptTranspiler({
           </button>
         </div>
         <div className="p-3 rounded-lg bg-canvas border border-border text-xs font-mono text-obsidian-primary leading-relaxed max-h-36 overflow-y-auto selection:bg-amber-500/30">
-          {transpileResult?.positive || "Select a scene or configure matrix codes to compile prompt..."}
+          {transpileResult?.positive || (isLoading ? "Compiling…" : "Compiler unavailable")}
         </div>
       </div>
 
@@ -327,6 +326,7 @@ export default function PromptTranspiler({
           </label>
           <button
             type="button"
+            disabled={!transpileResult?.negative || isLoading}
             onClick={() => handleCopy(transpileResult?.negative || "", "negative")}
             className="flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono bg-canvas hover:bg-elevated text-obsidian-secondary hover:text-rose-400 border border-border transition-colors"
           >
@@ -344,7 +344,7 @@ export default function PromptTranspiler({
           </button>
         </div>
         <div className="p-2.5 rounded-lg bg-canvas border border-border/80 text-[11px] font-mono text-obsidian-muted leading-relaxed max-h-20 overflow-y-auto">
-          {transpileResult?.negative || "lowres, bad anatomy, blurry, artifacts"}
+          {transpileResult?.negative || (isLoading ? "Compiling…" : "Compiler unavailable")}
         </div>
       </div>
 

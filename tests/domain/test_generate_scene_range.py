@@ -141,6 +141,7 @@ def test_engine_kwargs_helper_strips_empty_values():
         provider_name="P", base_url="https://llm.test/v1", api_key=SECRET, model="m1"
     )
     assert _engine_kwargs_from_llm_config(cfg_full) == {
+        "provider_name": "P",
         "base_url": "https://llm.test/v1",
         "api_key": SECRET,
         "model": "m1",
@@ -457,7 +458,7 @@ class _FakeResp:
         self.text = ""
 
 
-def _fake_async_client(get_status=200, post_status=200, get_exc=None):
+def _fake_async_client(get_status=200, post_status=200, get_exc=None, post_exc=None):
     seen = {}
 
     class FakeClient:
@@ -479,7 +480,10 @@ def _fake_async_client(get_status=200, post_status=200, get_exc=None):
 
         async def post(self, url, headers=None, json=None):
             seen["post_url"] = url
+            seen["post_headers"] = headers or {}
             seen["post_json"] = json
+            if post_exc is not None:
+                raise post_exc
             return _FakeResp(post_status)
 
     return FakeClient, seen
@@ -497,8 +501,8 @@ def _run_check(payload, client_factory):
         )
 
 
-def test_check_llm_connection_models_success_no_key_leak():
-    factory, seen = _fake_async_client(get_status=200)
+def test_check_llm_connection_chat_ping_verifies_key_and_model():
+    factory, seen = _fake_async_client(post_status=200)
     payload = LlmConfigOverride(
         provider_name="TestProv",
         base_url="https://llm.test/v1/",
@@ -508,25 +512,41 @@ def test_check_llm_connection_models_success_no_key_leak():
     result = _run_check(payload, factory)
     assert result["ok"] is True
     assert result["status"] == "ok"
-    assert result["probe"] == "models"
+    assert result["probe"] == "chat_completions"
+    assert result["probe_mode"] == "POST /chat/completions ping"
+    assert result["model_compatibility_verified"] is True
+    assert result["model_compatibility_note"] is None
     assert result["base_url"] == "https://llm.test/v1"
     assert result["model"] == "m1"
     assert result["provider_name"] == "TestProv"
     assert isinstance(result["latency_ms"], int) and result["latency_ms"] >= 0
-    assert seen["get_url"] == "https://llm.test/v1/models"
-    assert seen["get_headers"]["Authorization"] == f"Bearer {SECRET}"
+    assert seen["post_url"] == "https://llm.test/v1/chat/completions"
+    assert seen["post_json"]["model"] == "m1"
+    assert seen["post_headers"]["Authorization"] == f"Bearer {SECRET}"
+    # A passing chat ping already proves reachability + auth + model; GET
+    # /models (which answers 200 with no key at all) must not be the verdict.
+    assert "get_url" not in seen
     assert SECRET not in str(result)
 
 
-def test_check_llm_connection_falls_back_to_chat_ping():
-    factory, seen = _fake_async_client(get_status=404, post_status=200)
-    payload = LlmConfigOverride(base_url="https://llm.test/v1", api_key=SECRET, model="m1")
+def test_check_llm_connection_does_not_trust_unauthenticated_models_endpoint():
+    """Regression guard: GET /models 200 + chat ping 401 must report an error.
+
+    9Router answers HTTP 200 on GET /models without any Authorization header,
+    so the old /models-first order showed a bogus API key as "connected".
+    """
+    factory, seen = _fake_async_client(get_status=200, post_status=401)
+    payload = LlmConfigOverride(
+        provider_name="TestProv", base_url="https://llm.test/v1", api_key=SECRET, model="m1"
+    )
     result = _run_check(payload, factory)
-    assert result["ok"] is True
+    assert result["ok"] is False
+    assert result["status"] == "error"
     assert result["probe"] == "chat_completions"
-    assert seen["post_url"] == "https://llm.test/v1/chat/completions"
-    assert seen["post_json"]["model"] == "m1"
-    assert seen["post_json"]["max_tokens"] == 8
+    assert result["model_compatibility_verified"] is False
+    assert result["upstream_status"] == 401
+    assert "GET /models returned HTTP 200" in result["message"]
+    assert seen["get_url"] == "https://llm.test/v1/models"
     assert SECRET not in str(result)
 
 
@@ -541,8 +561,8 @@ def test_check_llm_connection_upstream_failure_returns_error_body():
 
 
 def test_check_llm_connection_transport_error_returns_error_body():
-    request = httpx.Request("GET", "https://llm.test/v1/models")
-    factory, _seen = _fake_async_client(get_exc=httpx.ConnectError("boom", request=request))
+    request = httpx.Request("POST", "https://llm.test/v1/chat/completions")
+    factory, _seen = _fake_async_client(post_exc=httpx.ConnectError("boom", request=request))
     payload = LlmConfigOverride(base_url="https://llm.test/v1", api_key=SECRET, model="m1")
     result = _run_check(payload, factory)
     assert result["ok"] is False

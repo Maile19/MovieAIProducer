@@ -11,7 +11,11 @@ import structlog
 
 from backend.app.api.deps import get_current_user, get_session
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, check_socks5_health, get_cached_socks5_health
-from backend.app.infrastructure.database.models.auth import UserModel
+from backend.app.infrastructure.database.models.auth import ProjectMemberModel, UserModel
+from backend.app.infrastructure.database.models.project import ProjectModel
+from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
+from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt, COMPILER_VERSION, flow_job_provenance_fields
+from backend.app.services.prompt_audit import write_prompt_audit
 from backend.app.infrastructure.database.models.flow import (
     FlowAccountModel,
     FlowImageJobModel,
@@ -59,6 +63,31 @@ def _normalize_target_resolution(value: str | None) -> str:
 # ==============================================================================
 # Helper functions
 # ==============================================================================
+async def _require_project_access(session: AsyncSession, project_id: uuid.UUID, user: UserModel) -> ProjectModel:
+    project = (await session.execute(select(ProjectModel).where(ProjectModel.id == project_id))).scalar_one_or_none()
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.owner_id == user.id or user.role == "SUPERADMIN":
+        return project
+    member = (await session.execute(select(ProjectMemberModel).where(
+        ProjectMemberModel.project_id == project_id, ProjectMemberModel.user_id == user.id
+    ))).scalar_one_or_none()
+    if not member:
+        raise HTTPException(status_code=403, detail="Not authorized for this project")
+    return project
+
+
+async def _require_job_access(session: AsyncSession, job: FlowImageJobModel, user: UserModel) -> None:
+    if job.project_id is None:
+        raise HTTPException(status_code=404, detail="Job not found")
+    try:
+        await _require_project_access(session, job.project_id, user)
+    except HTTPException as exc:
+        if exc.status_code in (403, 404):
+            raise HTTPException(status_code=404, detail="Job not found") from exc
+        raise
+
+
 def get_worker_service_status() -> str:
     """Check systemd status of flow-image-worker.service."""
     try:
@@ -96,6 +125,42 @@ async def create_flow_job(
     current_user: UserModel = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Enqueue a new image generation job for Google Flow worker."""
+    if request.project_id is None:
+        raise HTTPException(status_code=422, detail="project_id is required")
+    await _require_project_access(session, request.project_id, current_user)
+    scene = None
+    shot = None
+    if request.scene_id:
+        scene = (await session.execute(select(SceneModel).where(SceneModel.id == request.scene_id, SceneModel.project_id == request.project_id))).scalar_one_or_none()
+        if not scene:
+            raise HTTPException(status_code=422, detail="scene_id does not belong to project")
+    if request.shot_id:
+        shot = (await session.execute(select(ShotModel).where(ShotModel.id == request.shot_id))).scalar_one_or_none()
+        if not shot or not request.scene_id or shot.scene_id != request.scene_id:
+            raise HTTPException(status_code=422, detail="shot_id does not belong to scene")
+    valid_aspect_ratios = ["16:9", "3:4", "1:1", "9:16", "4:3"]
+    aspect_ratio = request.aspect_ratio if request.aspect_ratio in valid_aspect_ratios else "16:9"
+    scene_data = ({"slugline": getattr(scene, "slugline", ""),
+                   "narrative_goal": getattr(scene, "narrative_goal", ""),
+                   "scene_metadata": getattr(scene, "scene_metadata", None) or {}} if scene else {})
+    shot_data = ({"shot_number": getattr(shot, "shot_number", ""),
+                  "camera_code": getattr(shot, "camera_code", ""),
+                  "lens_code": getattr(shot, "lens_code", ""),
+                  "comp_code": getattr(shot, "comp_code", ""),
+                  "light_code": getattr(shot, "light_code", ""),
+                  "action_description": getattr(shot, "action_description", "")} if shot else {})
+    references = request.reference_image_paths or []
+    compiled = compile_flow_image_prompt(
+        raw_prompt=request.prompt, scope_mode="shot_scope" if shot else "scene_scope",
+        scene=scene_data, shot=shot_data, aspect_ratio=aspect_ratio, anchors=references,
+        project={"project_id": str(request.project_id)}, scene_id=str(request.scene_id) if scene else None,
+        shot_id=str(request.shot_id) if shot else None,
+        source_map={"scene_scope": " ".join((scene_data.get("slugline", ""), scene_data.get("narrative_goal", ""))).strip(),
+                    "camera": " ".join(str(shot_data.get(k, "")) for k in ("camera_code", "lens_code", "comp_code", "light_code")).strip()},
+        camera=" ".join(str(shot_data.get(k, "")) for k in ("camera_code", "lens_code", "comp_code", "light_code")).strip(),
+        character_dna="", state="", style="", rag="",
+        dialogue=getattr(shot, "dialogue", "") if shot else "",
+    )
     # Pre-Flight SOCKS5 Fail-Fast Check (with 3s cache to prevent contention)
     stmt_proxy = select(FlowSettingModel).where(FlowSettingModel.key == "socks5_proxy")
     res_proxy = await session.execute(stmt_proxy)
@@ -113,9 +178,6 @@ async def create_flow_job(
             },
         )
 
-    valid_aspect_ratios = ["16:9", "3:4", "1:1", "9:16", "4:3"]
-    aspect_ratio = request.aspect_ratio if request.aspect_ratio in valid_aspect_ratios else "16:9"
-
     active_acc_count = (
         await session.execute(
             select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
@@ -127,9 +189,14 @@ async def create_flow_job(
         project_id=request.project_id,
         scene_id=request.scene_id,
         shot_id=request.shot_id,
-        prompt=request.prompt.strip(),
-        aspect_ratio=aspect_ratio,
-        reference_image_paths=request.reference_image_paths,
+        prompt=compiled["final_prompt"],
+        **flow_job_provenance_fields(
+            compiled, project_id=str(request.project_id),
+            scene_id=str(request.scene_id) if scene else None,
+            shot_id=str(request.shot_id) if shot else None,
+        ),
+        aspect_ratio=compiled["aspect_ratio"],
+        reference_image_paths=references or None,
         preferred_account_id=request.preferred_account_id,
         status="queued",
         retry_count=0,
@@ -142,9 +209,13 @@ async def create_flow_job(
         session.add(job)
         await session.commit()
         await session.refresh(job)
+        try:
+            write_prompt_audit(job, compiled)
+        except OSError as audit_exc:
+            logger.warning("flow_prompt_audit_write_failed", error_type=type(audit_exc).__name__)
     except Exception as exc:
         await session.rollback()
-        logger.error("flow_job_enqueue_failed", error=str(exc))
+        logger.error("flow_job_enqueue_failed", error_type=type(exc).__name__, project_id=str(request.project_id))
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail={
@@ -157,7 +228,7 @@ async def create_flow_job(
         "flow_job_enqueued",
         job_id=str(job.id),
         user_id=str(current_user.id),
-        prompt=job.prompt[:50],
+        project_id=str(job.project_id), prompt_hash=compiled["snapshot_hash"],
     )
 
     return {
@@ -185,11 +256,14 @@ async def get_flow_job(
             detail=f"Job {job_id} not found.",
         )
 
+    await _require_job_access(session, job, current_user)
+
     return {
         "id": str(job.id),
         "project_id": str(job.project_id) if job.project_id else None,
         "scene_id": str(job.scene_id) if job.scene_id else None,
         "prompt": job.prompt,
+        "final_prompt_sha256": job.final_prompt_sha256 or job.prompt_final_sha256,
         "aspect_ratio": job.aspect_ratio,
         "status": job.status,
         "assigned_account_id": job.assigned_account_id,
@@ -222,6 +296,8 @@ async def cancel_flow_job(
             detail=f"Job {job_id} not found.",
         )
 
+    await _require_job_access(session, job, current_user)
+
     if job.status in ("completed", "failed", "cancelled"):
         return {
             "status": job.status,
@@ -249,12 +325,15 @@ async def cancel_flow_job(
 @router.get("/images/jobs", status_code=status.HTTP_200_OK)
 async def list_recent_jobs(
     limit: int = Query(default=30, ge=1, le=100),
+    project_id: uuid.UUID = Query(...),
     session: AsyncSession = Depends(get_session),
     current_user: UserModel = Depends(get_current_user),
 ) -> dict[str, Any]:
     """List recent flow generation jobs for monitoring."""
+    await _require_project_access(session, project_id, current_user)
     stmt = (
         select(FlowImageJobModel)
+        .where(FlowImageJobModel.project_id == project_id)
         .order_by(FlowImageJobModel.created_at.desc())
         .limit(limit)
     )
@@ -477,6 +556,7 @@ async def test_account_generate(
         session.add(job)
         await session.commit()
         await session.refresh(job)
+        write_prompt_audit(job, compiled)
     except Exception as exc:
         await session.rollback()
         logger.error("flow_job_enqueue_failed", error=str(exc))

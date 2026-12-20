@@ -1,4 +1,5 @@
 import asyncio
+import os
 from logging.config import fileConfig
 
 from alembic import context
@@ -22,10 +23,25 @@ if config.config_file_name is not None:
 target_metadata = Base.metadata
 
 settings = get_settings()
-# Ensure sqlalchemy.url is set from application settings if not set
+# Explicit target overrides must win over alembic.ini for safe copied-DB tests.
+# Precedence: `-x db_url=...` > DATABASE_URL > configured URL > app settings.
+x_args = context.get_x_argument(as_dictionary=True)
+explicit_url = x_args.get("db_url") or os.getenv("DATABASE_URL")
 current_url = config.get_main_option("sqlalchemy.url")
-if not current_url or "driver://user:pass" in current_url:
+if explicit_url:
+    config.set_main_option("sqlalchemy.url", explicit_url)
+elif not current_url or "driver://user:pass" in current_url:
     config.set_main_option("sqlalchemy.url", settings.async_database_url)
+# Convert SQLite URLs to the async driver required by async_engine_from_config.
+resolved_url = config.get_main_option("sqlalchemy.url")
+if resolved_url.startswith("sqlite:///") and not resolved_url.startswith("sqlite+aiosqlite:///"):
+    config.set_main_option("sqlalchemy.url", resolved_url.replace("sqlite:///", "sqlite+aiosqlite:///", 1))
+
+
+def _migration_database_url() -> str:
+    """Expose the resolved target URL for offline migrations and diagnostics."""
+    return config.get_main_option("sqlalchemy.url")
+
 
 
 def run_migrations_offline() -> None:

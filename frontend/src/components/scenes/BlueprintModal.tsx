@@ -29,6 +29,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
+import { parseActiveGenerationRunId } from "@/lib/generationRun";
 import { DEFAULT_STYLES } from "@/lib/studio-constants";
 import {
   loadLlmConfig,
@@ -1087,28 +1088,41 @@ export default function BlueprintModal({
       if (start === 1 && !treatmentLockedRef.current) {
         await ensureTreatmentLocked({ signal: controller.signal });
       }
-      const res = await api.blueprint.generateRange(
-        projectId,
-        {
-          start_scene: start,
-          end_scene: end,
-          total_scenes: total,
-          storyboard_scale: total,
-          structure_type: structureType,
-          duration_mode: selectedMode,
-          auto_split_shots: autoSplitShots,
-          enable_cold_open: coldOpenEnabled,
-          preset_id: selectedPresetId,
-          user_overrides: buildUserOverridesPayload(),
-          llm_config: llmConfig,
-          batch_size: size,
-          generation_run_id: currentRunId(),
-          acknowledge_scale_stretch: scaleReport.requiresAcknowledgement
-            ? acknowledgeScaleStretch
-            : undefined,
-        },
-        { signal: controller.signal }
-      );
+      const rangePayload = {
+        start_scene: start,
+        end_scene: end,
+        total_scenes: total,
+        storyboard_scale: total,
+        structure_type: structureType,
+        duration_mode: selectedMode,
+        auto_split_shots: autoSplitShots,
+        enable_cold_open: coldOpenEnabled,
+        preset_id: selectedPresetId,
+        user_overrides: buildUserOverridesPayload(),
+        llm_config: llmConfig,
+        batch_size: size,
+        generation_run_id: currentRunId(),
+        acknowledge_scale_stretch: scaleReport.requiresAcknowledgement
+          ? acknowledgeScaleStretch
+          : undefined,
+      };
+      const callGenerateRange = () =>
+        api.blueprint.generateRange(projectId, rangePayload, { signal: controller.signal });
+      let res: Awaited<ReturnType<typeof callGenerateRange>>;
+      try {
+        res = await callGenerateRange();
+      } catch (firstErr: any) {
+        // Stale claim from a tab closed mid-Auto-Run: the backend 409 names
+        // the active run. Release exactly that run, then retry this batch
+        // once under our own run id (the backend also takes over claims
+        // that are idle past its stale window with no live task).
+        const activeRunId = parseActiveGenerationRunId(firstErr);
+        if (!activeRunId || activeRunId === rangePayload.generation_run_id || controller.signal.aborted) {
+          throw firstErr;
+        }
+        await api.blueprint.releaseGenerationRun(projectId, activeRunId).catch(() => {});
+        res = await callGenerateRange();
+      }
       const generated =
         typeof res?.data?.scenes_generated === "number"
           ? res.data.scenes_generated
@@ -1395,7 +1409,7 @@ export default function BlueprintModal({
               <span className="w-4 h-4 rounded-full bg-amber-500/20 text-amber-300 text-[10px] flex items-center justify-center font-bold">
                 1
               </span>
-              <span>Master Preset &amp; Matrix</span>
+              <span>Master Preset &amp; Matrix · Blueprint Catalog (read-only)</span>
             </button>
             <ChevronRight className="w-3.5 h-3.5 text-obsidian-muted" />
             <button

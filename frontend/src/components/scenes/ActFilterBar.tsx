@@ -5,6 +5,10 @@ import { Sparkles, Download } from "lucide-react";
 import { cn } from "@/lib/utils";
 import ObsidianDropdown from "@/components/ui/ObsidianDropdown";
 import { resolveActFilterAllDisplay, resolveActTabDisplay } from "@/lib/storyboardScale";
+import {
+  EXPORT_PIPELINE_VARIANTS,
+  type ExportPipelineVariant,
+} from "@/lib/exportPipeline";
 
 export type ActFilterType =
   | "ALL"
@@ -41,7 +45,7 @@ interface ActFilterBarProps {
   structureType?: string;
   onGenerateBlueprint: () => void;
   isGeneratingBlueprint: boolean;
-  onExportPackage: (format: "json" | "markdown" | "audio_ssml" | "subtitles_srt" | "subtitles_vtt") => void;
+  onExportJsonVariant: (variant: ExportPipelineVariant) => void;
 }
 
 export default function ActFilterBar({
@@ -56,7 +60,7 @@ export default function ActFilterBar({
   structureType,
   onGenerateBlueprint,
   isGeneratingBlueprint,
-  onExportPackage,
+  onExportJsonVariant,
 }: ActFilterBarProps) {
   // Display source: actual loaded scenes win; with none loaded, the
   // planned/confirmed scale drives wording+ranges; with neither, an
@@ -296,14 +300,16 @@ export default function ActFilterBar({
         })}
       </div>
 
-      {/* Action Buttons: Generate Blueprint & Export Package */}
-      <div className="flex items-center gap-2 shrink-0">
+      {/* Action Buttons: Blueprint directly above Export (vertical hierarchy).
+          The Export dropdown expands in-flow (ObsidianDropdown grid-rows), so
+          the 5 JSON variant options are never clipped by the container. */}
+      <div className="flex flex-col items-stretch gap-2 shrink-0 w-48">
         <button
           type="button"
           onClick={onGenerateBlueprint}
           disabled={isGeneratingBlueprint}
           className={cn(
-            "flex items-center gap-1.5 px-3 py-2 rounded-lg font-bold text-xs font-mono transition-all disabled:opacity-50",
+            "flex w-full items-center justify-center gap-1.5 px-3 py-2 rounded-lg font-bold text-xs font-mono transition-all disabled:opacity-50",
             totalScenes === 0
               ? "bg-amber-500 hover:bg-amber-600 text-canvas shadow-glow"
               : "bg-canvas hover:bg-elevated border border-amber-500/40 text-amber-400 hover:border-amber-500"
@@ -314,24 +320,19 @@ export default function ActFilterBar({
           <span>{totalScenes === 0 ? "Generate Blueprint" : "Blueprint Config"}</span>
         </button>
 
-        <div className="w-36">
-          <ObsidianDropdown
-            size="sm"
-            placeholder="Export..."
-            icon={<Download className="w-3.5 h-3.5 text-amber-500" />}
-            options={[
-              { value: "json", title: "Export JSON", description: "Hollywood JSON Bible & Scenes Package", badge: "JSON" },
-              { value: "markdown", title: "Export Script MD", description: "Industry-standard Screenplay Markdown", badge: "MD" },
-              { value: "audio_ssml", title: "Export TTS / SSML", description: "Stage S13-S15 Voice Delivery SSML", badge: "SSML" },
-              { value: "subtitles_srt", title: "Download .SRT", description: "SubRip Subtitles with J/L-Cut Timing", badge: "SRT" },
-              { value: "subtitles_vtt", title: "Download .VTT", description: "WebVTT Subtitles with Speaker Cues", badge: "VTT" },
-            ]}
-            value=""
-            onChange={(format) =>
-              onExportPackage(format as "json" | "markdown" | "audio_ssml" | "subtitles_srt" | "subtitles_vtt")
-            }
-          />
-        </div>
+        <ObsidianDropdown
+          size="sm"
+          placeholder="Export..."
+          icon={<Download className="w-3.5 h-3.5 text-amber-500" />}
+          options={EXPORT_PIPELINE_VARIANTS.map((variant) => ({
+            value: variant.value,
+            title: variant.title,
+            description: variant.description,
+            badge: variant.badge,
+          }))}
+          value=""
+          onChange={(variant) => onExportJsonVariant(variant as ExportPipelineVariant)}
+        />
       </div>
     </div>
   );

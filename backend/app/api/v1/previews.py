@@ -19,6 +19,7 @@ from backend.app.core.config import get_settings
 from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
 from backend.app.domain.transpiler import LivePromptTranspiler
+from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt, flow_job_provenance_fields
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, get_cached_socks5_health
@@ -454,13 +455,6 @@ async def generate_scene_preview(
             duration_seconds=primary_shot.duration_seconds if primary_shot else scene.duration_target,
         )
         prompt = transpile_res["positive_prompt"]
-        if (
-            cast_seed is not None
-            and not subjectless
-            and normalize_provider_id(effective_provider) == "google-flow"
-            and "--seed:" not in prompt
-        ):
-            prompt = f"{prompt}\n--seed: {cast_seed}"
         transpiled_negative = transpile_res.get("negative_prompt")
     else:
         transpiled_negative = LivePromptTranspiler.transpile(
@@ -496,6 +490,21 @@ async def generate_scene_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        flow_compiled = compile_flow_image_prompt(
+            raw_prompt=prompt or "",
+            negative_prompt=effective_negative,
+            scope_mode="single_block",
+            scene={"slugline": scene.slugline or "", "narrative_goal": scene.narrative_goal or ""},
+            shot={"shot_number": primary_shot.shot_number if primary_shot else None},
+            seed=effective_seed,
+            aspect_ratio=payload.aspect_ratio,
+            anchors=validated_refs,
+            project={"project_id": str(scene.project_id)},
+            scene_id=str(scene.id),
+            shot_id=str(primary_shot.id) if primary_shot else None,
+        )
+        prompt = flow_compiled["final_prompt"]
+    if normalize_provider_id(effective_provider) == "google-flow":
         await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
             await session.execute(
@@ -506,9 +515,14 @@ async def generate_scene_preview(
             id=uuid.uuid4(),
             project_id=scene.project_id,
             scene_id=scene.id,
+            prompt_shot_id=str(primary_shot.id) if primary_shot else None,
             shot_id=primary_shot.id if primary_shot else None,
             prompt=prompt,
-            aspect_ratio=payload.aspect_ratio or "16:9",
+            **flow_job_provenance_fields(
+                flow_compiled, project_id=str(scene.project_id), scene_id=str(scene.id),
+                shot_id=str(primary_shot.id) if primary_shot else None,
+            ),
+            aspect_ratio=flow_compiled["aspect_ratio"],
             reference_image_paths=validated_refs if validated_refs else None,
             status="queued",
             retry_count=0,
@@ -1134,13 +1148,6 @@ async def generate_shot_preview(
             duration_seconds=shot.duration_seconds,
         )
         prompt = transpile_res["positive_prompt"]
-        if (
-            cast_seed is not None
-            and not subjectless
-            and normalize_provider_id(effective_provider) == "google-flow"
-            and "--seed:" not in prompt
-        ):
-            prompt = f"{prompt}\n--seed: {cast_seed}"
         transpiled_negative = transpile_res.get("negative_prompt")
     else:
         transpiled_negative = LivePromptTranspiler.transpile(
@@ -1185,6 +1192,15 @@ async def generate_shot_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        flow_compiled = compile_flow_image_prompt(raw_prompt=prompt or "", negative_prompt=effective_negative,
+            scope_mode="single_block", scene={"slugline": slugline or "", "narrative_goal": narrative_goal or ""},
+            shot={"shot_number": shot.shot_number, "camera_code": shot.camera_code, "lens_code": shot.lens_code,
+                  "comp_code": shot.comp_code, "light_code": shot.light_code, "action_description": shot.action_description},
+            seed=effective_seed, aspect_ratio=payload.aspect_ratio, anchors=validated_refs,
+            project={"project_id": str(scene.project_id)} if scene else {}, scene_id=str(scene.id) if scene else None,
+            shot_id=str(shot.id))
+        prompt = flow_compiled["final_prompt"]
+    if normalize_provider_id(effective_provider) == "google-flow":
         await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
             await session.execute(
@@ -1196,8 +1212,13 @@ async def generate_shot_preview(
             project_id=scene.project_id if scene else None,
             scene_id=scene.id if scene else None,
             shot_id=shot.id,
+            prompt_shot_id=str(shot.id),
             prompt=prompt,
-            aspect_ratio=payload.aspect_ratio or "16:9",
+            **flow_job_provenance_fields(
+                flow_compiled, project_id=str(scene.project_id) if scene else None,
+                scene_id=str(scene.id) if scene else None, shot_id=str(shot.id),
+            ),
+            aspect_ratio=flow_compiled["aspect_ratio"],
             reference_image_paths=validated_refs if validated_refs else None,
             status="queued",
             retry_count=0,

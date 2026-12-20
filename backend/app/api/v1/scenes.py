@@ -67,11 +67,15 @@ from backend.app.domain.screenwriter import (
     resolve_dynamic_duration,
 )
 from backend.app.domain.storyline_template import (
+    PRESERVED_SCENE_EXTRA_KEYS,
     build_beat_sheet,
     build_slugline,
     build_storyline_template,
     characters_to_blue_screen,
     clamp_total_scenes,
+    dialogue_mode_for_name,
+    normalize_storyline_payload,
+    strict_non_verbal_lock_for_roster,
     validate_storyline,
 )
 from backend.app.domain.scale_feasibility import (
@@ -171,6 +175,14 @@ def _project_generation_lock(project_id: str):
 # (one UUID per Auto-Run) is claimed on the first batch and held until
 # release/expiry, so a second run's batch is rejected with 409 in the gap.
 GENERATION_RUN_TTL_SECONDS = 3600.0
+# A tab closed mid-Auto-Run never releases its claim, and the TTL alone
+# would reject every batch from a new tab for an hour. The claim refreshes
+# on every batch POST, so once a foreign claim has been idle past this
+# grace window AND no generation task is active for the project, the
+# claim is stale (owner gone) and may be taken over. A live Auto-Run
+# re-claims within seconds between batches and registers its task while a
+# batch executes, so both signals together keep the gap protected.
+GENERATION_RUN_STALE_TAKEOVER_SECONDS = 90.0
 _generation_runs: dict[str, dict[str, Any]] = {}
 
 
@@ -185,30 +197,47 @@ def _claim_generation_run(project_id: str, run_id: str | None) -> None:
             _generation_runs.pop(key, None)
             existing = None
         if existing is not None and existing.get("run_id") != run_id:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=(
-                    f"Generation run {existing.get('run_id')} is active for project {key}; "
-                    "a second Auto-Run may not interleave batches. Release the active run first."
-                ),
+            last_claim_at = float(
+                existing.get("updated_at") or existing.get("started_at") or now
             )
+            previous = _generation_registry.get(key)
+            previous_task = previous.get("task") if previous else None
+            previous_task_active = previous_task is not None and not previous_task.done()
+            if (
+                now - last_claim_at >= GENERATION_RUN_STALE_TAKEOVER_SECONDS
+                and not previous_task_active
+            ):
+                _generation_runs.pop(key, None)
+                existing = None
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=(
+                        f"Generation run {existing.get('run_id')} is active for project {key}; "
+                        "a second Auto-Run may not interleave batches. Release the active run first."
+                    ),
+                )
         if existing is None:
             _generation_runs[key] = {
                 "run_id": run_id,
                 "started_at": now,
+                "updated_at": now,
                 "expires_at": now + GENERATION_RUN_TTL_SECONDS,
             }
         else:
+            existing["updated_at"] = now
             existing["expires_at"] = now + GENERATION_RUN_TTL_SECONDS
 
 
-def _release_generation_run(project_id: str, run_id: str | None) -> None:
+def _release_generation_run(project_id: str, run_id: str | None) -> bool:
     if not run_id:
-        return
+        return False
     with _generation_registry_guard:
         entry = _generation_runs.get(str(project_id))
         if entry is not None and entry.get("run_id") == run_id:
             _generation_runs.pop(str(project_id), None)
+            return True
+    return False
 
 
 # --- Generation registry: explicit cancel + status (Agent 2) -----------------
@@ -607,6 +636,9 @@ def _engine_kwargs_from_llm_config(llm_config: LlmConfigOverride | None) -> dict
     if llm_config is None:
         return {}
     kwargs: dict[str, Any] = {}
+    provider_name = (llm_config.provider_name or "").strip()
+    if provider_name:
+        kwargs["provider_name"] = provider_name
     for field_name in ("base_url", "api_key", "model"):
         value = (getattr(llm_config, field_name, None) or "").strip()
         if value:
@@ -615,15 +647,17 @@ def _engine_kwargs_from_llm_config(llm_config: LlmConfigOverride | None) -> dict
 
 
 def _full_card_kwargs(llm_config: LlmConfigOverride | None) -> dict[str, Any]:
-    """Explicit complete generate-page card (base+key+model) -> engine kwargs.
+    """Forward an explicit generate-page card to the treatment writers.
 
-    The operator's page configuration is honoured as-is for treatment
-    and scene writers; partial cards keep the phase-routing guardrails
-    in _scene_engine_kwargs_from_llm_config. Off-router cards still
-    rotate to the configured 9Router combos on failure (see
-    PolyaScreenwriterEngine._call_llm fallback candidates).
+    Complete cards (base_url + api_key + model) pass through unchanged. A
+    card that names its model and endpoint is also honoured when the api_key
+    is blank/masked (browser only stored a masked placeholder): the endpoint
+    and model stay authoritative and the backend key is used. Cards without
+    an explicit model preserve historical phase/Settings routing.
     """
     kwargs = _engine_kwargs_from_llm_config(llm_config)
+    if kwargs.get("model") and (kwargs.get("base_url") or kwargs.get("api_key")):
+        return kwargs
     if {"base_url", "api_key", "model"} <= kwargs.keys():
         return kwargs
     return {}
@@ -641,79 +675,18 @@ def _scene_engine_kwargs_from_llm_config(
 ) -> dict[str, Any]:
     """Safe per-request overrides for scene/act/range/batch writers.
 
-    Scene-path generation must run on the configured 9Router
-    (effective base URL + a known/configured combo). An override whose
-    base_url points outside the configured router is dropped whole
-    (phase routing applies, same pattern as treatment); an unknown
-    model on the right base drops only the model. Valid overrides —
-    configured base and known model — pass through unchanged. The
-    api_key is never logged.
+    Explicit card values are caller-authoritative. Complete off-router cards
+    and custom local-router model identifiers pass through unchanged; empty
+    fields continue to use the backend phase/Settings defaults. Credentials
+    and model values are never included in resolver warning logs.
     """
     kwargs = _engine_kwargs_from_llm_config(llm_config)
     if not kwargs:
         return {}
     settings = get_settings()
-    if {"base_url", "api_key", "model"} <= kwargs.keys():
-        _configured_base = (settings.effective_llm_base_url or "").strip().rstrip("/")
-        _base_url = (kwargs.get("base_url") or "").strip().rstrip("/")
-        if _base_url and _base_url != _configured_base:
-            # Deliberate off-router card from the generate page: honoured
-            # as-is (the engine rotates to 9Router combos on failure).
-            # Local-router cards fall through to the sanitizers below.
-            return kwargs
-    configured_base = (settings.effective_llm_base_url or "").strip().rstrip("/")
-    base_url = (kwargs.get("base_url") or "").strip().rstrip("/")
-    if base_url and base_url != configured_base:
-        logger.warning(
-            "scene_llm_override_ignored base_url=%s configured_base=%s; using phase routing",
-            base_url,
-            configured_base,
-        )
-        return {}
-    model = (kwargs.get("model") or "").strip()
-    if model:
-        allowed = set(_KNOWN_ROUTER_MODELS)
-        for field_name in (
-            "screenwriter_model_treatment",
-            "screenwriter_model_act",
-            "screenwriter_model_scene",
-            "screenwriter_model_dialogue",
-            "screenwriter_model_continuity",
-            "screenwriter_model_judge",
-            "screenwriter_llm_model",
-            "llm_model",
-        ):
-            configured_model = str(getattr(settings, field_name, "") or "").strip()
-            if configured_model:
-                allowed.add(configured_model.lower())
-        if model.lower() not in allowed:
-            logger.warning(
-                "scene_llm_override_model_ignored model=%s; using phase routing", model
-            )
-            kwargs.pop("model", None)
-    # Stale browser-card override: the NineRouter preset persists
-    # model=muse in localStorage and the card wins over server phase
-    # routing for every phase. When the operator has rerouted the
-    # configured scene model away from muse (e.g. its upstream provider
-    # lost credentials), a leftover muse card override must not drag
-    # the request back to the dead provider — drop it and let phase
-    # routing apply. Restoring muse as configured scene model
-    # re-enables the override automatically.
-    _override_model = (kwargs.get("model") or "").strip()
-    _configured_scene_model = str(
-        getattr(settings, "screenwriter_model_scene", "") or ""
-    ).strip()
-    if (
-        _override_model
-        and _override_model.lower() == "muse"
-        and _configured_scene_model.lower() != "muse"
-    ):
-        logger.warning(
-            "scene_llm_override_model_ignored model=%s reason=stale_card_override "
-            "configured_scene_model=%s; using phase routing",
-            _override_model, _configured_scene_model,
-        )
-        kwargs.pop("model", None)
+    # Preserve every explicit card field, including custom model identifiers
+    # (e.g. Mixtral) and off-router endpoints. Do not silently sanitize back
+    # to phase routing; runtime attempts record any explicit fallback instead.
     return kwargs
 
 
@@ -916,13 +889,22 @@ class ScalePreflightRequest(BaseModel):
 
 
 class BlueprintImportStorylineRequest(BaseModel):
-    """Uploaded storyline import: {storyline: {...}} or template fields at top level."""
+    """Uploaded storyline import: {storyline: {...}} or template fields at top level.
+
+    The storyline may also be a downloaded Export JSON package
+    (``{data: {scenes: [...]}}``) or any legacy envelope — it is
+    unwrapped by ``normalize_storyline_payload`` before validation.
+    """
 
     model_config = {"extra": "allow"}
 
     storyline: Any = Field(
         default=None,
         description="Filled storyline template object; top-level template fields are also accepted",
+    )
+    auto_sync_roster: bool = Field(
+        default=False,
+        description="Add unknown characters_present names to the project cast on import",
     )
 
 
@@ -3318,11 +3300,11 @@ async def release_blueprint_generation_run(
     """
     await _resolve_project(project_id, session)
     run_id = (payload or {}).get("generation_run_id")
-    _release_generation_run(project_id, str(run_id) if run_id else None)
+    released = _release_generation_run(project_id, str(run_id) if run_id else None)
     # Close the run log session only if it belongs to this run.
     if run_id and genlog.snapshot(str(project_id)).get("run_id") == run_id:
         genlog.finish_session(str(project_id), "completed")
-    return {"data": {"project_id": str(project_id), "released": bool(run_id)}}
+    return {"data": {"project_id": str(project_id), "released": released}}
 
 
 @router.get("/projects/{project_id}/blueprint/generation/events")
@@ -3371,8 +3353,10 @@ async def check_llm_connection(
     current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """Probe the effective LLM endpoint (GET /models, chat-completions fallback).
+    """Probe the effective LLM endpoint with a real chat ping (model + key).
 
+    GET /models is used only as reachability context: it can answer 200
+    without any Authorization header, so it never proves the key or model.
     Diagnostics are always returned in the body with HTTP 200, even on
     upstream failure; the api_key is never logged or returned.
     """
@@ -3386,6 +3370,12 @@ async def check_llm_connection(
 
     def _result(ok: bool, message: str, probe: str | None = None, upstream_status: int | None = None) -> dict[str, Any]:
         return {
+            "probe_mode": "GET /models" if probe == "models" else ("POST /chat/completions ping" if probe == "chat_completions" else "not_run"),
+            "model_compatibility_verified": probe == "chat_completions" and ok,
+            "model_compatibility_note": (
+                "GET /models verifies endpoint reachability/auth only; it does not verify this model."
+                if probe == "models" and ok else None
+            ),
             "ok": ok,
             "status": "ok" if ok else "error",
             "latency_ms": int(round((time.monotonic() - started) * 1000)),
@@ -3406,11 +3396,11 @@ async def check_llm_connection(
         headers["Authorization"] = f"Bearer {api_key}"
     upstream_status: int | None = None
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(f"{base_url}/models", headers=headers)
-            upstream_status = resp.status_code
-            if resp.status_code == 200:
-                return _result(True, f"Connected to {provider_name} via GET /models.", probe="models", upstream_status=200)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            # Always verify with a real chat ping first. GET /models is often
+            # unauthenticated (9Router answers HTTP 200 without any key), so a
+            # green /models proves neither the key nor the model. The old
+            # /models-first order reported bogus keys as "connected".
             ping = await client.post(
                 f"{base_url}/chat/completions",
                 headers=headers,
@@ -3424,13 +3414,22 @@ async def check_llm_connection(
             if ping.status_code == 200:
                 return _result(
                     True,
-                    f"Connected to {provider_name} via POST /chat/completions ping (GET /models returned HTTP {resp.status_code}).",
+                    f"Connected to {provider_name} via POST /chat/completions ping (model={model}).",
                     probe="chat_completions",
                     upstream_status=200,
                 )
+            detail = (ping.text or "").strip()[:300]
+            try:
+                models_resp = await client.get(f"{base_url}/models", headers=headers)
+                models_note = (
+                    f" (GET /models returned HTTP {models_resp.status_code}, reachability only)"
+                )
+            except Exception:
+                models_note = ""
             return _result(
                 False,
-                f"LLM endpoint returned HTTP {ping.status_code} on chat ping (GET /models returned HTTP {resp.status_code}).",
+                f"LLM chat ping returned HTTP {ping.status_code} for model {model}"
+                f"{models_note}: {detail}",
                 probe="chat_completions",
                 upstream_status=ping.status_code,
             )
@@ -4158,6 +4157,11 @@ async def get_blueprint_storyline_template(
         act_bounds=bounds,
         characters=characters,
         plant_and_payoff_map=treatment.get("plant_and_payoff_map"),
+        master_blueprint=treatment.get("master_blueprint"),
+        director_sync=treatment.get("director_sync"),
+        anti_loop_markers=treatment.get("anti_loop_markers"),
+        strict_non_verbal_lock=treatment.get("strict_non_verbal_lock"),
+        render_pipeline_policy=treatment.get("render_pipeline_policy"),
     )
 
 
@@ -4180,11 +4184,26 @@ async def import_blueprint_storyline(
     elif raw_storyline is None:
         storyline = extras
     else:
-        _errors = ["storyline must be a JSON object."]
+        _errors = ["storyline must be a JSON object (inspected_paths=['$'], scene_count=0)."]
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail={"message": _errors[0], "errors": _errors, "warnings": []},
+            detail={
+                "code": "STORYLINE_IMPORT_INVALID",
+                "message": _errors[0],
+                "errors": _errors,
+                "warnings": [],
+                "inspected_paths": ["$"],
+                "unwrapped_from": None,
+                "scene_count": 0,
+            },
         )
+
+    # Unwrap legacy envelopes (Export JSON {data:{scenes}}, {storyline:{...}},
+    # project.scenes, acts[].scenes) and derive canonical scene fields
+    # BEFORE peeking bounds/validation, so preview and server agree.
+    _norm = normalize_storyline_payload(storyline)
+    if isinstance(_norm.get("storyline"), dict):
+        storyline = _norm["storyline"]
 
     chars_data, _, _ = await _load_cast_with_states(project.id, session)
     roster_names = [str(c.get("name") or "") for c in chars_data if str(c.get("name") or "").strip()]
@@ -4211,11 +4230,24 @@ async def import_blueprint_storyline(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail={
+                "code": "STORYLINE_IMPORT_INVALID",
                 "message": "; ".join(errors) if errors else "Invalid storyline.",
                 "errors": errors,
                 "warnings": warnings,
+                "inspected_paths": _norm.get("inspected_paths") or [],
+                "unwrapped_from": _norm.get("unwrapped_from"),
+                "scene_count": _norm.get("scene_count") or 0,
+                "detected_keys": _norm.get("detected_keys") or [],
+                "envelope_path": _norm.get("envelope_path"),
+                "raw_scene_type": _norm.get("raw_scene_type"),
             },
         )
+
+    # The handler-level unwrap is the outermost provenance; validate()
+    # re-normalizes the already-unwrapped payload and would report
+    # plain "scenes" for a downloaded Export JSON package.
+    if _norm.get("unwrapped_from"):
+        normalized["unwrapped_from"] = _norm["unwrapped_from"]
 
     total = int(normalized["total_scenes"])
     now = datetime.now(timezone.utc)
@@ -4280,10 +4312,34 @@ async def import_blueprint_storyline(
     treatment["beat_sheet_source"] = "json_import"
     if normalized.get("plant_and_payoff_map"):
         treatment["plant_and_payoff_map"] = normalized["plant_and_payoff_map"]
+    # Preserve canonical blocks verbatim when the file carries them, so
+    # export -> import -> re-export keeps director_sync, anti-loop
+    # markers, the strict non-verbal lock and the render policy intact.
+    # Blocks absent from the file keep any existing treatment values.
+    _preserved_present = normalized.get("preserved_present") or []
+    for _block_key in (
+        "master_blueprint",
+        "director_sync",
+        "anti_loop_markers",
+        "strict_non_verbal_lock",
+        "render_pipeline_policy",
+    ):
+        if _block_key in _preserved_present and normalized.get(_block_key) is not None:
+            treatment[_block_key] = normalized[_block_key]
+    if "characters" in _preserved_present and normalized.get("characters") is not None:
+        treatment["characters"] = normalized["characters"]
+        if normalized.get("character_roster"):
+            treatment["character_roster"] = list(normalized["character_roster"])
+    if not treatment.get("strict_non_verbal_lock"):
+        treatment["strict_non_verbal_lock"] = normalized.get(
+            "strict_non_verbal_lock"
+        ) or strict_non_verbal_lock_for_roster(roster_names)
     treatment["imported_storyline_meta"] = {
         "imported_at": now.isoformat(),
         "source": "json_upload",
         "scene_count": total,
+        "unknown_characters": list(normalized.get("unknown_characters") or []),
+        "unwrapped_from": normalized.get("unwrapped_from"),
     }
     settings["treatment"] = treatment
     project.settings = settings
@@ -4313,6 +4369,11 @@ async def import_blueprint_storyline(
             "plot_summary": scene["plot_summary"],
             "transition_out": scene["transition_out"],
         }
+        # Per-scene director extras (when the file carries them) persist
+        # into scene metadata so re-export can restore them verbatim.
+        for _extra_key in PRESERVED_SCENE_EXTRA_KEYS:
+            if _extra_key in scene:
+                import_metadata[_extra_key] = scene[_extra_key]
         existing_scene = by_scene_number.get(scene_number)
         if existing_scene is not None:
             # Update the placeholder in place; shots and status are preserved.
@@ -4337,12 +4398,48 @@ async def import_blueprint_storyline(
                 )
             )
 
+    roster_synced: list[str] = []
+    if getattr(payload, "auto_sync_roster", False):
+        for _name in normalized.get("unknown_characters") or []:
+            session.add(
+                CharacterModel(
+                    id=uuid.uuid4(),
+                    project_id=project.id,
+                    name=_name,
+                    role="SUPPORTING",
+                    base_prompt=(
+                        f"Character portrait of {_name}. isolated on a flat seamless "
+                        "Neutral Matte Light-Medium Studio Gray (#D4D4D4) studio "
+                        "background, even softbox lighting, zero environment props "
+                        "or color cast."
+                    ),
+                    narrative_summary="",
+                    voice_dna_profile="",
+                    sheet_metadata={
+                        "dialogue_mode": dialogue_mode_for_name(_name),
+                        "source": "storyline_import_auto_sync",
+                    },
+                    created_at=now,
+                )
+            )
+            roster_synced.append(_name)
+        if roster_synced:
+            warnings.append(
+                "Auto-synced unknown character(s) to the project cast: "
+                + ", ".join(roster_synced)
+                + "."
+            )
+
     await session.commit()
     return {
         "data": {
             "imported": True,
             "total_scenes": total,
             "characters_matched": list(normalized["characters_matched"]),
+            "unknown_characters": list(normalized.get("unknown_characters") or []),
+            "roster_synced": roster_synced,
+            "unwrapped_from": normalized.get("unwrapped_from"),
+            "inspected_paths": list(normalized.get("inspected_paths") or []),
             "warnings": warnings,
             "treatment_updated": True,
         }

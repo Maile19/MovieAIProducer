@@ -145,7 +145,7 @@ export default function LlmConfigCard({
           <span>AI Provider (LLM)</span>
         </span>
         <span className="text-[10px] text-obsidian-muted">
-          Saved locally · empty fields use backend .env defaults
+          LLM Connection Check · screenwriter only · Saved locally; empty fields use backend .env defaults
         </span>
       </div>
 

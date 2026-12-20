@@ -4,11 +4,18 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse
+import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from backend.app.api.deps import get_current_user, get_session
+from backend.app.infrastructure.database.models.project import ProjectModel
+from backend.app.infrastructure.database.models.auth import UserModel
 from pydantic import BaseModel, Field
 import structlog
 
@@ -411,7 +418,7 @@ class TestKeyPayload(BaseModel):
 
 
 class UniversalGeneratePayload(BaseModel):
-    prompt: str
+    prompt: str = ""
     negative_prompt: Optional[str] = None
     aspect_ratio: str = "16:9"
     width: Optional[int] = None
@@ -420,6 +427,12 @@ class UniversalGeneratePayload(BaseModel):
     reference_image_paths: Optional[List[str]] = None
     provider_id_override: Optional[str] = None
     model_id_override: Optional[str] = None
+    project_id: Optional[str] = None
+    scene_id: Optional[str] = None
+    shot_id: Optional[str] = None
+    scope_mode: Literal["scene_scope", "shot_scope", "single_block", "time_coded"] = "scene_scope"
+    timecode_window: Optional[Dict[str, Any]] = None
+    trace_id: Optional[str] = None
 
 
 @router.put("/{project_id}/render-provider", status_code=status.HTTP_200_OK)
@@ -633,8 +646,66 @@ async def test_render_provider_key(project_id: str, payload: TestKeyPayload):
 
 
 @router.post("/{project_id}/render-provider/generate", status_code=status.HTTP_200_OK)
-async def generate_universal_render(project_id: str, payload: UniversalGeneratePayload):
+async def generate_universal_render(
+    project_id: str,
+    payload: UniversalGeneratePayload,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
     """Execute image generation using the project's persistent global render provider settings."""
+    try:
+        project_uuid = uuid.UUID(project_id)
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=422, detail="Invalid project_id")
+    project_result = await session.execute(select(ProjectModel).where(ProjectModel.id == project_uuid))
+    project = project_result.scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.owner_id and str(project.owner_id) != str(current_user.id):
+        raise HTTPException(status_code=403, detail="Project access denied")
+    if payload.project_id and payload.project_id != project_id:
+        raise HTTPException(status_code=422, detail="Payload project_id must match URL project_id")
+    scene = None
+    ShotModel = None
+    if payload.scene_id:
+        from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
+        try:
+            scene_uuid = uuid.UUID(payload.scene_id)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=422, detail="Invalid scene_id")
+        scene_result = await session.execute(select(SceneModel).where(
+            SceneModel.id == scene_uuid, SceneModel.project_id == project_uuid
+        ))
+        scene = scene_result.scalar_one_or_none()
+        if scene is None:
+            raise HTTPException(status_code=404, detail="Scene not found in project")
+        if payload.shot_id:
+            try:
+                shot_uuid = uuid.UUID(payload.shot_id)
+            except (ValueError, TypeError):
+                raise HTTPException(status_code=422, detail="Invalid shot_id")
+            shot_result = await session.execute(select(ShotModel).where(
+                ShotModel.id == shot_uuid, ShotModel.scene_id == scene_uuid
+            ))
+            if shot_result.scalar_one_or_none() is None:
+                raise HTTPException(status_code=404, detail="Shot not found in scene")
+    elif payload.shot_id:
+        raise HTTPException(status_code=422, detail="shot_id requires scene_id")
+    elif payload.scope_mode in ("scene_scope", "shot_scope", "time_coded"):
+        raise HTTPException(status_code=422, detail="This scope_mode requires scene_id")
+    if payload.trace_id:
+        try:
+            uuid.UUID(payload.trace_id)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="trace_id must be a UUID")
+    if payload.scope_mode in ("scene_scope", "shot_scope", "time_coded"):
+        if not payload.scene_id:
+            raise HTTPException(status_code=422, detail="scene_id required for scoped generation")
+        if payload.shot_id is None and payload.scope_mode == "shot_scope":
+            raise HTTPException(status_code=422, detail="shot_id required for shot_scope")
+        if not payload.prompt.strip() and payload.scope_mode == "single_block":
+            raise HTTPException(status_code=422, detail="prompt required")
+
     conn = get_db()
     row = conn.execute(
         "SELECT * FROM project_render_settings WHERE project_id = ?",
@@ -666,11 +737,42 @@ async def generate_universal_render(project_id: str, payload: UniversalGenerateP
             pass
 
     adapter = UniversalImageAdapter()
+    # No scene_id keeps legacy unscoped prompt behavior. If scope is explicit,
+    # use the validated authoritative records (resolution fails closed).
+    resolved_prompt = payload.prompt
+    resolved_negative = payload.negative_prompt
+    effective_trace_id = payload.trace_id or str(uuid.uuid4())
+    if payload.scene_id:
+        from backend.app.services.scoped_prompt_resolver import resolve_scoped_image_prompt
+        shot = None
+        if payload.shot_id:
+            shot = (await session.execute(select(ShotModel).where(
+                ShotModel.id == uuid.UUID(payload.shot_id), ShotModel.scene_id == uuid.UUID(payload.scene_id)
+            ))).scalar_one()
+        resolved = resolve_scoped_image_prompt(
+            project_id=str(project_uuid), scene_id=payload.scene_id, shot_id=payload.shot_id,
+            scope_mode=payload.scope_mode, raw_prompt=payload.prompt,
+            negative_prompt=payload.negative_prompt, timecode_window=payload.timecode_window,
+            scene_record={"slugline": scene.slugline, "narrative_goal": scene.narrative_goal,
+                          "scene_metadata": scene.scene_metadata or {}, "duration_target": scene.duration_target},
+            shot_record=({"shot_number": shot.shot_number, "camera_code": shot.camera_code,
+                          "lens_code": shot.lens_code, "comp_code": shot.comp_code,
+                          "light_code": shot.light_code, "act_code": shot.act_code,
+                          "speed_code": shot.speed_code,
+                          "action_description": getattr(shot, "action_description", "")} if shot else None),
+        )
+        resolved_prompt = resolved["prompt"]
+        resolved_negative = resolved["negative_prompt"]
+        effective_trace_id = resolved["trace_id"]
+    logger.info("executing_universal_render_with_scope", trace_id=effective_trace_id,
+                project_id=project_id, scene_id=payload.scene_id, shot_id=payload.shot_id,
+                scope_mode=payload.scope_mode, prompt_length=len(resolved_prompt))
+
     req = UniversalImageRequest(
         provider_id=provider_id,
         model_id=model_id,
-        prompt=payload.prompt,
-        negative_prompt=payload.negative_prompt,
+        prompt=resolved_prompt,
+        negative_prompt=resolved_negative,
         aspect_ratio=payload.aspect_ratio,
         width=payload.width,
         height=payload.height,

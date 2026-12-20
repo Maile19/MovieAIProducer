@@ -484,7 +484,7 @@ export default function AIRenderProviderCard({
           )}
         </div>
 
-        {/* API Key Input + Ping Button */}
+        {/* Render Provider Check Key — image generation only; distinct from LLM Connection Check. */}
         {activeProvider.requiresApiKey && (
           <div>
             <div className="mb-1 flex items-center justify-between">

@@ -6,7 +6,8 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.api.deps import get_session
+from backend.app.api.deps import get_current_user, get_session
+from backend.app.infrastructure.database.models.auth import ProjectMemberModel, UserModel
 from backend.app.domain.catalog import STYLE_CATALOG
 from backend.app.domain.isolated_training_catalog import (
     effective_project_rag_style,
@@ -19,11 +20,77 @@ from backend.app.domain.time_segments import (
     normalize_time_segments,
 )
 from backend.app.domain.transpiler import LivePromptTranspiler
+from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
 from backend.app.infrastructure.database.models.project import MasterProductionBibleModel, ProjectModel
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
 
 router = APIRouter(tags=["Prompt Transpiler"])
+
+
+class FlowDryRunRequest(BaseModel):
+    raw_prompt: str
+    negative_prompt: str | None = None
+    scope_mode: str = "single_block"
+    aspect_ratio: str | None = None
+    anchors: list[Any] = Field(default_factory=list)
+    scene: dict[str, Any] = Field(default_factory=dict)
+    shot: dict[str, Any] = Field(default_factory=dict)
+    project: dict[str, Any] = Field(default_factory=dict)
+    scene_id: str | None = None
+    shot_id: str | None = None
+
+
+@router.post("/flow/dry-run", status_code=status.HTTP_200_OK)
+async def flow_dry_run(
+    payload: FlowDryRunRequest,
+    session: AsyncSession = Depends(get_session),
+    current_user: UserModel = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return authoritative deterministic Flow normalization for an authorized project."""
+    project_id = _safe_uuid(payload.project.get("project_id") if isinstance(payload.project, dict) else None)
+    if project_id is None:
+        raise HTTPException(status_code=422, detail="project.project_id is required")
+    project = (await session.execute(select(ProjectModel).where(ProjectModel.id == project_id))).scalar_one_or_none()
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if project.owner_id != current_user.id and current_user.role != "SUPERADMIN":
+        member = (await session.execute(select(ProjectMemberModel).where(
+            ProjectMemberModel.project_id == project_id, ProjectMemberModel.user_id == current_user.id
+        ))).scalar_one_or_none()
+        if member is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+    scene_id = _safe_uuid(payload.scene_id)
+    shot_id = _safe_uuid(payload.shot_id)
+    scene_data: dict[str, Any] = {}
+    shot_data: dict[str, Any] = {}
+    if payload.scope_mode in ("scene_scope", "shot_scope", "time_coded") and scene_id is None:
+        raise HTTPException(status_code=422, detail="scene_id is required for scoped dry-run")
+    if scene_id:
+        scene = (await session.execute(select(SceneModel).where(SceneModel.id == scene_id))).scalar_one_or_none()
+        if scene is None or scene.project_id != project_id:
+            raise HTTPException(status_code=422, detail="scene_id does not belong to project")
+        scene_data = {"slugline": scene.slugline, "narrative_goal": scene.narrative_goal,
+                      "scene_metadata": scene.scene_metadata or {}, "duration_target": scene.duration_target,
+                      "project_id": str(scene.project_id)}
+    if payload.scope_mode == "shot_scope" and shot_id is None:
+        raise HTTPException(status_code=422, detail="shot_id is required for shot_scope dry-run")
+    if shot_id:
+        shot = (await session.execute(select(ShotModel).where(ShotModel.id == shot_id))).scalar_one_or_none()
+        if shot is None or not scene_id or shot.scene_id != scene_id:
+            raise HTTPException(status_code=422, detail="shot_id does not belong to scene")
+        shot_data = {"shot_number": shot.shot_number, "camera_code": shot.camera_code,
+                     "lens_code": shot.lens_code, "comp_code": shot.comp_code,
+                     "light_code": shot.light_code, "action_description": shot.action_description}
+    if payload.scope_mode in ("scene_scope", "shot_scope", "time_coded"):
+        # Never treat caller-provided dictionaries as authoritative Scene/Shot records.
+        return compile_flow_image_prompt(**{
+            **payload.model_dump(), "scene": scene_data, "shot": shot_data,
+            "project": {"project_id": str(project_id)},
+            "scene_id": str(scene_id) if scene_id else None,
+            "shot_id": str(shot_id) if shot_id else None,
+        })
+    return compile_flow_image_prompt(**payload.model_dump())
 
 
 class TranspileRequest(BaseModel):
