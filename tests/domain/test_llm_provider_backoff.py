@@ -510,3 +510,111 @@ def test_all_transport_errors_raise_runtimeerror_not_nameerror(monkeypatch):
     # geminis rotates after one timeout; muse (last candidate) keeps its
     # second attempt before the final raise.
     assert _FakeClient.calls == ["geminis", "muse", "muse"]
+
+
+def _explicit_engine(monkeypatch, fallbacks="muse"):
+    """On-router explicit card: caller-chosen model + key, same base URL."""
+    engine = _engine(monkeypatch)
+    engine.model = "Mixtral"
+    engine._explicit_model_override = True
+    engine._explicit_route = True
+    engine._explicit_card_credentials = True
+    engine._explicit_offrouter = False
+    engine.model_fallbacks = fallbacks
+    engine._respect_provider_pacing = lambda *args: asyncio.sleep(0)
+    return engine
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+def test_explicit_route_does_not_rotate_on_client_errors(monkeypatch, status):
+    engine = _explicit_engine(monkeypatch)
+    _FakeClient.queue = [_FakeResp(status, '{"error":{"message":"nope"}}'), _FakeResp(200)]
+
+    with pytest.raises(RuntimeError, match=rf"HTTP {status}.*model=Mixtral"):
+        asyncio.run(engine._call_llm(MSG, phase="treatment"))
+
+    # Exactly one outbound call: the error surfaces, no silent rotation.
+    assert _FakeClient.calls == ["Mixtral"]
+    assert engine.last_call_provenance["fallback_used"] is False
+    assert engine.last_call_provenance["attempts"] == 1
+
+
+@pytest.mark.parametrize("status", [429, 500, 502, 503, 504])
+def test_explicit_route_rotates_on_transient_http(monkeypatch, status):
+    engine = _explicit_engine(monkeypatch)
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [_FakeResp(status, "transient"), _FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="treatment"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.calls == ["Mixtral", "muse"]
+    assert engine.last_call_provenance["fallback_used"] is True
+    assert engine.last_call_provenance["fallback_from"] == "Mixtral"
+    assert engine.last_call_provenance["candidates_tried"] == ["Mixtral", "muse"]
+
+
+def test_explicit_route_rotates_on_transport_timeout(monkeypatch):
+    engine = _explicit_engine(monkeypatch)
+    req = sw.httpx.Request("POST", "http://llm.test/v1/chat/completions")
+    _FakeClient.errors = [sw.httpx.ReadTimeout("t1", request=req)]
+    _FakeClient.queue = [_FakeResp(200)]
+
+    result = asyncio.run(engine._call_llm(MSG, phase="treatment"))
+
+    assert result == {"ok": True}
+    assert _FakeClient.calls == ["Mixtral", "muse"]
+    assert engine.last_call_provenance["fallback_used"] is True
+
+
+def test_treatment_timeout_cap_reaches_600_not_clamped_180(monkeypatch):
+    # P0-1 regression: default engine timeout is 180s, but the finite
+    # treatment phase cap (600s) must be the per-attempt timeout.
+    engine = _explicit_engine(monkeypatch, fallbacks="")
+    engine.timeout = 180.0
+    engine._explicit_timeout = False
+    _FakeClient.queue = [_FakeResp(200), _FakeResp(200), _FakeResp(200)]
+
+    async def main():
+        await engine._call_llm(MSG, phase="treatment")
+        await engine._call_llm(MSG, phase="beat_sheet")
+        await engine._call_llm(MSG, phase="scene")
+
+    asyncio.run(main())
+
+    # Buffered phases pass a plain float; the streaming scene phase wraps
+    # it in httpx.Timeout(timeout_s, connect=10) — normalize via .read.
+    got = [t.read if hasattr(t, "read") else t for t in _FakeClient.timeouts]
+    assert got == [600.0, 240.0, 300.0]
+
+
+def test_explicit_constructor_timeout_overrides_phase_cap(monkeypatch):
+    engine = _explicit_engine(monkeypatch, fallbacks="")
+    engine.timeout = 42.0
+    engine._explicit_timeout = True
+    _FakeClient.queue = [_FakeResp(200)]
+
+    asyncio.run(engine._call_llm(MSG, phase="treatment"))
+
+    assert _FakeClient.timeouts == [42.0]
+
+
+def test_explicit_route_total_transient_failure_stays_strict_no_mock(monkeypatch):
+    engine = _explicit_engine(monkeypatch, fallbacks="muse")
+    sleeps: list[float] = []
+    _recording_sleep(engine, sleeps)
+    _FakeClient.queue = [
+        _FakeResp(502, "bad gateway"),
+        _FakeResp(502, "bad gateway"),
+        _FakeResp(502, "bad gateway"),
+        _FakeResp(502, "bad gateway"),
+    ]
+
+    with pytest.raises(RuntimeError, match=r"HTTP 502.*model=muse"):
+        asyncio.run(engine._call_llm(MSG, phase="treatment"))
+
+    # Real attempts on both combos, then a hard failure — no fabricated
+    # payload is ever returned under strict no-mock mode.
+    assert _FakeClient.calls == ["Mixtral", "muse", "muse"]
+    assert len(_FakeClient.queue) == 1  # unused tail never consumed as data

@@ -2207,9 +2207,9 @@ class PolyaScreenwriterEngine:
         _override_model = (model or "").strip()
         self.provider_name = (provider_name or "").strip() or "default"
         # Explicit card/request routing (model and/or provider chosen by the
-        # caller): retries must stay on this route instead of rotating to
-        # SCREENWRITER_MODEL_FALLBACKS combos (e.g. open1).
-        self._explicit_route = bool(_override_model) or bool((provider_name or "").strip())
+        # caller): client/auth errors stay on this route (see _call_llm);
+        # only transient failures may rotate to fallbacks.
+        self._explicit_route = bool(_override_model) or bool((api_key or "").strip()) or bool((provider_name or "").strip())
         self.model = _override_model or getattr(settings, "screenwriter_llm_model", None) or settings.llm_model
         # An explicit per-request model overrides phase routing for this
         # request (see _phase_model); provenance still records the phase.
@@ -2234,13 +2234,17 @@ class PolyaScreenwriterEngine:
         env_timeout = os.environ.get("LLM_TIMEOUT_SECONDS")
         if timeout is not None:
             self.timeout = timeout
+            self._explicit_timeout = True
         elif env_timeout:
             try:
                 self.timeout = float(env_timeout)
+                self._explicit_timeout = True
             except ValueError:
                 self.timeout = getattr(settings, "llm_timeout_seconds", 120.0)
+                self._explicit_timeout = False
         else:
             self.timeout = getattr(settings, "llm_timeout_seconds", 120.0)
+            self._explicit_timeout = False
         # Batch deadline + cooperative cancellation (Agent 2): explicit
         # arg wins, then LLM_BATCH_TIMEOUT_SECONDS, then settings.
         if batch_timeout is not None:
@@ -2977,12 +2981,20 @@ class PolyaScreenwriterEngine:
             deadline = self._batch_deadline(batch_timeout)
 
         candidates = self._fallback_candidates(routed_model)
-        # A card-routed request (explicit api_key, model and/or provider_name)
-        # is authoritative. Never rotate it onto another combo from
-        # SCREENWRITER_MODEL_FALLBACKS (e.g. open1) behind the operator's
-        # back: surface the requested model's own error instead.
-        if self._explicit_card_credentials or getattr(self, "_explicit_route", False):
-            candidates = [routed_model]
+        # Explicit card routing is authoritative for client/auth errors:
+        # a 400/401/403/404 must surface immediately (below) instead of
+        # being masked by rotation. Transient failures (429/5xx/timeout/
+        # transport) may still rotate across SCREENWRITER_MODEL_FALLBACKS
+        # with real LLM inference only — never mock data. Off-router
+        # cards (card endpoint differs from the configured 9Router base)
+        # keep their designed rotation onto the configured combos.
+        _explicit_card = bool(
+            getattr(self, "_explicit_card_credentials", False)
+            or getattr(self, "_explicit_route", False)
+        )
+        _explicit_route = _explicit_card and not bool(
+            getattr(self, "_explicit_offrouter", False)
+        )
         attempts_per_candidate = 2
         active_model = candidates[0]
         raw_content = ""
@@ -3020,11 +3032,19 @@ class PolyaScreenwriterEngine:
                 self.last_call_provenance["attempts"] = int(
                     self.last_call_provenance.get("attempts") or 0
                 ) + 1
-                # Per-attempt HTTP timeout, capped by phase and batch remainder.
-                request_timeout = float(self.timeout)
+                # Per-attempt HTTP timeout precedence (P0-1):
+                # 1) explicit constructor/LLM_TIMEOUT_SECONDS override,
+                # 2) finite phase cap (treatment 600s, scene/act 300s, ...),
+                # 3) llm_timeout_seconds default — always bounded by the
+                # remaining batch deadline. Previously min(180, cap, ...)
+                # silently clamped treatment to 180s and 600s never applied.
                 _phase_cap = _phase_attempt_timeout_cap(phase)
-                if _phase_cap != float("inf"):
-                    request_timeout = min(request_timeout, _phase_cap)
+                if getattr(self, "_explicit_timeout", False):
+                    request_timeout = float(self.timeout)
+                elif _phase_cap != float("inf"):
+                    request_timeout = float(_phase_cap)
+                else:
+                    request_timeout = float(self.timeout)
                 if deadline is not None:
                     request_timeout = min(request_timeout, max(0.001, deadline - time.monotonic()))
                 try:
@@ -3198,22 +3218,33 @@ class PolyaScreenwriterEngine:
                         break
                     # 400/401/403/404 etc: this combo/API is unusable for
                     # this payload (dead member, no credentials, strict
-                    # schema rejection) — rotate to the next combo.
+                    # schema rejection). Non-explicit and off-router routes
+                    # rotate to the next combo; an explicit on-router card
+                    # must abort here so the operator/auth error is never
+                    # masked by rotation.
                     last_http_error = (resp.status_code, active_model, resp.text[:300])
-                    _has_next = candidate_idx < len(candidates) - 1
+                    _has_next = candidate_idx < len(candidates) - 1 and not _explicit_route
                     logger.warning(
                         "Polya AI LLM HTTP %s phase=%s model=%s; %s.",
                         resp.status_code, phase, active_model,
                         "rotating to next fallback combo" if _has_next
+                        else "explicit route locked (client/auth error), aborting"
+                        if _explicit_route
                         else "no fallback configured for this explicit route, aborting",
                     )
                     _record_model_failure(
                         phase, active_model, f"http_{resp.status_code}",
                         resp.text[:200],
                         f"fallback:{candidates[candidate_idx + 1]}"
-                        if candidate_idx < len(candidates) - 1
+                        if _has_next
                         else "abort",
                     )
+                    if _explicit_route:
+                        # Surface the requested model's own error now:
+                        # exactly one outbound call happened for this card.
+                        raise RuntimeError(
+                            f"Polya AI LLM returned HTTP {resp.status_code} (phase={phase}, model={active_model}): {resp.text[:300]}"
+                        )
                     break
 
                 try:

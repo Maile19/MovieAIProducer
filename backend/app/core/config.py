@@ -145,47 +145,57 @@ class Settings(BaseSettings):
     llm_model: str = "geminis"
     screenwriter_llm_model: str = "gemini/gemini-3.5-flash-lite"
     # Phase-specific screenwriter routing (recovery Phase 5, 2026-12-16).
-    # Defaults are the channels VERIFIED working through 9Router on
-    # 2026-12-16 with the dedicated LLM_API_KEY: `muse` (Muse Ember combo)
-    # for creative phases, `oc/deepseek-v4.1-flash-free` (independent
-    # family) for continuity checking and judging. The gc/gemini-3.1-pro
-    # channels were preferred initially but returned 403 quota resets /
-    # timeouts in live probes, and ds/* paid channels returned 402
-    # insufficient balance; restore them via env once their quotas allow:
-    # SCREENWRITER_MODEL_TREATMENT / _ACT / _SCENE / _DIALOGUE /
-    # _CONTINUITY / _JUDGE. No silent downgrade: failures raise with the
-    # requested phase+model recorded in the error and provenance log.
+    # Defaults are channels VERIFIED working through 9Router on
+    # 2026-12-20 live probes with the dedicated LLM_API_KEY: `geminis`
+    # and `gemini/gemini-3.5-flash-lite` returned HTTP 200; the `muse`
+    # combo currently 404s ("No active credentials for provider: codex",
+    # all codex connections inactive) and MovieAI/open1 404 the same way
+    # (no active openai credentials), while oc/deepseek free models hit
+    # the OpenCode free-usage 429. Restore act/scene `muse` and continuity
+    # via env once those credentials/quotas allow (SCREENWRITER_MODEL_*):
+    # No silent downgrade for a caller-chosen model: failures raise with
+    # the requested phase+model recorded in the error and provenance log.
     # Treatment runs on geminis: the single treatment+50-beats response
     # times out on muse even at 600s (measured twice); geminis completes
-    # it in seconds. Act/scene chunks stay on muse (verified per-chunk).
+    # it. NOTE (P0-1): the 600s treatment cap is now effective — see
+    # _PHASE_ATTEMPT_TIMEOUT_CAPS precedence in screenwriter.py. Act/scene
+    # default to gemini-3.5-flash-lite until the muse combo credentials
+    # are active again (explicit llm_config.model still wins per request).
     screenwriter_model_treatment: str = "geminis"
     # Per-act beat-sheet fill routing (2026-12-17 audit): empty means
     # inherit treatment routing (preserves pre-existing behavior);
     # set SCREENWRITER_MODEL_BEAT_SHEET=muse to route the structured
     # per-act fill calls to the stronger schema-following combo.
     screenwriter_model_beat_sheet: str = ""
-    screenwriter_model_act: str = "muse"
-    screenwriter_model_scene: str = "muse"
-    screenwriter_model_dialogue: str = "muse"
+    screenwriter_model_act: str = "gemini/gemini-3.5-flash-lite"
+    screenwriter_model_scene: str = "gemini/gemini-3.5-flash-lite"
+    screenwriter_model_dialogue: str = "gemini/gemini-3.5-flash-lite"
     # Client-side fallback chain across 9Router combos: when the routed
     # combo/API fails (429 exhausted, 401/403/404 dead member, transport
     # timeout), _call_llm rotates to the next combo here instead of
     # aborting the batch. Env: SCREENWRITER_MODEL_FALLBACKS (comma list).
-    screenwriter_model_fallbacks: str = "muse,MovieAI,open1"
-    screenwriter_model_continuity: str = "oc/deepseek-v4.1-flash-free"
-    screenwriter_model_judge: str = "oc/deepseek-v4.1-flash-free"
+    # P0-3 (2026-12-20 live probes): the previous "muse,MovieAI,open1"
+    # chain is entirely dead right now (404 no active credentials), so
+    # fallbacks point at verified-200 channels only. Keep `geminis` as
+    # the universal backstop. Explicit-card routes rotate here ONLY on
+    # transient errors (429/5xx/timeout/transport), never on 4xx client.
+    screenwriter_model_fallbacks: str = "geminis,gemini/gemini-3.5-flash-lite"
+    screenwriter_model_continuity: str = "gemini/gemini-3.5-flash-lite"
+    screenwriter_model_judge: str = "gemini/gemini-3.5-flash-lite"
     # Director shot planning (PolyaDirectorBlueprintEngine) runs on the
     # verified Gemini combo (`geminis`, same channel as treatment) for
     # planning depth; retrieval speed comes from the trainer embedding path.
     # Env: SCREENWRITER_MODEL_DIRECTOR.
     screenwriter_model_director: str = "geminis"
-    # Character/cast generation (Polya Bible endpoints) runs on the "open1"
-    # NineRouter combo by default: the "geminis" pool repeatedly timed out
-    # (90s) on cast prompts (see logs/llm-model-failures.log), while open1
-    # free-pool members answer in seconds. A per-request llm_config.model
-    # from the 50-Scene provider card still wins when set.
+    # Character/cast generation (Polya Bible endpoints) runs on the
+    # verified `geminis` combo by default. The product rule forbids
+    # flash-lite for character naming (see _phase_model guard), so the
+    # 2026-12-20 live probe (flash-lite HTTP 200) does NOT make it the
+    # cast channel; the previous `open1` default 404s with no active
+    # openai credentials. A per-request llm_config.model from the
+    # 50-Scene provider card still wins when set.
     # Env: SCREENWRITER_MODEL_CHARACTER_CAST.
-    screenwriter_model_character_cast: str = "open1"
+    screenwriter_model_character_cast: str = "geminis"
     llm_timeout_seconds: float = 180.0
     # Measured batch deadline (Agent 2): bounds one whole scene generation
     # (generate-range / generate-act: every chunk, transport retry and
