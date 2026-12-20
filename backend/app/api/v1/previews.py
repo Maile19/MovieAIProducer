@@ -504,6 +504,8 @@ async def generate_scene_preview(
             shot_id=str(primary_shot.id) if primary_shot else None,
         )
         prompt = flow_compiled["final_prompt"]
+        if effective_seed is not None and "--seed:" not in prompt:
+            prompt = f"{prompt}\n--seed: {effective_seed}"
     if normalize_provider_id(effective_provider) == "google-flow":
         await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
@@ -515,7 +517,6 @@ async def generate_scene_preview(
             id=uuid.uuid4(),
             project_id=scene.project_id,
             scene_id=scene.id,
-            prompt_shot_id=str(primary_shot.id) if primary_shot else None,
             shot_id=primary_shot.id if primary_shot else None,
             prompt=prompt,
             **flow_job_provenance_fields(
@@ -1195,11 +1196,13 @@ async def generate_shot_preview(
         flow_compiled = compile_flow_image_prompt(raw_prompt=prompt or "", negative_prompt=effective_negative,
             scope_mode="single_block", scene={"slugline": slugline or "", "narrative_goal": narrative_goal or ""},
             shot={"shot_number": shot.shot_number, "camera_code": shot.camera_code, "lens_code": shot.lens_code,
-                  "comp_code": shot.comp_code, "light_code": shot.light_code, "action_description": shot.action_description},
+                  "comp_code": shot.comp_code, "light_code": shot.light_code, "action_description": shot.dialogue},
             seed=effective_seed, aspect_ratio=payload.aspect_ratio, anchors=validated_refs,
             project={"project_id": str(scene.project_id)} if scene else {}, scene_id=str(scene.id) if scene else None,
             shot_id=str(shot.id))
         prompt = flow_compiled["final_prompt"]
+        if effective_seed is not None and "--seed:" not in prompt:
+            prompt = f"{prompt}\n--seed: {effective_seed}"
     if normalize_provider_id(effective_provider) == "google-flow":
         await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
@@ -1212,7 +1215,6 @@ async def generate_shot_preview(
             project_id=scene.project_id if scene else None,
             scene_id=scene.id if scene else None,
             shot_id=shot.id,
-            prompt_shot_id=str(shot.id),
             prompt=prompt,
             **flow_job_provenance_fields(
                 flow_compiled, project_id=str(scene.project_id) if scene else None,

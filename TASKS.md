@@ -125,9 +125,10 @@ _Verification_
 - Totals: 438 collected tests, 0 failures, 0 regressions (baseline before this batch: 394).
 - `ruff` is not installed in this environment (`.venv/bin/ruff` absent), so lint/format could not be re-run locally.
 
-- [ ] **TASK-012: 50-Scene Structural Breakdown Engine**
+- [x] **TASK-012: 50-Scene Structural Breakdown Engine**
   - _Scope:_ Decompose screenplay into exactly 50 scenes, each strictly calibrated to 5.0-second durations.
-  - _Verification:_ `uv run pytest tests/application/test_scene_breakdown.py`
+  - _Implementation:_ `backend/app/application/story/scene_breakdown.py` — `build_scene_breakdown` (pure), `SceneBreakdownService` (persists to project settings bag via transactor with rollback on failure), `BreakdownScene`/`BreakdownAct`/`SceneBreakdown` value objects. Canonical 50 scenes, 4 acts aligned to TASK-011's story arc, key turns pinned at 06/12/25/35/38/45/50, dynamic `< 10s` per-scene durations in `[6.0, 9.5]` mirroring Screenwriter v6.1, explicit durations preserved verbatim with `>= 10s` clamped to 9.0s + `scene_duration_clamped` flag, slugline normalization, contiguous timecode chain, `to_dict`/`from_dict` + `validate()` invariants, serialization round-trip lossless.
+  - _Verification:_ `uv run pytest tests/application/test_scene_breakdown.py` → `34 passed`; full suite `1184 passed`, 0 failures.
 - [x] **TASK-013: Dialogue Calibration & Audio Transition Planner**
   - _Scope:_ Implement word-per-minute pacing validator (max 14 words per 5s cut) and plan J/L audio cut bridges.
   - _Implementation:_ `backend/app/application/story/audio_timing.py` — pure application planner mirroring TASK-012's shape: `validate_dialogue_pacing` (canonical screenwriter v6.1 band `wps_min=1.8` / `wps_max=2.8`, `max_words_by_duration` 14 words per 5s cut; statuses `ok` / `over_limit` / `sparse` / `silent`), `derive_dialogue_window` (scene-local spoken sub-window; out-of-bounds rejected with `AUDIO_TIMING_DIALOGUE_WINDOW_OUT_OF_BOUNDS`), `plan_audio_bridges` (canonical primary `J_CUT` lead -1.2s + secondary `L_CUT` carry +1.5s per boundary; explicit offsets clamp into the safe [0.5, 3.0] band, lead clamped at 0.0s, carry at total duration), `build_audio_timing_plan` (silent fills for unscored scenes, duplicate/out-of-range lines rejected), and `AudioTimingService` (reads durations from the persisted TASK-012 breakdown, stores the plan in the project settings bag, commits via transactor; rollback on any failure). `recommended_bridge_type()` is exposed as a standalone density preference helper.
