@@ -135,7 +135,7 @@ def test_generate_master_treatment_with_cast_and_bible():
 
 
 def test_generate_act_scenes_chunking_and_intra_act_handover():
-    """Verify intra-act sub-chunking (>6 scenes) passes last 3 scenes as context to next chunk."""
+    """Verify intra-act sub-chunking (3 scenes via shared setting) passes last 3 scenes to next chunk."""
     engine = PolyaScreenwriterEngine()
 
     characters = [{"name": "Arya Vance", "role": "Protagonist"}]
@@ -206,8 +206,8 @@ def test_generate_act_scenes_chunking_and_intra_act_handover():
             return _beat_payload_for(bs, be)
         messages_received.append(messages)
         call_idx = len(messages_received) - 1
-        start = call_idx * 6 + 1
-        end = min(start + 5, 25)
+        start = call_idx * 3 + 1
+        end = min(start + 2, 25)
         scenes = [
             {
                 "scene_number": i,
@@ -242,12 +242,12 @@ def test_generate_act_scenes_chunking_and_intra_act_handover():
     assert len(result["scenes"]) == 25
     assert result["scenes"][0]["scene_number"] == 1
     assert result["scenes"][-1]["scene_number"] == 25
-    # Five LLM calls were made due to 6-scene chunking (25 scenes)
-    assert len(messages_received) == 5
+    # Nine LLM calls were made due to shared 3-scene chunking (25 scenes)
+    assert len(messages_received) == 9
     # Verify second chunk received intra-act handover of the preceding scenes
     second_prompt = messages_received[1][1]["content"]
     assert "Direct Narrative Handover from previous scenes" in second_prompt
-    assert "Scene 6" in second_prompt
+    assert "Scene 3" in second_prompt
 
 
 def test_json_clean_and_repair():

@@ -395,6 +395,159 @@ async def _generation_heartbeat(project_id: str, kind: str) -> None:
         return
 
 
+_LLM_SECRET_PATTERNS = (
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._\-+/=]+"), r"\1[REDACTED]"),
+    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}\b"), "[REDACTED]"),
+    (re.compile(r"\bAIza[A-Za-z0-9_\-]{12,}\b"), "[REDACTED]"),
+    (re.compile(r"(?i)((?:api[_-]?key|token|password|secret)\s*[=:]\s*)[^\s&\"',;]+"), r"\1[REDACTED]"),
+    (re.compile(r"(https?://)[^/@\s]+:[^/@\s]+@"), r"\1[REDACTED]@"),
+)
+_UPSTREAM_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b", re.IGNORECASE)
+_RETRY_AFTER_TEXT_RE = re.compile(
+    r"(?:retry[- ]after|reset\s+after|try\s+again\s+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*s?\b",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_llm_error_text(raw: Any, max_len: int = 500) -> str:
+    text = str(raw or "").strip()
+    for pat, repl in _LLM_SECRET_PATTERNS:
+        text = pat.sub(repl, text)
+    if len(text) > max_len:
+        text = text[:max_len].rstrip() + "…"
+    return text
+
+
+def _iter_exc_chain(exc: BaseException):
+    seen: set[int] = set()
+    curr: BaseException | None = exc
+    while curr is not None and id(curr) not in seen:
+        seen.add(id(curr))
+        yield curr
+        curr = curr.__cause__ or curr.__context__
+
+
+def _is_llm_timeout_error(exc: BaseException) -> bool:
+    for item in _iter_exc_chain(exc):
+        if isinstance(item, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)):
+            return True
+        low = str(item or "").lower()
+        if any(
+            token in low
+            for token in (
+                "batch deadline exceeded",
+                "readtimeout",
+                "connecttimeout",
+                "writetimeout",
+                "pooltimeout",
+                "timed out",
+                "http 504",
+                "gateway timeout",
+            )
+        ):
+            return True
+    return False
+
+
+def _extract_upstream_http_status(exc: BaseException, prov: dict[str, Any]) -> int | None:
+    for item in _iter_exc_chain(exc):
+        m = _UPSTREAM_STATUS_RE.search(str(item or ""))
+        if m:
+            try:
+                return int(m.group(1))
+            except ValueError:
+                pass
+    raw = prov.get("http_status")
+    if isinstance(raw, int) and raw != 200:
+        return raw
+    return None
+
+
+def _raise_canonical_llm_http_error(
+    exc: BaseException,
+    *,
+    writer: Any = None,
+    label: str,
+    preserve_invalid_act_422: bool = False,
+    invalid_act_detail: str | None = None,
+    preserve_value_error_422: bool = False,
+) -> None:
+    """Normalize upstream LLM exceptions to canonical HTTP 502/504 responses."""
+    if isinstance(exc, (asyncio.CancelledError, HTTPException)):
+        raise exc
+    if preserve_invalid_act_422 and isinstance(exc, ValueError) and "Invalid act number" in str(exc):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=invalid_act_detail or str(exc),
+        ) from exc
+    if preserve_value_error_422 and isinstance(exc, ValueError):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+
+    prov_raw = getattr(writer, "last_call_provenance", None)
+    prov = prov_raw if isinstance(prov_raw, dict) else {}
+    upstream_status = _extract_upstream_http_status(exc, prov)
+    is_timeout = _is_llm_timeout_error(exc) or upstream_status == 504
+
+    headers: dict[str, str] = {}
+    retry_after_s: int | None = None
+    if is_timeout:
+        http_status = status.HTTP_504_GATEWAY_TIMEOUT
+        error_code = "llm_upstream_timeout" if upstream_status == 504 else "llm_timeout"
+    elif upstream_status in (401, 403):
+        http_status = status.HTTP_502_BAD_GATEWAY
+        error_code = "llm_upstream_auth_error"
+    elif upstream_status == 429:
+        http_status = status.HTTP_502_BAD_GATEWAY
+        error_code = "llm_upstream_rate_limited"
+        raw_cd = prov.get("provider_cooldown_s")
+        if isinstance(raw_cd, (int, float)) and raw_cd > 0:
+            retry_after_s = max(1, int(math.ceil(float(raw_cd))))
+        else:
+            m = _RETRY_AFTER_TEXT_RE.search(str(exc or ""))
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if val > 0:
+                        retry_after_s = max(1, int(math.ceil(val)))
+                except ValueError:
+                    retry_after_s = None
+        if retry_after_s is not None:
+            headers["Retry-After"] = str(retry_after_s)
+    else:
+        http_status = status.HTTP_502_BAD_GATEWAY
+        error_code = "llm_upstream_error"
+
+    request_id = str(prov.get("request_id") or "").strip() or None
+    model_actual = str(prov.get("model_actual") or prov.get("model") or "").strip() or None
+    attempts = prov.get("attempts")
+    headers["X-LLM-Error-Code"] = error_code
+    if request_id:
+        headers["X-Request-Id"] = request_id
+
+    diag_parts = [f"code={error_code}"]
+    if upstream_status is not None:
+        diag_parts.append(f"upstream_status={upstream_status}")
+    if retry_after_s is not None:
+        diag_parts.append(f"retry_after={retry_after_s}s")
+    if request_id:
+        diag_parts.append(f"request_id={request_id}")
+    if model_actual:
+        diag_parts.append(f"model_actual={model_actual}")
+    if isinstance(attempts, int) and attempts >= 0:
+        diag_parts.append(f"attempts={attempts}")
+
+    safe_msg = _sanitize_llm_error_text(exc)
+    verb = "timed out" if http_status == status.HTTP_504_GATEWAY_TIMEOUT else "failed"
+    raise HTTPException(
+        status_code=http_status,
+        detail=f"{label} {verb}: {safe_msg} [{', '.join(diag_parts)}]",
+        headers=headers,
+    ) from exc
+
+
 @asynccontextmanager
 async def _tracked_generation(project_id: str, kind: str, *, run_id: str | None = None):
     event, owned = _register_generation(project_id, kind)
@@ -412,15 +565,24 @@ async def _tracked_generation(project_id: str, kind: str, *, run_id: str | None 
         raise
     except TimeoutError as exc:
         if owned:
-            _finish_generation(project_id, event, "timeout", detail=str(exc))
+            _finish_generation(project_id, event, "timeout", detail=_sanitize_llm_error_text(exc))
+        raise
+    except HTTPException as exc:
+        if owned:
+            final_status = "timeout" if exc.status_code == status.HTTP_504_GATEWAY_TIMEOUT else "failed"
+            logger.error(
+                "generation %s project=%s kind=%s status=%s: %s",
+                final_status, project_id, kind, exc.status_code, exc.detail,
+            )
+            _finish_generation(project_id, event, final_status, detail=_sanitize_llm_error_text(exc.detail))
         raise
     except Exception as exc:
         if owned:
             logger.error(
                 "generation failed project=%s kind=%s: %s",
-                project_id, kind, exc, exc_info=True,
+                project_id, kind, _sanitize_llm_error_text(exc), exc_info=True,
             )
-            _finish_generation(project_id, event, "failed", detail=str(exc))
+            _finish_generation(project_id, event, "failed", detail=_sanitize_llm_error_text(exc))
         raise
     else:
         if owned:
@@ -2154,11 +2316,12 @@ async def _generate_blueprint_treatment_impl(
         except Exception as exc:
             logger.error(
                 "treatment generation failed project=%s: %s",
-                project_id, exc, exc_info=True,
+                project_id, _sanitize_llm_error_text(exc), exc_info=True,
             )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Polya AI Screenplay Treatment generation failed: {exc}",
+            _raise_canonical_llm_http_error(
+                exc,
+                writer=writer,
+                label="Polya AI Screenplay Treatment generation",
             )
 
     if not isinstance(project.settings, dict):
@@ -2317,9 +2480,10 @@ async def generate_blueprint_treatment_variants(
             blueprint_contract=contract,
         )
     except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Polya AI Treatment Variants generation failed: {exc}",
+        _raise_canonical_llm_http_error(
+            exc,
+            writer=writer,
+            label="Polya AI Treatment Variants generation",
         )
 
     rag_telemetry = variants[0].get("rag_telemetry", []) if variants else []
@@ -2469,11 +2633,12 @@ async def _generate_blueprint_act_impl(
         except Exception as exc:
             logger.error(
                 "treatment generation failed project=%s: %s",
-                project_id, exc, exc_info=True,
+                project_id, _sanitize_llm_error_text(exc), exc_info=True,
             )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Polya AI Screenplay Treatment generation failed: {exc}",
+            _raise_canonical_llm_http_error(
+                exc,
+                writer=treatment_writer,
+                label="Polya AI Screenplay Treatment generation",
             )
         if not isinstance(project.settings, dict):
             project.settings = {}
@@ -2614,28 +2779,16 @@ async def _generate_blueprint_act_impl(
             previous_scenes_tail=_previous_scenes_tail,
             prior_scenes=_prior_scenes_payload,
         )
-    except TimeoutError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail=f"Polya AI Act {payload.act_number} generation timed out: {exc}",
-        ) from exc
-    except ValueError as exc:
-        if "Invalid act number" in str(exc):
-            raise HTTPException(
-                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=(
-                    f"Invalid act_number {payload.act_number}: active blueprint contract "
-                    f"defines acts 1..{_num_acts} ({structure_type})."
-                ),
-            ) from exc
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Polya AI Act {payload.act_number} generation failed: {exc}",
-        ) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Polya AI Act {payload.act_number} generation failed: {exc}",
+        _raise_canonical_llm_http_error(
+            exc,
+            writer=writer,
+            label=f"Polya AI Act {payload.act_number} generation",
+            preserve_invalid_act_422=True,
+            invalid_act_detail=(
+                f"Invalid act_number {payload.act_number}: active blueprint contract "
+                f"defines acts 1..{_num_acts} ({structure_type})."
+            ),
         )
 
     scenes_data = act_result["scenes"]
@@ -3681,11 +3834,12 @@ async def _generate_blueprint_range_impl(
         except Exception as exc:
             logger.error(
                 "treatment generation failed project=%s: %s",
-                project_id, exc, exc_info=True,
+                project_id, _sanitize_llm_error_text(exc), exc_info=True,
             )
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Polya AI Screenplay Treatment generation failed: {exc}",
+            _raise_canonical_llm_http_error(
+                exc,
+                writer=treatment_writer,
+                label="Polya AI Screenplay Treatment generation",
             )
         if not isinstance(project.settings, dict):
             project.settings = {}
@@ -3795,21 +3949,13 @@ async def _generate_blueprint_range_impl(
             prior_scene_mechanics=_prior_mech,
             prior_scene_locations=_prior_loc,
         )
-    except TimeoutError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail=(
-                f"Polya AI scene range {payload.start_scene}-{payload.end_scene} "
-                f"generation timed out: {exc}"
-            ),
-        ) from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Polya AI scene range {payload.start_scene}-{payload.end_scene} generation failed: {exc}",
-        ) from exc
+        _raise_canonical_llm_http_error(
+            exc,
+            writer=writer,
+            label=f"Polya AI scene range {payload.start_scene}-{payload.end_scene} generation",
+            preserve_value_error_422=True,
+        )
 
     scenes_data = range_result.get("scenes") or []
     act_summary = range_result.get("act_summary") or ""

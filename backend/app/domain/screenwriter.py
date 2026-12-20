@@ -7,6 +7,7 @@ Operates strictly text-only with zero automatic image rendering.
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime, timezone
 import asyncio
 import hashlib
@@ -785,6 +786,35 @@ def normalize_speaker_name(
 
 
 CHUNK_SCENE_RETRY_MAX = 2
+
+
+class TruncatedLLMOutputError(RuntimeError):
+    """Raised when an LLM output is truncated (finish_reason='length') and incomplete."""
+
+
+def _halve_missing_ranges(missing: list[int]) -> list[tuple[int, int]]:
+    """Split sorted missing scene numbers into smaller contiguous halves (down to 1 scene)."""
+    if not missing:
+        return []
+    ordered = sorted(set(int(n) for n in missing))
+    ranges: list[tuple[int, int]] = []
+    run_start = run_end = ordered[0]
+    for num in ordered[1:]:
+        if num == run_end + 1:
+            run_end = num
+        else:
+            ranges.append((run_start, run_end))
+            run_start = run_end = num
+    ranges.append((run_start, run_end))
+    out: list[tuple[int, int]] = []
+    for r_start, r_end in ranges:
+        if r_end > r_start:
+            mid = (r_start + r_end) // 2
+            out.append((r_start, mid))
+            out.append((mid + 1, r_end))
+        else:
+            out.append((r_start, r_end))
+    return out
 
 
 def _parse_chunk_scenes(
@@ -2260,6 +2290,12 @@ class PolyaScreenwriterEngine:
             except (TypeError, ValueError):
                 self.batch_timeout = 900.0
         self.cancel_event = cancel_event
+        try:
+            self.scene_chunk_size = max(
+                1, int(getattr(settings, "screenwriter_scene_chunk_size", 3) or 3)
+            )
+        except (TypeError, ValueError):
+            self.scene_chunk_size = 3
         self.last_call_provenance: dict[str, Any] = {
             "phase": "default",
             "model": self.model,
@@ -2799,6 +2835,22 @@ class PolyaScreenwriterEngine:
                 await self._provider_pause(wait, deadline, phase, model)
             _MODEL_LAST_CALL_AT[model] = time.monotonic()
 
+    def _scene_chunk_size(self) -> int:
+        raw = getattr(self, "scene_chunk_size", None)
+        if raw is None:
+            try:
+                raw = getattr(get_settings(), "screenwriter_scene_chunk_size", 3)
+            except Exception:
+                raw = 3
+        try:
+            return max(1, int(raw or 3))
+        except (TypeError, ValueError):
+            return 3
+
+    def _last_call_was_truncated(self) -> bool:
+        prov = getattr(self, "last_call_provenance", None)
+        return isinstance(prov, dict) and prov.get("finish_reason") == "length"
+
     def _check_cancelled(self, phase: str, model: str, deadline: float | None = None) -> None:
         if self.cancel_event is not None and self.cancel_event.is_set():
             raise asyncio.CancelledError(f"LLM generation cancelled (phase={phase}, model={model})")
@@ -3252,6 +3304,7 @@ class PolyaScreenwriterEngine:
                     raw_content = data["choices"][0]["message"]["content"]
                     _finish_reason = data["choices"][0].get("finish_reason")
                     self.last_call_provenance["finish_reason"] = _finish_reason
+                    self.last_call_provenance["truncated"] = _finish_reason == "length"
                     if _finish_reason == "length":
                         logger.warning(
                             "Polya AI LLM output truncated phase=%s model=%s (finish_reason=length)",
@@ -3306,24 +3359,52 @@ class PolyaScreenwriterEngine:
                 pass  # telemetry must never break generation
             return parsed
 
+        _was_truncated = bool(self.last_call_provenance.get("finish_reason") == "length")
+        # For scene chunk calls, unparseable truncated output must trigger
+        # immediate chunk-halving/retry in the caller instead of burning a
+        # full repair call on the same oversized chunk.
+        if _was_truncated and phase == "scene":
+            raise TruncatedLLMOutputError(
+                f"Polya AI LLM output truncated (phase={phase}, model={active_model}, "
+                "finish_reason=length): incomplete JSON"
+            )
+
         # Auto-retry 1x if JSON syntax parse failed. The repair prompt names
         # the specific syntax failure so the model fixes that, not a guess.
         if retry_on_parse_error:
             _syntax_reason = (
-                "the response was empty"
-                if not raw_content or not raw_content.strip()
-                else "the response was not parseable JSON"
+                "the response was truncated (finish_reason=length)"
+                if _was_truncated
+                else (
+                    "the response was empty"
+                    if not raw_content or not raw_content.strip()
+                    else "the response was not parseable JSON"
+                )
             )
             logger.warning("Polya AI returned invalid JSON (%s). Attempting 1x structured repair retry.", _syntax_reason)
             repair_messages = list(messages)
             repair_messages.append({"role": "assistant", "content": raw_content})
             repair_messages.append({
                 "role": "user",
-                "content": f"Your previous output failed JSON syntax validation: {_syntax_reason}. Fix formatting immediately and output STRICT valid JSON only with no trailing commas or commentary.",
+                "content": (
+                    f"Your previous output failed JSON syntax validation: {_syntax_reason}. "
+                    + (
+                        "Be significantly more concise so the entire JSON object closes cleanly within output limits. "
+                        if _was_truncated
+                        else ""
+                    )
+                    + "Fix formatting immediately and output STRICT valid JSON only with no trailing commas or commentary."
+                ),
             })
             return await self._call_llm(
                 repair_messages, retry_on_parse_error=False, phase=phase, _deadline=deadline,
                 response_format=response_format,
+            )
+
+        if _was_truncated:
+            raise TruncatedLLMOutputError(
+                f"Polya AI LLM output truncated (phase={phase}, model={active_model}, "
+                f"finish_reason=length): {raw_content[:400]}"
             )
 
         raise ValueError(
@@ -5489,6 +5570,8 @@ Return a strictly valid JSON object matching this schema:
             )
             try:
                 parsed = await self._call_llm(messages, retry_on_parse_error=True, phase="treatment")
+            except (asyncio.CancelledError, TimeoutError):
+                raise
             except Exception as exc:
                 logger.error("Polya AI Master Treatment LLM execution error: %s", exc, exc_info=True)
                 self._genlog(
@@ -5890,6 +5973,8 @@ Return a strictly valid JSON object matching this schema:
         ]
         try:
             parsed = await self._call_llm(messages, retry_on_parse_error=True, phase="treatment")
+        except (asyncio.CancelledError, TimeoutError):
+            raise
         except Exception as exc:
             raise RuntimeError(f"Polya AI Screenwriter: Treatment variants failed due to LLM error: {exc}") from exc
 
@@ -6188,14 +6273,17 @@ Return a strictly valid JSON object matching this schema:
         _lead_name = char_names[0] if char_names else "the protagonist"
         _second_name = char_names[1] if len(char_names) > 1 else _lead_name
 
-        # Intra-act chunking: 18 scenes per chunk to prevent token limits and timeouts
-        CHUNK_SIZE = 6
+        # Intra-act chunking uses shared Settings.screenwriter_scene_chunk_size
+        # (default 3) so act and range stay aligned and avoid finish_reason=length.
+        CHUNK_SIZE = self._scene_chunk_size()
         chunks: list[tuple[int, int]] = []
         curr = start_scene
         while curr <= end_scene:
             next_curr = min(curr + CHUNK_SIZE - 1, end_scene)
             chunks.append((curr, next_curr))
             curr = next_curr + 1
+        pending_chunks: deque[tuple[int, int]] = deque(chunks)
+        processed_chunks: list[tuple[int, int]] = []
 
         all_generated_scenes: list[dict[str, Any]] = []
         # Cross-act ledger seed (Phase 0): stored prior-act scenes feed the
@@ -6339,7 +6427,10 @@ Return a strictly valid JSON object matching this schema:
                     f"Directives: {directives_str}\n"
                 )
 
-        for chunk_idx, (c_start, c_end) in enumerate(chunks):
+        chunk_idx = 0
+        while pending_chunks:
+            c_start, c_end = pending_chunks.popleft()
+            processed_chunks.append((c_start, c_end))
             self._check_cancelled("scene", self._phase_model("scene"), _act_batch_deadline)
             chunk_scenes_needed = c_end - c_start + 1
 
@@ -6560,14 +6651,52 @@ Return valid JSON in this exact structure:
             chunk_fallback_error = (
                 f"scene not returned in Act {act_number} chunk Scenes {c_start}-{c_end}"
             )
+            split_triggered = False
             for chunk_attempt in range(CHUNK_SCENE_RETRY_MAX + 1):
                 self._check_cancelled("scene", self._phase_model("scene"), _act_batch_deadline)
+                was_truncated = False
                 try:
                     chunk_res = await self._call_llm(
                         messages, retry_on_parse_error=True, phase="scene", _deadline=_act_batch_deadline
                     )
+                    was_truncated = self._last_call_was_truncated()
                 except (asyncio.CancelledError, TimeoutError):
                     raise
+                except TruncatedLLMOutputError as exc:
+                    was_truncated = True
+                    chunk_fallback_error = f"LLM output truncated (finish_reason=length): {exc}"
+                    missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
+                    logger.warning(
+                        "Polya AI act chunk truncated Act %s Scenes %d-%d attempt %d/%d missing=%s: %s",
+                        act_number, c_start, c_end, chunk_attempt + 1, CHUNK_SCENE_RETRY_MAX + 1,
+                        missing_scenes, exc,
+                    )
+                    if c_end > c_start and missing_scenes:
+                        _halves = _halve_missing_ranges(missing_scenes)
+                        _record_model_failure(
+                            "scene", self._phase_model("scene"), "truncated_split",
+                            f"act={act_number} chunk={c_start}-{c_end} -> {_halves}",
+                            "chunk_halve",
+                        )
+                        for _sub in reversed(_halves):
+                            pending_chunks.appendleft(_sub)
+                        split_triggered = True
+                        break
+                    if not missing_scenes or chunk_attempt >= CHUNK_SCENE_RETRY_MAX:
+                        for _num in missing_scenes:
+                            chunk_errors[_num] = chunk_fallback_error
+                        break
+                    retry_prompt = prompt + (
+                        f"\n\nCHUNK RETRY (attempt {chunk_attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
+                        "the previous response was truncated (finish_reason=length). "
+                        "Be significantly more concise so the entire JSON object completes cleanly. "
+                        f"Return valid JSON in the exact same structure as above, with a \"scenes\" list "
+                        f"containing ONLY the missing scene(s) {missing_scenes} "
+                        f"(scene_number values must be exactly {missing_scenes}). "
+                        "Do not repeat scenes that were already returned."
+                    )
+                    messages = [messages[0], {"role": "user", "content": retry_prompt}]
+                    continue
                 except Exception as exc:
                     # Transient/transport failure after _call_llm's own
                     # retries: bounded directed retry with backoff, then a
@@ -6602,10 +6731,15 @@ Return valid JSON in this exact structure:
                     or not isinstance(chunk_res.get("scenes"), list)
                 ):
                     chunk_malformed = True
-                    chunk_fallback_error = (
+                    _base_err = (
                         "response missing 'scenes' list"
                         if isinstance(chunk_res, dict)
                         else "response is not a JSON object"
+                    )
+                    chunk_fallback_error = (
+                        f"LLM output truncated (finish_reason=length): {_base_err}"
+                        if was_truncated
+                        else _base_err
                     )
                 else:
                     chunk_malformed = False
@@ -6627,11 +6761,36 @@ Return valid JSON in this exact structure:
                     _merge_valid_scenes(scenes_dict, _validated)
                     for _num, _err in _attempt_errors.items():
                         chunk_errors[_num] = _err
-                    chunk_fallback_error = (
-                        f"scene not returned in Act {act_number} chunk Scenes {c_start}-{c_end}"
-                    )
+                    if was_truncated:
+                        # Never accept a truncated finish_reason="length" output as
+                        # silent success: if every scene parsed minimally, drop the
+                        # trailing scene (most likely cut mid-field) to re-request.
+                        if len(scenes_dict) == chunk_scenes_needed and scenes_dict:
+                            _tail_num = max(scenes_dict)
+                            scenes_dict.pop(_tail_num, None)
+                            chunk_errors[_tail_num] = "LLM output truncated (finish_reason=length)"
+                        chunk_fallback_error = "LLM output truncated (finish_reason=length)"
+                    else:
+                        chunk_fallback_error = (
+                            f"scene not returned in Act {act_number} chunk Scenes {c_start}-{c_end}"
+                        )
                 missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
                 if not missing_scenes:
+                    break
+                if was_truncated and c_end > c_start:
+                    _halves = _halve_missing_ranges(missing_scenes)
+                    logger.warning(
+                        "Polya AI act chunk truncated split Act %s Scenes %d-%d kept=%s -> %s",
+                        act_number, c_start, c_end, sorted(scenes_dict), _halves,
+                    )
+                    _record_model_failure(
+                        "scene", self._phase_model("scene"), "truncated_split",
+                        f"act={act_number} chunk={c_start}-{c_end} kept={sorted(scenes_dict)} -> {_halves}",
+                        "chunk_halve",
+                    )
+                    for _sub in reversed(_halves):
+                        pending_chunks.appendleft(_sub)
+                    split_triggered = True
                     break
                 if chunk_attempt >= CHUNK_SCENE_RETRY_MAX:
                     break
@@ -6641,7 +6800,7 @@ Return valid JSON in this exact structure:
                     for _num in wanted_scenes
                 )
                 logger.warning(
-                    "Polya AI chunk retry %d/%d Act %s Scenes %d-%d missing=%s malformed=%s",
+                    "Polya AI chunk retry %d/%d Act %s Scenes %d-%d missing=%s malformed=%s truncated=%s",
                     chunk_attempt + 1,
                     CHUNK_SCENE_RETRY_MAX,
                     act_number,
@@ -6649,10 +6808,16 @@ Return valid JSON in this exact structure:
                     c_end,
                     missing_scenes,
                     chunk_malformed,
+                    was_truncated,
                 )
                 retry_prompt = prompt + (
                     f"\n\nCHUNK RETRY (attempt {chunk_attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
-                    "VALIDATION FAILED — fix every item:\n"
+                    + (
+                        "TRUNCATED OUTPUT (finish_reason=length) — be significantly more concise so the JSON finishes cleanly. "
+                        if was_truncated
+                        else ""
+                    )
+                    + "VALIDATION FAILED — fix every item:\n"
                     f"{_feedback_lines}\n"
                     "Return valid JSON in the exact same structure as above, with a \"scenes\" list "
                     f"containing ONLY the missing scene(s) {wanted_scenes}. "
@@ -6665,7 +6830,7 @@ Return valid JSON in this exact structure:
                     {"role": "user", "content": retry_prompt},
                 ]
 
-            if missing_scenes:
+            if missing_scenes and not split_triggered:
                 # Partial chunk: keep the valid scenes, record each failed
                 # scene with its specific error, and continue with the next
                 # chunk instead of discarding the whole act. Callers persist
@@ -6737,8 +6902,10 @@ Return valid JSON in this exact structure:
             _chunk_diagnostics.append(
                 self._prompt_diagnostics("scene", prompt, contract, retry_count=chunk_idx)
             )
-            all_generated_scenes.extend(chunk_scenes_output)
-            recent_scenes_handover = list(chunk_scenes_output)
+            chunk_idx += 1
+            if chunk_scenes_output:
+                all_generated_scenes.extend(chunk_scenes_output)
+                recent_scenes_handover = list(chunk_scenes_output)
             # Deterministic anti-repetition backstop (prompt block prevents most;
             # this drops a mechanic reused within the previous 3 scenes, seeded
             # with mechanics from earlier acts so the Act 1->2 boundary is caught).
@@ -6850,10 +7017,10 @@ Return valid JSON in this exact structure:
     ) -> dict[str, Any]:
         """Generate an arbitrary scene range via the same chunked LLM path as acts.
 
-        Sub-chunks at <=6 scenes per LLM call (mirroring generate_act_scenes:
-        ledger lock, anti-repetition, cold-open mandate only on overlap,
-        dialogue contract, phase blueprint block, beat sheet). A chunk that
-        fails its content contract gets bounded directed retries with the
+        Sub-chunks at Settings.screenwriter_scene_chunk_size (default 3) scenes per
+        LLM call (mirroring generate_act_scenes: ledger lock, anti-repetition,
+        cold-open mandate only on overlap, dialogue contract, phase blueprint
+        block, beat sheet). A chunk that fails its content contract gets bounded directed retries with the
         specific validation errors in the prompt; scenes still missing
         after that are returned as per-scene failures (partial result)
         while valid scenes are kept.
@@ -7024,16 +7191,19 @@ Return valid JSON in this exact structure:
             rag_style_code = treatment.get("style_code") or ""
         if contract is not None:
             rag_style_code = contract.director_matrix_defaults.default_style_code or rag_style_code
-        # 3 scenes per LLM call (was 6): direct-reasoning models truncate
-        # 6-scene JSON outputs (finish_reason=length), wasting full
-        # repair-retry rounds; smaller chunks complete in one call.
-        CHUNK_SIZE = 3
+        # Shared chunk size across act and range (default 3): direct-reasoning
+        # models truncate larger JSON outputs (finish_reason=length), wasting
+        # full repair-retry rounds; smaller chunks complete in one call.
+        CHUNK_SIZE = self._scene_chunk_size()
         chunks: list[tuple[int, int]] = []
         _curr = start_scene
         while _curr <= end_scene:
             _next = min(_curr + CHUNK_SIZE - 1, end_scene)
             chunks.append((_curr, _next))
             _curr = _next + 1
+        pending_chunks: deque[tuple[int, int]] = deque(chunks)
+        processed_chunks: list[tuple[int, int]] = []
+        _split_occurred = False
 
         _initial_prior_mech: dict[int, list[str]] = {
             int(k): [str(x) for x in (v or [])]
@@ -7050,7 +7220,10 @@ Return valid JSON in this exact structure:
         _scene_failures: dict[int, str] = {}
         recent_scenes_handover: list[dict[str, Any]] = []
 
-        for chunk_idx, (c_start, c_end) in enumerate(chunks):
+        chunk_idx = 0
+        while pending_chunks:
+            c_start, c_end = pending_chunks.popleft()
+            processed_chunks.append((c_start, c_end))
             self._check_cancelled("scene", self._phase_model("scene"), _batch_deadline)
             chunk_act = _act_for(c_start)
             chunk_duration = min(_determine_scene_duration(chunk_act, duration_mode), SCENE_DURATION_MAX_SECONDS)
@@ -7245,6 +7418,7 @@ Return valid JSON in this exact structure:
             chunk_fallback_error = (
                 f"scene not returned in range chunk Scenes {c_start}-{c_end}"
             )
+            split_triggered = False
             self._genlog(
                 "screenwriter",
                 f"LLM call chunk Scene {c_start}–{c_end} (attempt 1/{CHUNK_SCENE_RETRY_MAX + 1})…",
@@ -7258,12 +7432,57 @@ Return valid JSON in this exact structure:
                         f"(attempt {attempt + 1}/{CHUNK_SCENE_RETRY_MAX + 1})…",
                         level="warn",
                     )
+                was_truncated = False
                 try:
                     chunk_res = await self._call_llm(
                         messages, retry_on_parse_error=True, phase="scene", _deadline=_batch_deadline
                     )
+                    was_truncated = self._last_call_was_truncated()
                 except (asyncio.CancelledError, TimeoutError):
                     raise
+                except TruncatedLLMOutputError as exc:
+                    was_truncated = True
+                    chunk_fallback_error = f"LLM output truncated (finish_reason=length): {exc}"
+                    missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
+                    logger.warning(
+                        "range chunk truncated scenes=%d-%d attempt=%d/%d missing=%s: %s",
+                        c_start, c_end, attempt + 1, CHUNK_SCENE_RETRY_MAX + 1,
+                        missing_scenes, exc,
+                    )
+                    if c_end > c_start and missing_scenes:
+                        _halves = _halve_missing_ranges(missing_scenes)
+                        _record_model_failure(
+                            "scene_range", self._phase_model("scene"), "truncated_split",
+                            f"scenes={c_start}-{c_end} -> {_halves}",
+                            "chunk_halve",
+                        )
+                        for _sub in reversed(_halves):
+                            pending_chunks.appendleft(_sub)
+                        split_triggered = True
+                        _split_occurred = True
+                        self._genlog(
+                            "screenwriter",
+                            f"Output terpotong (finish_reason=length) chunk Scene {c_start}–{c_end} — "
+                            f"memecah menjadi {_halves}",
+                            level="warn",
+                        )
+                        break
+                    if not missing_scenes or attempt >= CHUNK_SCENE_RETRY_MAX:
+                        for _num in missing_scenes:
+                            chunk_errors[_num] = chunk_fallback_error
+                        break
+                    retry_prompt = prompt + (
+                        f"\n\nREPAIR RETRY (attempt {attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
+                        "the previous response was truncated (finish_reason=length). "
+                        "Be significantly more concise so the entire JSON object completes cleanly. "
+                        f"Return valid JSON in the exact same structure as above, with a \"scenes\" list "
+                        f"containing ONLY the missing scene(s) {missing_scenes} "
+                        f"for Scene {c_start} to Scene {c_end} of {total_scenes} total scenes "
+                        f"(scene_number values must be exactly {missing_scenes}). "
+                        "Do not repeat scenes that were already returned."
+                    )
+                    messages = [messages[0], {"role": "user", "content": retry_prompt}]
+                    continue
                 except Exception as exc:
                     # Bounded directed retry with backoff (same contract as
                     # generate_act_scenes); exhausted failures become
@@ -7316,15 +7535,54 @@ Return valid JSON in this exact structure:
                             "attempt=%d field_errors=%s",
                             _num, c_start, c_end, attempt + 1, _err,
                         )
-                    chunk_fallback_error = (
-                        f"scene not returned in range chunk Scenes {c_start}-{c_end}"
-                    )
+                    if was_truncated:
+                        if len(scenes_dict) == (c_end - c_start + 1) and scenes_dict:
+                            _tail_num = max(scenes_dict)
+                            scenes_dict.pop(_tail_num, None)
+                            chunk_errors[_tail_num] = "LLM output truncated (finish_reason=length)"
+                        chunk_fallback_error = "LLM output truncated (finish_reason=length)"
+                    else:
+                        chunk_fallback_error = (
+                            f"scene not returned in range chunk Scenes {c_start}-{c_end}"
+                        )
                 elif isinstance(chunk_res, dict):
-                    chunk_fallback_error = "response missing 'scenes' list"
+                    _base_err = "response missing 'scenes' list"
+                    chunk_fallback_error = (
+                        f"LLM output truncated (finish_reason=length): {_base_err}"
+                        if was_truncated
+                        else _base_err
+                    )
                 else:
-                    chunk_fallback_error = "response is not a JSON object"
+                    _base_err = "response is not a JSON object"
+                    chunk_fallback_error = (
+                        f"LLM output truncated (finish_reason=length): {_base_err}"
+                        if was_truncated
+                        else _base_err
+                    )
                 missing_scenes = [num for num in range(c_start, c_end + 1) if num not in scenes_dict]
                 if not missing_scenes:
+                    break
+                if was_truncated and c_end > c_start:
+                    _halves = _halve_missing_ranges(missing_scenes)
+                    logger.warning(
+                        "range_chunk_truncated_split scenes=%d-%d kept=%s -> %s",
+                        c_start, c_end, sorted(scenes_dict), _halves,
+                    )
+                    _record_model_failure(
+                        "scene_range", self._phase_model("scene"), "truncated_split",
+                        f"scenes={c_start}-{c_end} kept={sorted(scenes_dict)} -> {_halves}",
+                        "chunk_halve",
+                    )
+                    for _sub in reversed(_halves):
+                        pending_chunks.appendleft(_sub)
+                    split_triggered = True
+                    _split_occurred = True
+                    self._genlog(
+                        "screenwriter",
+                        f"Output terpotong (finish_reason=length) chunk Scene {c_start}–{c_end} — "
+                        f"menyimpan {sorted(scenes_dict)}, memecah sisa menjadi {_halves}",
+                        level="warn",
+                    )
                     break
                 if attempt >= CHUNK_SCENE_RETRY_MAX:
                     break
@@ -7337,8 +7595,8 @@ Return valid JSON in this exact structure:
                     for _num in missing_scenes
                 }
                 logger.warning(
-                    "range_chunk_repair_retry scenes=%d-%d missing=%s field_errors=%s",
-                    c_start, c_end, missing_scenes, _field_errors,
+                    "range_chunk_repair_retry scenes=%d-%d missing=%s field_errors=%s truncated=%s",
+                    c_start, c_end, missing_scenes, _field_errors, was_truncated,
                 )
                 self._genlog(
                     "validation",
@@ -7351,7 +7609,12 @@ Return valid JSON in this exact structure:
                 )
                 retry_prompt = prompt + (
                     f"\n\nREPAIR RETRY (attempt {attempt + 1} of {CHUNK_SCENE_RETRY_MAX}): "
-                    "VALIDATION FAILED — fix every item:\n"
+                    + (
+                        "TRUNCATED OUTPUT (finish_reason=length) — be significantly more concise so the JSON finishes cleanly. "
+                        if was_truncated
+                        else ""
+                    )
+                    + "VALIDATION FAILED — fix every item:\n"
                     f"{_feedback_lines}\n"
                     f"Return valid JSON in the exact same structure as above, with a \"scenes\" list "
                     f"containing ONLY the missing scene(s) {missing_scenes} "
@@ -7361,7 +7624,7 @@ Return valid JSON in this exact structure:
                     "Do not repeat scenes that were already returned."
                 )
                 messages = [messages[0], {"role": "user", "content": retry_prompt}]
-            if missing_scenes:
+            if missing_scenes and not split_triggered:
                 # Partial chunk: valid scenes are kept and returned for
                 # persistence; failed scenes carry specific errors and can
                 # be retried alone via a single-scene generate-range call.
@@ -7377,14 +7640,14 @@ Return valid JSON in this exact structure:
                     "range chunk partial scenes=%d-%d kept=%s failed=%s",
                     c_start, c_end, sorted(scenes_dict), missing_scenes,
                 )
-            if missing_scenes:
+            if missing_scenes and not split_triggered:
                 self._genlog(
                     "validation",
                     f"Chunk Scene {c_start}–{c_end} sebagian: lolos {sorted(scenes_dict)}, "
                     f"gagal {missing_scenes}",
                     level="warn",
                 )
-            else:
+            elif not split_triggered:
                 self._genlog(
                     "validation",
                     f"Chunk Scene {c_start}–{c_end} lolos validasi kontrak "
@@ -7400,8 +7663,10 @@ Return valid JSON in this exact structure:
                     _sc["scene_beat"] = _beat.model_dump(mode="json")
                     _sc["micro_beat"] = str(_beat.micro_beat or _beat.transition_to_next_scene or "")
             _chunk_diagnostics.append(self._prompt_diagnostics("scene", prompt, contract, retry_count=chunk_idx))
-            all_generated_scenes.extend(chunk_scenes_output)
-            recent_scenes_handover = list(chunk_scenes_output)
+            chunk_idx += 1
+            if chunk_scenes_output:
+                all_generated_scenes.extend(chunk_scenes_output)
+                recent_scenes_handover = list(chunk_scenes_output)
             all_generated_scenes = _apply_deterministic_anti_repetition(
                 all_generated_scenes, prior_mechanics=_initial_prior_mech
             )
@@ -7456,7 +7721,10 @@ Return valid JSON in this exact structure:
             ),
             "model_provenance": dict(self.last_call_provenance),
             "diagnostics": {
-                "chunks": [{"start_scene": s, "end_scene": e} for s, e in chunks],
+                "chunks": [
+                    {"start_scene": s, "end_scene": e}
+                    for s, e in (processed_chunks if _split_occurred else chunks)
+                ],
                 "prompt_diagnostics": _chunk_diagnostics,
                 "model_provenance": dict(self.last_call_provenance),
                 "beat_sheet_source": _beat_sheet_source,

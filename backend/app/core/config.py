@@ -204,6 +204,11 @@ class Settings(BaseSettings):
     # this batch deadline (per-attempt llm_timeout_seconds still applies).
     # Tests may override with a small value via settings or env.
     llm_batch_timeout_seconds: float = 900.0
+    # Shared scene generation chunk size across act and range generation.
+    # Small chunks (default 3) prevent direct-reasoning truncation
+    # (finish_reason=length) and keep directed retries bounded inside
+    # batch deadlines. Env: SCREENWRITER_SCENE_CHUNK_SIZE.
+    screenwriter_scene_chunk_size: int = Field(default=3, ge=1, le=18)
     openai_base_url: str | None = None
     openai_api_key: str | None = None
 
