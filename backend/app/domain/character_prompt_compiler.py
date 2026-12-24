@@ -645,6 +645,8 @@ def build_deterministic_dynamic_slots(
         default="an authentic human individual",
         max_len=480,
     )
+    if len(cleaned_bio) < 3:
+        cleaned_bio = "an authentic human individual"
     hair = _extract_hair_phrase(cleaned_bio)
     wardrobe = _extract_wardrobe_collar_phrase(cleaned_bio)
     expression = _sanitize_dynamic_slot_text(
@@ -653,6 +655,8 @@ def build_deterministic_dynamic_slots(
         default="a calm, neutral resting expression and naturally closed lips",
         max_len=200,
     )
+    if len(expression) < 3:
+        expression = "a calm, neutral resting expression and naturally closed lips"
 
     return DirectorCharacterDynamicSlots(
         character_identity_and_facial_features=cleaned_bio,

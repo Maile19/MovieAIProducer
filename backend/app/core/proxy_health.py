@@ -8,6 +8,7 @@ Includes exact 2-byte read loop, deadlined timeouts, soft retries, and in-memory
 
 from __future__ import annotations
 
+import random
 import socket
 import threading
 import time
@@ -42,6 +43,17 @@ def parse_socks5_url(proxy_url: str | None) -> tuple[str, int]:
         return (host, port)
     except Exception:
         return ("127.0.0.1", 10808)
+
+
+def resolve_egress_mode(proxy_url: str | None) -> str:
+    """Resolve the single supported egress transport from a proxy URL.
+
+    The SOCKS5 tunnel is the only egress path (Option A). Both socks5:// and
+    socks5h:// map to "socks5"; parse_socks5_url normalizes any other value
+    onto that same tunnel.
+    """
+    parse_socks5_url(proxy_url)
+    return "socks5"
 
 
 def recv_exact(sock: socket.socket, num_bytes: int, deadline: float) -> bytes:
@@ -165,11 +177,16 @@ def check_socks5_health(
     }
 
 
+# P1 Fix: Konfigurasi TTL cache SOCKS5 agar lebih konservatif 
+# dan tambahkan mekanisme Jitter untuk mencegah thundering herd.
+DEFAULT_SOCKS5_TTL_SECONDS = 15.0
+_JITTER_RANGE = 0.2
+
 def get_cached_socks5_health(
     proxy_url: str | None = None,
-    ttl_seconds: float = 5.0,
+    ttl_seconds: float = DEFAULT_SOCKS5_TTL_SECONDS,
 ) -> dict[str, Any]:
-    """Return cached healthy proxy status if within TTL, avoiding tunnel port contention during active renders."""
+    """Return cached healthy proxy status if within TTL, avoiding tunnel port contention."""
     host, port = parse_socks5_url(proxy_url)
     cache_key = f"{host}:{port}"
     now = time.monotonic()
@@ -178,11 +195,12 @@ def get_cached_socks5_health(
         cached = _HEALTH_CACHE.get(cache_key)
         if cached:
             cached_result, cached_ts = cached
-            if (now - cached_ts) < ttl_seconds and cached_result.get("healthy"):
-                # Return fresh copy
+            # Tambahkan jitter pada TTL untuk menyebar waktu refresh antar worker
+            jittered_ttl = ttl_seconds * (1.0 + (random.random() * _JITTER_RANGE - _JITTER_RANGE / 2))
+            if (now - cached_ts) < jittered_ttl and cached_result.get("healthy"):
                 return dict(cached_result)
 
-    result = check_socks5_health(proxy_url, timeout=3.5, retries=1, backoff=0.3)
+    result = check_socks5_health(proxy_url, timeout=5.0, retries=1, backoff=0.5)
 
     with _HEALTH_CACHE_LOCK:
         if result.get("healthy"):

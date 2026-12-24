@@ -1,14 +1,28 @@
 import asyncio
 import base64
 import json
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 REAL_ASYNC_CLIENT = httpx.AsyncClient
 
+from backend.app.api.deps import get_current_user
+from backend.app.api.v1 import render_settings as render_settings_api
 from backend.app.main import create_app
+
+
+@pytest.fixture(autouse=True)
+def _bypass_render_settings_auth(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    """Supply authenticated manager user for render_settings unit tests using synthetic project IDs."""
+    client.app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
+    monkeypatch.setattr(render_settings_api, "verify_project_access", AsyncMock())
+    yield
+    client.app.dependency_overrides.pop(get_current_user, None)
 from backend.app.api.v1.render_settings import (
     encrypt_key,
     decrypt_key,

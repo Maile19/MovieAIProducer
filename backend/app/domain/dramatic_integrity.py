@@ -523,12 +523,11 @@ def evaluate_screenplay_completeness(
                 f"plant '{str(entry.get('plant') or '')[:50]}' payoff scene {target} outside generated range"
             )
     beat_numbers = {b.scene_number for b in beats} if beats else set()
-    missing_beats = [n for n in present_numbers if beats and n not in beat_numbers]
-    # Fail-open closure: when a beat sheet IS supplied (every production
-    # caller post-Phase-2 does), generated scenes without beats block
-    # COMPLETE. Legacy beats=None callers keep the pre-existing contract
-    # (completeness judged without a beat sheet) for compatibility.
     beats_supplied = beats is not None
+    # Fail-open closure: when a beat sheet IS supplied (including an explicit
+    # empty list []), generated scenes without beats block COMPLETE. Legacy
+    # beats=None callers keep the pre-existing contract for compatibility.
+    missing_beats = [n for n in present_numbers if beats_supplied and n not in beat_numbers]
     gaps = [i for i in range(1, (present_numbers[-1] + 1) if present_numbers else 1) if i not in set(present_numbers)]
     # Payoff EXECUTION (Phase 0): listed plants whose payoff window passed
     # without a payoff in the generated scenes block completion.
@@ -569,6 +568,7 @@ def evaluate_screenplay_completeness(
             unknown_speakers = sorted(_unknown)
     complete = (
         bool(total)
+        and bool(required_acts)
         and not missing_scenes
         and not missing_acts
         and not payoff_violations
@@ -577,9 +577,31 @@ def evaluate_screenplay_completeness(
         and not gaps
         and not unmapped_cast_scenes
     )
+    failure_reasons: list[str] = []
+    if not total:
+        failure_reasons.append("missing_total_scenes_contract")
+    if not required_acts:
+        failure_reasons.append("missing_acts_contract")
+    if missing_scenes:
+        failure_reasons.append(f"missing_scenes:{len(missing_scenes)}")
+    if missing_acts:
+        failure_reasons.append(f"missing_acts:{missing_acts}")
+    if gaps:
+        failure_reasons.append(f"numbering_gaps:{gaps[:10]}")
+    if payoff_violations:
+        failure_reasons.append(f"payoff_out_of_range:{len(payoff_violations)}")
+    if payoff_execution_violations:
+        failure_reasons.append(f"payoff_not_executed:{len(payoff_execution_violations)}")
+    if missing_beats:
+        failure_reasons.append(
+            "beats_payload_empty" if (beats_supplied and not beats) else f"missing_beats:{len(missing_beats)}"
+        )
+    if unmapped_cast_scenes:
+        failure_reasons.append(f"unmapped_cast_scenes:{unmapped_cast_scenes[:10]}")
     return {
         "complete": complete,
         "status": "COMPLETE" if complete else "PARTIAL_DRAFT",
+        "failure_reasons": failure_reasons,
         "required_scenes": total,
         "present_scenes": len(present_numbers),
         "missing_acts": missing_acts,

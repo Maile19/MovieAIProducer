@@ -1,9 +1,12 @@
 import json
 import os
+import time
 from abc import ABC, abstractmethod
 from typing import Any, Dict
 
 import httpx
+
+RETRYABLE_HTTP_STATUS_CODES = frozenset({429, 502, 503, 504})
 
 RESULT_KEYS = (
     "video_url",
@@ -109,10 +112,25 @@ class BaseVideoAdapter(ABC):
     def _request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         headers = dict(kwargs.pop("headers", {}) or {})
         headers.setdefault("Authorization", f"Bearer {self.api_key}")
-        with httpx.Client(timeout=60.0, follow_redirects=True) as client:
-            response = client.request(method, url, headers=headers, **kwargs)
-            response.raise_for_status()
-            return response
+        max_attempts = 3
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                with httpx.Client(timeout=60.0, follow_redirects=True) as client:
+                    response = client.request(method, url, headers=headers, **kwargs)
+                    if response.status_code in RETRYABLE_HTTP_STATUS_CODES and attempt < max_attempts - 1:
+                        time.sleep(2 ** attempt)
+                        continue
+                    response.raise_for_status()
+                    return response
+            except (httpx.TimeoutException, httpx.ConnectError) as exc:
+                last_exc = exc
+                if attempt < max_attempts - 1:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise
+        assert last_exc is not None
+        raise last_exc
 
     def _json_request(self, method: str, url: str, **kwargs: Any) -> Dict[str, Any]:
         return self._request(method, url, **kwargs).json()

@@ -20,6 +20,7 @@ from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
 from backend.app.domain.transpiler import LivePromptTranspiler
 from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt, flow_job_provenance_fields
+from backend.app.services.flow_observability import record_flow_metric
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, get_cached_socks5_health
@@ -490,6 +491,8 @@ async def generate_scene_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        if effective_seed is not None and "--seed:" not in prompt:
+            prompt = f"{prompt}\n--seed: {effective_seed}"
         flow_compiled = compile_flow_image_prompt(
             raw_prompt=prompt or "",
             negative_prompt=effective_negative,
@@ -504,9 +507,43 @@ async def generate_scene_preview(
             shot_id=str(primary_shot.id) if primary_shot else None,
         )
         prompt = flow_compiled["final_prompt"]
-        if effective_seed is not None and "--seed:" not in prompt:
-            prompt = f"{prompt}\n--seed: {effective_seed}"
     if normalize_provider_id(effective_provider) == "google-flow":
+        existing_scene_job = (
+            await session.execute(
+                select(FlowImageJobModel)
+                .where(
+                    FlowImageJobModel.project_id == scene.project_id,
+                    FlowImageJobModel.scene_id == scene.id,
+                    FlowImageJobModel.shot_id == (primary_shot.id if primary_shot else None),
+                    FlowImageJobModel.batch_id.is_(None),
+                    FlowImageJobModel.status.in_(("queued", "processing")),
+                )
+                .order_by(FlowImageJobModel.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_scene_job is not None:
+            return {
+                "status": existing_scene_job.status,
+                "job_id": str(existing_scene_job.id),
+                "deduplicated": True,
+                "provider": "google_flow",
+                "trace_id": existing_scene_job.trace_id or existing_scene_job.prompt_trace_id,
+                "reference_image_paths": existing_scene_job.reference_image_paths or validated_refs,
+                "character_match": character_match,
+                "message": "Existing active Google Flow job reused for this scene preview",
+                "data": {
+                    "scene_id": str(scene.id),
+                    "job_id": str(existing_scene_job.id),
+                    "provider": "google_flow",
+                    "prompt": existing_scene_job.prompt or prompt,
+                    "trace_id": existing_scene_job.trace_id or existing_scene_job.prompt_trace_id,
+                    "reference_image_paths": existing_scene_job.reference_image_paths or validated_refs,
+                    "character_match": character_match,
+                    "status": existing_scene_job.status,
+                    "deduplicated": True,
+                },
+            }
         await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
             await session.execute(
@@ -536,10 +573,12 @@ async def generate_scene_preview(
         session.add(flow_job)
         await session.commit()
         await session.refresh(flow_job)
+        record_flow_metric("jobs_submitted", 1)
         return {
             "status": "queued",
             "job_id": str(flow_job.id),
             "provider": "google_flow",
+            "trace_id": flow_compiled["trace_id"],
             "reference_image_paths": validated_refs,
             "character_match": character_match,
             "message": "Scene preview generation job placed in Google Flow queue",
@@ -548,6 +587,7 @@ async def generate_scene_preview(
                 "job_id": str(flow_job.id),
                 "provider": "google_flow",
                 "prompt": prompt,
+                "trace_id": flow_compiled["trace_id"],
                 "reference_image_paths": validated_refs,
                 "character_match": character_match,
                 "status": "queued",
@@ -819,30 +859,31 @@ async def generate_project_concept_preview(
                     FlowImageJobModel.project_id == project.id,
                     FlowImageJobModel.scene_id.is_(None),
                     FlowImageJobModel.shot_id.is_(None),
+                    FlowImageJobModel.character_id.is_(None),
                     FlowImageJobModel.status.in_(["queued", "processing"]),
                 )
                 .order_by(FlowImageJobModel.created_at.desc())
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if _recent_job is not None and _recent_job.created_at is not None:
-            _created = _recent_job.created_at
-            if _created.tzinfo is None:
-                _created = _created.replace(tzinfo=timezone.utc)
-            if datetime.now(timezone.utc) - _created < timedelta(seconds=15):
-                return {
-                    "status": "queued",
+        if _recent_job is not None:
+            return {
+                "status": _recent_job.status,
+                "job_id": str(_recent_job.id),
+                "deduplicated": True,
+                "provider": "google_flow",
+                "trace_id": _recent_job.trace_id or _recent_job.prompt_trace_id,
+                "message": "Project preview generation job already active (duplicate request deduplicated)",
+                "data": {
+                    "project_id": str(project.id),
                     "job_id": str(_recent_job.id),
                     "provider": "google_flow",
-                    "message": "Project preview generation job already queued (duplicate request deduplicated)",
-                    "data": {
-                        "project_id": str(project.id),
-                        "job_id": str(_recent_job.id),
-                        "provider": "google_flow",
-                        "prompt": prompt,
-                        "status": _recent_job.status,
-                    },
-                }
+                    "prompt": _recent_job.prompt or prompt,
+                    "trace_id": _recent_job.trace_id or _recent_job.prompt_trace_id,
+                    "status": _recent_job.status,
+                    "deduplicated": True,
+                },
+            }
 
     _last_seen = _PROJECT_PREVIEW_INFLIGHT.get(_idem_key)
     if _last_seen is not None and _now_mono - _last_seen < 10:
@@ -864,13 +905,27 @@ async def generate_project_concept_preview(
                 select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
             )
         ).scalar() or 0
+        flow_compiled = compile_flow_image_prompt(
+            raw_prompt=prompt or "",
+            negative_prompt=effective_negative,
+            scope_mode="single_block",
+            seed=payload.seed,
+            aspect_ratio=payload.aspect_ratio or "16:9",
+            project={"project_id": str(project.id)},
+            project_id=str(project.id),
+            trace_id=uuid.uuid4().hex[:32],
+        )
         flow_job = FlowImageJobModel(
             id=uuid.uuid4(),
             project_id=project.id,
             scene_id=None,
             shot_id=None,
-            prompt=prompt,
-            aspect_ratio=payload.aspect_ratio or "16:9",
+            prompt=flow_compiled["final_prompt"],
+            **flow_job_provenance_fields(
+                flow_compiled,
+                project_id=str(project.id),
+            ),
+            aspect_ratio=flow_compiled["aspect_ratio"],
             reference_image_paths=None,
             status="queued",
             retry_count=0,
@@ -883,16 +938,19 @@ async def generate_project_concept_preview(
         session.add(flow_job)
         await session.commit()
         await session.refresh(flow_job)
+        record_flow_metric("jobs_submitted", 1)
         return {
             "status": "queued",
             "job_id": str(flow_job.id),
             "provider": "google_flow",
+            "trace_id": flow_compiled["trace_id"],
             "message": "Project preview generation job placed in Google Flow queue",
             "data": {
                 "project_id": str(project.id),
                 "job_id": str(flow_job.id),
                 "provider": "google_flow",
-                "prompt": prompt,
+                "prompt": flow_compiled["final_prompt"],
+                "trace_id": flow_compiled["trace_id"],
                 "status": "queued",
             },
         }
@@ -1193,6 +1251,8 @@ async def generate_shot_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        if effective_seed is not None and "--seed:" not in prompt:
+            prompt = f"{prompt}\n--seed: {effective_seed}"
         flow_compiled = compile_flow_image_prompt(raw_prompt=prompt or "", negative_prompt=effective_negative,
             scope_mode="single_block", scene={"slugline": slugline or "", "narrative_goal": narrative_goal or ""},
             shot={"shot_number": shot.shot_number, "camera_code": shot.camera_code, "lens_code": shot.lens_code,
@@ -1201,9 +1261,42 @@ async def generate_shot_preview(
             project={"project_id": str(scene.project_id)} if scene else {}, scene_id=str(scene.id) if scene else None,
             shot_id=str(shot.id))
         prompt = flow_compiled["final_prompt"]
-        if effective_seed is not None and "--seed:" not in prompt:
-            prompt = f"{prompt}\n--seed: {effective_seed}"
     if normalize_provider_id(effective_provider) == "google-flow":
+        existing_shot_job = (
+            await session.execute(
+                select(FlowImageJobModel)
+                .where(
+                    FlowImageJobModel.shot_id == shot.id,
+                    FlowImageJobModel.batch_id.is_(None),
+                    FlowImageJobModel.status.in_(("queued", "processing")),
+                )
+                .order_by(FlowImageJobModel.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing_shot_job is not None:
+            return {
+                "status": existing_shot_job.status,
+                "job_id": str(existing_shot_job.id),
+                "deduplicated": True,
+                "provider": "google_flow",
+                "trace_id": existing_shot_job.trace_id or existing_shot_job.prompt_trace_id,
+                "reference_image_paths": existing_shot_job.reference_image_paths or validated_refs,
+                "character_match": character_match,
+                "message": "Existing active Google Flow job reused for this shot preview",
+                "data": {
+                    "shot_id": str(shot.id),
+                    "scene_id": str(shot.scene_id),
+                    "job_id": str(existing_shot_job.id),
+                    "provider": "google_flow",
+                    "prompt": existing_shot_job.prompt or prompt,
+                    "trace_id": existing_shot_job.trace_id or existing_shot_job.prompt_trace_id,
+                    "reference_image_paths": existing_shot_job.reference_image_paths or validated_refs,
+                    "character_match": character_match,
+                    "status": existing_shot_job.status,
+                    "deduplicated": True,
+                },
+            }
         await _assert_socks5_healthy_for_flow(session)
         active_acc_count = (
             await session.execute(
@@ -1233,10 +1326,12 @@ async def generate_shot_preview(
         session.add(flow_job)
         await session.commit()
         await session.refresh(flow_job)
+        record_flow_metric("jobs_submitted", 1)
         return {
             "status": "queued",
             "job_id": str(flow_job.id),
             "provider": "google_flow",
+            "trace_id": flow_compiled["trace_id"],
             "reference_image_paths": validated_refs,
             "character_match": character_match,
             "message": "Shot visual keyframe generation job placed in Google Flow queue",
@@ -1246,6 +1341,7 @@ async def generate_shot_preview(
                 "job_id": str(flow_job.id),
                 "provider": "google_flow",
                 "prompt": prompt,
+                "trace_id": flow_compiled["trace_id"],
                 "reference_image_paths": validated_refs,
                 "character_match": character_match,
                 "status": "queued",

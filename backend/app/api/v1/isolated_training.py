@@ -18,6 +18,7 @@ import httpx
 from fastapi import (
     APIRouter,
     BackgroundTasks,
+    Depends,
     File,
     Form,
     HTTPException,
@@ -27,7 +28,9 @@ from fastapi import (
 )
 from pydantic import BaseModel, Field
 
+from backend.app.api.deps import get_current_user, require_manager_role
 from backend.app.core.config import get_settings
+from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.domain.isolated_training_catalog import (
     CATEGORIES,
     get_isolated_training_target,
@@ -171,7 +174,9 @@ def _clear_bridge_source(
 # Read endpoints
 # ----------------------------------------------------------------------
 @router.get("/styles")
-async def list_isolated_training_styles():
+async def list_isolated_training_styles(
+    current_user: UserModel = Depends(get_current_user),
+):
     """List all 18 Visual Styles + 3 Special Genres with live dataset metadata."""
     store = _store()
     styles = store.list_styles()
@@ -183,7 +188,10 @@ async def list_isolated_training_styles():
 
 
 @router.get("/{style_key}/datasets")
-async def get_isolated_training_datasets(style_key: str):
+async def get_isolated_training_datasets(
+    style_key: str,
+    current_user: UserModel = Depends(get_current_user),
+):
     """Return URLs, uploaded files, and manual notes for one isolated namespace."""
     target = _require_target(style_key)
     key = target["style_key"]
@@ -204,21 +212,32 @@ async def get_isolated_training_datasets(style_key: str):
 
 
 @router.get("/{style_key}/queue")
-async def get_isolated_training_queue(style_key: str):
+async def get_isolated_training_queue(
+    style_key: str,
+    current_user: UserModel = Depends(get_current_user),
+):
     """Backward-compatible alias of ``/datasets`` for legacy settings clients."""
-    data = await get_isolated_training_datasets(style_key)
+    data = await get_isolated_training_datasets(style_key, current_user=current_user)
     return {**data, "urls": data["items"]}
 
 
 @router.get("/{style_key}/usage")
-async def get_isolated_training_usage(style_key: str):
+async def get_isolated_training_usage(
+    style_key: str,
+    current_user: UserModel = Depends(get_current_user),
+):
     """Return the training/usage gates for one isolated namespace (default enabled)."""
     target = _require_target(style_key)
     return _store().get_usage(target["style_key"])
 
 
 @router.put("/{style_key}/usage")
-async def update_isolated_training_usage(style_key: str, req: UsageUpdateRequest):
+async def update_isolated_training_usage(
+    style_key: str,
+    req: UsageUpdateRequest,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     """Update the training/usage gates for one isolated namespace."""
     target = _require_target(style_key)
     return _store().set_usage(
@@ -232,7 +251,12 @@ async def update_isolated_training_usage(style_key: str, req: UsageUpdateRequest
 # URL ingestion
 # ----------------------------------------------------------------------
 @router.post("/{style_key}/urls", status_code=status.HTTP_201_CREATED)
-async def add_isolated_training_url(style_key: str, req: AddURLRequest):
+async def add_isolated_training_url(
+    style_key: str,
+    req: AddURLRequest,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     """Validate a YouTube URL, dedupe it inside the style, and store it as queued."""
     target = _require_target(style_key)
     store = _store()
@@ -291,7 +315,9 @@ async def add_isolated_training_file(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     target_agents: str = Form(default="director"),
+    current_user: UserModel = Depends(get_current_user),
 ):
+    require_manager_role(current_user)
     """Upload a reference document (.pdf/.txt/.md/.docx) or a training clip (.mp4).
 
     ``.mp4`` is accepted by every isolated-training card (all 23), where
@@ -432,7 +458,12 @@ def _process_video_item(style_key: str, item_id: int) -> None:
 # Manual notes
 # ----------------------------------------------------------------------
 @router.post("/{style_key}/notes", status_code=status.HTTP_201_CREATED)
-async def add_isolated_training_note(style_key: str, req: AddNoteRequest):
+async def add_isolated_training_note(
+    style_key: str,
+    req: AddNoteRequest,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     target = _require_target(style_key)
     store = _store()
     try:
@@ -449,8 +480,12 @@ async def add_isolated_training_note(style_key: str, req: AddNoteRequest):
 
 @router.put("/{style_key}/notes/{note_id}")
 async def update_isolated_training_note(
-    style_key: str, note_id: int, req: UpdateNoteRequest
+    style_key: str,
+    note_id: int,
+    req: UpdateNoteRequest,
+    current_user: UserModel = Depends(get_current_user),
 ):
+    require_manager_role(current_user)
     target = _require_target(style_key)
     store = _store()
     try:
@@ -491,22 +526,43 @@ def _delete_dataset_item(style_key: str, item_type: str, item_id: int) -> dict[s
 
 
 @router.delete("/{style_key}/urls/{url_id}")
-async def delete_isolated_training_url(style_key: str, url_id: int):
+async def delete_isolated_training_url(
+    style_key: str,
+    url_id: int,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     return _delete_dataset_item(style_key, "url", url_id)
 
 
 @router.delete("/{style_key}/files/{file_id}")
-async def delete_isolated_training_file(style_key: str, file_id: int):
+async def delete_isolated_training_file(
+    style_key: str,
+    file_id: int,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     return _delete_dataset_item(style_key, "file", file_id)
 
 
 @router.delete("/{style_key}/notes/{note_id}")
-async def delete_isolated_training_note(style_key: str, note_id: int):
+async def delete_isolated_training_note(
+    style_key: str,
+    note_id: int,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     return _delete_dataset_item(style_key, "note", note_id)
 
 
 @router.delete("/{style_key}/items/{item_type}/{item_id}")
-async def delete_isolated_training_item(style_key: str, item_type: str, item_id: int):
+async def delete_isolated_training_item(
+    style_key: str,
+    item_type: str,
+    item_id: int,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     if item_type not in ("url", "file", "note"):
         raise HTTPException(status_code=400, detail="item_type harus url, file, atau note.")
     return _delete_dataset_item(style_key, item_type, item_id)
@@ -520,7 +576,9 @@ async def train_isolated_style(
     style_key: str,
     req: TrainRequest,
     background_tasks: BackgroundTasks,
+    current_user: UserModel = Depends(get_current_user),
 ):
+    require_manager_role(current_user)
     """Trigger director-only asynchronous training for every dataset item in a style."""
     target = _require_target(style_key)
     key = target["style_key"]

@@ -11,10 +11,14 @@ import sqlite3
 import uuid
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
+from sqlalchemy.ext.asyncio import AsyncSession
 
+from backend.app.api.deps import get_current_user, get_session
+from backend.app.api.v1.projects import verify_project_access
 from backend.app.api.v1.render_settings import get_db
+from backend.app.infrastructure.database.models.auth import UserModel
 
 router = APIRouter(prefix="/projects", tags=["Video Portals"])
 
@@ -123,7 +127,12 @@ def _seed_if_needed(conn: sqlite3.Connection, project_id: str) -> None:
 
 
 @router.get("/{project_id}/video-portals", status_code=status.HTTP_200_OK)
-def list_video_portals(project_id: str):
+async def list_video_portals(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    await verify_project_access(project_id, current_user, session)
     conn = get_db()
     try:
         _ensure_schema(conn)
@@ -141,7 +150,13 @@ def list_video_portals(project_id: str):
 
 
 @router.post("/{project_id}/video-portals", status_code=status.HTTP_201_CREATED)
-def create_video_portal(project_id: str, payload: VideoPortalCreate):
+async def create_video_portal(
+    project_id: str,
+    payload: VideoPortalCreate,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    await verify_project_access(project_id, current_user, session, require_manage=True)
     name = payload.name.strip()
     url = _normalize_url(payload.url)
     if not name:
@@ -179,7 +194,13 @@ def create_video_portal(project_id: str, payload: VideoPortalCreate):
 
 
 @router.delete("/{project_id}/video-portals/{portal_id}", status_code=status.HTTP_200_OK)
-def delete_video_portal(project_id: str, portal_id: str):
+async def delete_video_portal(
+    project_id: str,
+    portal_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    await verify_project_access(project_id, current_user, session, require_manage=True)
     conn = get_db()
     try:
         _ensure_schema(conn)

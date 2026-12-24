@@ -6,6 +6,8 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from backend.app.services.flow_observability import record_flow_metric
+
 
 class WorkerPoolService:
     """Manages multi-account worker leases with SQLite WAL + BEGIN IMMEDIATE atomicity."""
@@ -77,6 +79,8 @@ class WorkerPoolService:
                     )
 
                 await conn.execute(text("COMMIT"))
+                if recovered_count > 0:
+                    record_flow_metric("lease_recoveries", recovered_count)
                 return recovered_count
             except Exception:
                 await conn.execute(text("ROLLBACK"))

@@ -10,11 +10,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
 from backend.app.api.deps import get_current_user, get_session
-from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, check_socks5_health, get_cached_socks5_health
+from backend.app.core.proxy_health import (
+    DEFAULT_SOCKS5_URL,
+    get_cached_socks5_health,
+    resolve_egress_mode,
+)
 from backend.app.infrastructure.database.models.auth import ProjectMemberModel, UserModel
 from backend.app.infrastructure.database.models.project import ProjectModel
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
-from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt, COMPILER_VERSION, flow_job_provenance_fields
+from backend.app.domain.flow_image_prompt_compiler import (
+    ALLOWED_ASPECT_RATIOS,
+    COMPILER_VERSION,
+    compile_flow_image_prompt,
+    flow_job_provenance_fields,
+)
+from backend.app.services.flow_observability import (
+    build_flow_attempt_event,
+    emit_flow_attempt_log,
+    extract_source_fields_used,
+    get_flow_metrics_snapshot,
+    record_flow_metric,
+    sanitize_provider_error,
+)
 from backend.app.services.prompt_audit import write_prompt_audit
 from backend.app.infrastructure.database.models.flow import (
     FlowAccountModel,
@@ -32,7 +49,10 @@ router = APIRouter(prefix="/api/flow", tags=["Google Flow Automation Pool"])
 # ==============================================================================
 class FlowJobCreateRequest(BaseModel):
     prompt: str = Field(..., min_length=1, description="Prompt visual scene untuk di-generate Google Flow")
-    aspect_ratio: str = Field(default="16:9", description="Rasio aspek: 16:9, 3:4, 1:1, 9:16, atau 4:3")
+    aspect_ratio: str = Field(
+        default="16:9",
+        description=f"Rasio aspek: {', '.join(sorted(ALLOWED_ASPECT_RATIOS))} (atau rasio sinematik 2.39:1)",
+    )
     reference_image_paths: list[str] | None = Field(default=None, description="Path lokal gambar referensi")
     project_id: uuid.UUID | None = Field(default=None, description="Project ID konteks")
     scene_id: uuid.UUID | None = Field(default=None, description="Scene ID konteks")
@@ -110,12 +130,21 @@ async def get_proxy_status(
     session: AsyncSession = Depends(get_session),
     current_user: UserModel = Depends(get_current_user),
 ) -> dict[str, Any]:
-    """Check live connectivity and RFC 1928 handshake to the Android SOCKS5 proxy."""
+    """Report SOCKS5 tunnel health for the configured single egress path."""
     stmt = select(FlowSettingModel).where(FlowSettingModel.key == "socks5_proxy")
     res = await session.execute(stmt)
     setting = res.scalar_one_or_none()
     proxy_url = setting.value if setting and setting.value else DEFAULT_SOCKS5_URL
-    return get_cached_socks5_health(proxy_url, ttl_seconds=5.0)
+    health = get_cached_socks5_health(proxy_url, ttl_seconds=5.0)
+    health["egress_mode"] = resolve_egress_mode(proxy_url)
+    return health
+
+
+def _clean_field(value: Any) -> str:
+    if value is None:
+        return ""
+    text = " ".join(str(value).split())
+    return "" if text.lower() in ("none", "null", "undefined") else text
 
 
 @router.post("/images/generate", status_code=status.HTTP_201_CREATED)
@@ -138,28 +167,44 @@ async def create_flow_job(
         shot = (await session.execute(select(ShotModel).where(ShotModel.id == request.shot_id))).scalar_one_or_none()
         if not shot or not request.scene_id or shot.scene_id != request.scene_id:
             raise HTTPException(status_code=422, detail="shot_id does not belong to scene")
-    valid_aspect_ratios = ["16:9", "3:4", "1:1", "9:16", "4:3"]
-    aspect_ratio = request.aspect_ratio if request.aspect_ratio in valid_aspect_ratios else "16:9"
-    scene_data = ({"slugline": getattr(scene, "slugline", ""),
-                   "narrative_goal": getattr(scene, "narrative_goal", ""),
-                   "scene_metadata": getattr(scene, "scene_metadata", None) or {}} if scene else {})
-    shot_data = ({"shot_number": getattr(shot, "shot_number", ""),
-                  "camera_code": getattr(shot, "camera_code", ""),
-                  "lens_code": getattr(shot, "lens_code", ""),
-                  "comp_code": getattr(shot, "comp_code", ""),
-                  "light_code": getattr(shot, "light_code", ""),
-                  "action_description": getattr(shot, "action_description", "")} if shot else {})
+    scene_data = ({
+        "slugline": _clean_field(getattr(scene, "slugline", None)),
+        "narrative_goal": _clean_field(getattr(scene, "narrative_goal", None)),
+        "scene_metadata": getattr(scene, "scene_metadata", None) or {},
+    } if scene else {})
+    shot_data = ({
+        "shot_number": _clean_field(getattr(shot, "shot_number", None)),
+        "camera_code": _clean_field(getattr(shot, "camera_code", None)),
+        "lens_code": _clean_field(getattr(shot, "lens_code", None)),
+        "comp_code": _clean_field(getattr(shot, "comp_code", None)),
+        "light_code": _clean_field(getattr(shot, "light_code", None)),
+        "action_description": _clean_field(getattr(shot, "action_description", None)),
+    } if shot else {})
     references = request.reference_image_paths or []
+    camera_tokens = " ".join(
+        tok for tok in (shot_data.get(k, "") for k in ("camera_code", "lens_code", "comp_code", "light_code")) if tok
+    )
+    scene_scope_text = " ".join(
+        part for part in (scene_data.get("slugline", ""), scene_data.get("narrative_goal", "")) if part
+    )
     compiled = compile_flow_image_prompt(
-        raw_prompt=request.prompt, scope_mode="shot_scope" if shot else "scene_scope",
-        scene=scene_data, shot=shot_data, aspect_ratio=aspect_ratio, anchors=references,
-        project={"project_id": str(request.project_id)}, scene_id=str(request.scene_id) if scene else None,
+        raw_prompt=request.prompt,
+        scope_mode="shot_scope" if shot else "scene_scope",
+        scene=scene_data,
+        shot=shot_data,
+        aspect_ratio=request.aspect_ratio,
+        anchors=references,
+        project={"project_id": str(request.project_id)},
+        scene_id=str(request.scene_id) if scene else None,
         shot_id=str(request.shot_id) if shot else None,
-        source_map={"scene_scope": " ".join((scene_data.get("slugline", ""), scene_data.get("narrative_goal", ""))).strip(),
-                    "camera": " ".join(str(shot_data.get(k, "")) for k in ("camera_code", "lens_code", "comp_code", "light_code")).strip()},
-        camera=" ".join(str(shot_data.get(k, "")) for k in ("camera_code", "lens_code", "comp_code", "light_code")).strip(),
-        character_dna="", state="", style="", rag="",
-        dialogue=getattr(shot, "dialogue", "") if shot else "",
+        source_map={"scene_scope": scene_scope_text, "camera": camera_tokens},
+        camera=camera_tokens,
+        character_dna="",
+        state="",
+        style="",
+        rag="",
+        dialogue=_clean_field(getattr(shot, "dialogue", None)) if shot else "",
+        trace_id=uuid.uuid4().hex[:32],
     )
     # Pre-Flight SOCKS5 Fail-Fast Check (with 3s cache to prevent contention)
     stmt_proxy = select(FlowSettingModel).where(FlowSettingModel.key == "socks5_proxy")
@@ -206,13 +251,14 @@ async def create_flow_job(
     )
 
     try:
+        write_prompt_audit(job, compiled)
+    except Exception as audit_exc:
+        logger.warning("flow_prompt_audit_write_failed", error_type=type(audit_exc).__name__)
+
+    try:
         session.add(job)
         await session.commit()
         await session.refresh(job)
-        try:
-            write_prompt_audit(job, compiled)
-        except OSError as audit_exc:
-            logger.warning("flow_prompt_audit_write_failed", error_type=type(audit_exc).__name__)
     except Exception as exc:
         await session.rollback()
         logger.error("flow_job_enqueue_failed", error_type=type(exc).__name__, project_id=str(request.project_id))
@@ -224,17 +270,40 @@ async def create_flow_job(
             },
         )
 
+    egress_mode = resolve_egress_mode(proxy_url)
+    enqueue_event = build_flow_attempt_event(
+        trace_id=compiled["trace_id"],
+        job_id=str(job.id),
+        scene_id=str(job.scene_id) if job.scene_id else None,
+        shot_id=str(job.shot_id) if job.shot_id else None,
+        attempt=0,
+        provider="google_flow",
+        prompt=compiled["final_prompt"],
+        prompt_hash=compiled["final_prompt_sha256"],
+        source_fields_used=extract_source_fields_used(compiled),
+        egress_mode=egress_mode,
+        http_status=status.HTTP_201_CREATED,
+        duration_ms=0.0,
+    )
+    emit_flow_attempt_log(logger, enqueue_event)
+    record_flow_metric("jobs_submitted", 1)
+
     logger.info(
         "flow_job_enqueued",
         job_id=str(job.id),
         user_id=str(current_user.id),
-        project_id=str(job.project_id), prompt_hash=compiled["snapshot_hash"],
+        project_id=str(job.project_id),
+        prompt_hash=compiled["snapshot_hash"],
+        trace_id=compiled["trace_id"],
+        egress_mode=egress_mode,
     )
 
     return {
         "status": "success",
         "job_id": str(job.id),
         "job_status": job.status,
+        "trace_id": compiled["trace_id"],
+        "aspect_ratio": job.aspect_ratio,
         "message": "Job successfully placed into Google Flow queue.",
     }
 
@@ -270,9 +339,11 @@ async def get_flow_job(
         "output_filename": job.output_filename,
         "image_url": job.image_url,
         "debug_screenshot_url": job.debug_screenshot_url,
-        "error_message": job.error_message,
+        "error_message": sanitize_provider_error(job.error_message),
         "retry_count": job.retry_count,
         "max_retries": job.max_retries,
+        "trace_id": job.trace_id or job.prompt_trace_id,
+        "artifact_checksum": job.artifact_checksum,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
@@ -352,7 +423,7 @@ async def list_recent_jobs(
                 "assigned_account_id": j.assigned_account_id,
                 "image_url": j.image_url,
                 "debug_screenshot_url": j.debug_screenshot_url,
-                "error_message": j.error_message,
+                "error_message": sanitize_provider_error(j.error_message),
                 "retry_count": j.retry_count,
                 "created_at": j.created_at.isoformat() if j.created_at else None,
                 "completed_at": j.completed_at.isoformat() if j.completed_at else None,
@@ -390,7 +461,7 @@ async def list_accounts(
                 "daily_count": a.daily_count,
                 "total_count": a.total_count,
                 "consecutive_failures": a.consecutive_failures,
-                "last_error": a.last_error,
+                "last_error": sanitize_provider_error(a.last_error),
                 "last_used_at": a.last_used_at.isoformat() if a.last_used_at else None,
                 "updated_at": a.updated_at.isoformat() if a.updated_at else None,
             }
@@ -488,17 +559,20 @@ async def reset_account(
 @router.post("/accounts/{account_id}/test", status_code=status.HTTP_201_CREATED)
 async def test_account_generate(
     account_id: int,
+    project_id: uuid.UUID | None = None,
     session: AsyncSession = Depends(get_session),
     current_user: UserModel = Depends(get_current_user),
 ) -> dict[str, Any]:
     """Submit a lightweight test job assigned specifically to this account."""
+    if project_id is not None:
+        await _require_project_access(session, project_id, current_user)
     # Pre-Flight SOCKS5 Fail-Fast Check
     stmt_proxy = select(FlowSettingModel).where(FlowSettingModel.key == "socks5_proxy")
     res_proxy = await session.execute(stmt_proxy)
     setting_proxy = res_proxy.scalar_one_or_none()
     proxy_url = setting_proxy.value if setting_proxy and setting_proxy.value else DEFAULT_SOCKS5_URL
 
-    health = check_socks5_health(proxy_url)
+    health = get_cached_socks5_health(proxy_url, ttl_seconds=3.0)
     if not health["healthy"]:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -541,22 +615,36 @@ async def test_account_generate(
         f"8k resolution photorealistic test render for {account.label}."
     )
 
+    compiled = compile_flow_image_prompt(
+        raw_prompt=test_prompt,
+        scope_mode="single_block",
+        aspect_ratio="16:9",
+        project_id=str(project_id) if project_id else None,
+        trace_id=uuid.uuid4().hex[:32],
+    )
+
     job = FlowImageJobModel(
         id=uuid.uuid4(),
-        prompt=test_prompt,
-        aspect_ratio="16:9",
+        project_id=project_id,
+        prompt=compiled["final_prompt"],
+        aspect_ratio=compiled["aspect_ratio"],
         preferred_account_id=account_id,
         status="queued",
         retry_count=0,
         max_retries=2,
         created_at=datetime.now(timezone.utc),
+        **flow_job_provenance_fields(compiled, project_id=str(project_id) if project_id else None),
     )
+
+    try:
+        write_prompt_audit(job, compiled)
+    except Exception as audit_exc:
+        logger.warning("flow_prompt_audit_write_failed", error_type=type(audit_exc).__name__)
 
     try:
         session.add(job)
         await session.commit()
         await session.refresh(job)
-        write_prompt_audit(job, compiled)
     except Exception as exc:
         await session.rollback()
         logger.error("flow_job_enqueue_failed", error=str(exc))
@@ -568,11 +656,39 @@ async def test_account_generate(
             },
         )
 
+    egress_mode = resolve_egress_mode(proxy_url)
+    enqueue_event = build_flow_attempt_event(
+        trace_id=compiled["trace_id"],
+        job_id=str(job.id),
+        scene_id=None,
+        shot_id=None,
+        attempt=0,
+        provider="google_flow",
+        prompt=compiled["final_prompt"],
+        prompt_hash=compiled["final_prompt_sha256"],
+        source_fields_used=extract_source_fields_used(compiled),
+        egress_mode=egress_mode,
+        http_status=status.HTTP_201_CREATED,
+        duration_ms=0.0,
+    )
+    emit_flow_attempt_log(logger, enqueue_event)
+    record_flow_metric("jobs_submitted", 1)
+
+    logger.info(
+        "flow_job_enqueued",
+        job_id=str(job.id),
+        user_id=str(current_user.id),
+        project_id=str(job.project_id) if job.project_id else None,
+        trace_id=compiled["trace_id"],
+        egress_mode=egress_mode,
+    )
+
     return {
         "status": "success",
         "message": f"Test job enqueued specifically for {account.label}.",
         "job_id": str(job.id),
         "preferred_account_id": account_id,
+        "trace_id": compiled["trace_id"],
     }
 
 
@@ -587,9 +703,11 @@ async def get_settings_endpoint(
     settings = result.scalars().all()
 
     data = {s.key: s.value for s in settings}
+    proxy_url = data.get("socks5_proxy") or DEFAULT_SOCKS5_URL
     return {
         "settings": {
-            "socks5_proxy": data.get("socks5_proxy") or DEFAULT_SOCKS5_URL,
+            "socks5_proxy": proxy_url,
+            "egress_mode": resolve_egress_mode(proxy_url),
             "batch_size_per_account": int(data.get("batch_size_per_account", 1)),
             "min_delay_sec": int(data.get("min_delay_sec", 5)),
             "max_delay_sec": int(data.get("max_delay_sec", 12)),
@@ -639,11 +757,13 @@ async def update_settings_endpoint(
     result = await session.execute(stmt)
     all_settings = result.scalars().all()
     data = {s.key: s.value for s in all_settings}
+    proxy_url = data.get("socks5_proxy") or DEFAULT_SOCKS5_URL
 
     return {
         "status": "success",
         "settings": {
-            "socks5_proxy": data.get("socks5_proxy") or DEFAULT_SOCKS5_URL,
+            "socks5_proxy": proxy_url,
+            "egress_mode": resolve_egress_mode(proxy_url),
             "batch_size_per_account": int(data.get("batch_size_per_account", 1)),
             "min_delay_sec": int(data.get("min_delay_sec", 5)),
             "max_delay_sec": int(data.get("max_delay_sec", 12)),
@@ -651,4 +771,35 @@ async def update_settings_endpoint(
             "worker_enabled": data.get("worker_enabled", "true").lower() == "true",
             "target_resolution": _normalize_target_resolution(data.get("target_resolution")),
         },
+    }
+
+
+@router.get("/metrics", status_code=status.HTTP_200_OK)
+async def get_flow_metrics(
+    session: AsyncSession = Depends(get_session),
+    current_user: UserModel = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return live Google Flow queue/account counts and in-process worker telemetry."""
+    job_rows = (
+        await session.execute(
+            select(FlowImageJobModel.status, func.count(FlowImageJobModel.id)).group_by(
+                FlowImageJobModel.status
+            )
+        )
+    ).all()
+    job_counts = {str(st): int(cnt) for st, cnt in job_rows}
+
+    acc_rows = (
+        await session.execute(
+            select(FlowAccountModel.status, func.count(FlowAccountModel.id)).group_by(
+                FlowAccountModel.status
+            )
+        )
+    ).all()
+    account_counts = {str(st): int(cnt) for st, cnt in acc_rows}
+
+    return {
+        "job_counts": job_counts,
+        "account_counts": account_counts,
+        "worker_telemetry": get_flow_metrics_snapshot(),
     }

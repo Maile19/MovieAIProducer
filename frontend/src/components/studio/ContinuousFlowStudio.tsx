@@ -46,14 +46,14 @@ export function ContinuousFlowStudio({
   const [sourceMetadata, setSourceMetadata] = useState<any>(null);
 
   useEffect(() => {
-    fetch("/api/v1/chains/strategy-status")
+    fetch("/api/v1/chains/strategy-status", { credentials: "include" })
       .then((res) => res.json())
       .then((data) => setStrategyStatus(data))
       .catch(() => {});
   }, []);
 
   const refreshChain = useCallback(async (cid: string) => {
-    const res = await fetch(`/api/v1/chains/${cid}`, { cache: "no-store" });
+    const res = await fetch(`/api/v1/chains/${cid}`, { cache: "no-store", credentials: "include" });
     if (res.ok) {
       const data = await res.json();
       setChainStatus(data.status);
@@ -78,6 +78,7 @@ export function ContinuousFlowStudio({
     try {
       const res = await fetch("/api/v1/chains/compile", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           project_id: projectId,
@@ -112,7 +113,7 @@ export function ContinuousFlowStudio({
     try {
       const res = await fetch(
         `/api/v1/chains/${chainId}/run?skip_existing=${skipExisting}`,
-        { method: "POST" }
+        { method: "POST", credentials: "include" }
       );
       if (res.ok) {
         setChainStatus("RUNNING");
@@ -129,6 +130,7 @@ export function ContinuousFlowStudio({
     try {
       const res = await fetch(`/api/v1/chains/${chainId}/stitch`, {
         method: "POST",
+        credentials: "include",
       });
       const data = await res.json();
       if (res.ok) {
@@ -167,7 +169,7 @@ export function ContinuousFlowStudio({
       formData.append("file", file);
       const res = await fetch(
         `/api/v1/chains/${chainId}/segments/${segIndex}/upload-override`,
-        { method: "POST", body: formData }
+        { method: "POST", body: formData, credentials: "include" }
       );
       const data = await res.json();
       if (res.ok) {

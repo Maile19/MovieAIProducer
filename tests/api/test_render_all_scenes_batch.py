@@ -223,7 +223,7 @@ def test_full_6_account_failover_persistent_and_rate_limit_immediate_cooldown(
         """
         INSERT INTO flow_image_jobs (
             id, prompt, aspect_ratio, status, retry_count, max_retries, failed_account_ids, created_at
-        ) VALUES (?, 'Test 6 account fallback', '16:9', 'queued', 0, 3, '[]', ?)
+        ) VALUES (?, 'Test 6 account fallback', '16:9', 'queued', 0, 5, '[]', ?)
         """,
         (job_id, datetime.now(timezone.utc).isoformat()),
     )
@@ -286,8 +286,52 @@ def test_full_6_account_failover_persistent_and_rate_limit_immediate_cooldown(
     assert job_row["status"] == "failed"
     assert job_row["retry_count"] == 5
     assert json.loads(job_row["failed_account_ids"]) == [1, 2, 3, 4, 5, 6]
-    for acc_id in range(1, 7):
-        assert f"Akun #{acc_id}" in (job_row["error_message"] or "")
+    assert "RETRY_BUDGET_EXHAUSTED" in (job_row["error_message"] or "")
+    assert "Akun #6" in (job_row["error_message"] or "")
+    conn.close()
+
+
+def test_exhausted_retry_budget_terminates_correctly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Confirm that exhausted retry budgets terminate immediately with RETRY_BUDGET_EXHAUSTED."""
+    db_path = tmp_path / "budget_exhausted.db"
+    _create_isolated_batch_db(db_path, all_six_active=True)
+    monkeypatch.setattr(fiw, "DB_PATH", db_path)
+
+    with fiw._FAILED_ACCOUNTS_LOCK:
+        fiw._FAILED_ACCOUNTS_BY_JOB.clear()
+        fiw._FAILED_ACCOUNT_ORDER_BY_JOB.clear()
+
+    job_id = str(uuid.uuid4())
+    conn = fiw.get_db_connection()
+    conn.execute(
+        """
+        INSERT INTO flow_image_jobs (
+            id, prompt, aspect_ratio, status, retry_count, max_retries, failed_account_ids, created_at
+        ) VALUES (?, 'Test exhausted budget', '16:9', 'queued', 2, 2, '[1, 2]', ?)
+        """,
+        (job_id, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+
+    outcome = fiw.handle_job_failure_and_failover(
+        conn,
+        job_id,
+        3,
+        "Timeout on Akun #3",
+        cooldown_minutes=15,
+    )
+    assert outcome == "failed"
+
+    row = conn.execute(
+        "SELECT status, retry_count, failed_account_ids, error_message FROM flow_image_jobs WHERE id = ?",
+        (job_id,),
+    ).fetchone()
+    assert row["status"] == "failed"
+    assert row["retry_count"] == 2
+    assert "RETRY_BUDGET_EXHAUSTED" in (row["error_message"] or "")
+    assert "Akun #3" in (row["error_message"] or "")
     conn.close()
 
 

@@ -17,7 +17,15 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
-FLOW_ANCHOR_CACHE_DIR = Path("/tmp/flow_anchor_cache")
+FLOW_ANCHOR_CACHE_DIR = Path(
+    os.environ.get("FLOW_ANCHOR_CACHE_DIR") or "/tmp/flow_anchor_cache"
+)
+
+
+def get_anchor_cache_dir() -> Path:
+    """Resolve anchor cache directory from FLOW_ANCHOR_CACHE_DIR at runtime."""
+    raw = (os.environ.get("FLOW_ANCHOR_CACHE_DIR") or "").strip()
+    return Path(raw).expanduser() if raw else FLOW_ANCHOR_CACHE_DIR
 
 
 def get_optimized_anchor_path(orig_path: str) -> str:
@@ -32,13 +40,14 @@ def get_optimized_anchor_path(orig_path: str) -> str:
         if os.path.getsize(orig_path) <= 1024:
             return orig_path
 
-        FLOW_ANCHOR_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        cache_dir = get_anchor_cache_dir()
+        cache_dir.mkdir(parents=True, exist_ok=True)
 
         with open(orig_path, "rb") as f:
             content = f.read()
 
         file_hash = hashlib.sha256(content).hexdigest()
-        cached_path = FLOW_ANCHOR_CACHE_DIR / f"{file_hash}.jpg"
+        cached_path = cache_dir / f"{file_hash}.jpg"
 
         if cached_path.exists() and cached_path.stat().st_size > 1024:
             return str(cached_path)
@@ -54,7 +63,7 @@ def get_optimized_anchor_path(orig_path: str) -> str:
                 new_h = max(1, int(orig_h * scale))
                 rgb_img = rgb_img.resize((new_w, new_h), Image.Resampling.LANCZOS)
 
-            tmp_target = FLOW_ANCHOR_CACHE_DIR / f"tmp_{file_hash}.jpg"
+            tmp_target = cache_dir / f"tmp_{file_hash}.jpg"
             rgb_img.save(tmp_target, format="JPEG", quality=93, optimize=True)
             tmp_target.replace(cached_path)
 

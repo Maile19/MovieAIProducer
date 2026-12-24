@@ -418,6 +418,7 @@ export default function CharacterMatrixTab({
     async function syncGlobalProvider() {
       try {
         const res = await fetch(`/api/v1/projects/${projectId}/render-provider`, {
+          credentials: "include",
           headers: { Accept: "application/json" },
         });
         if (res.ok) {
@@ -983,6 +984,7 @@ export default function CharacterMatrixTab({
             const job = await api.flow.getJob(jobId);
             if (job.status === "completed" && job.image_url) {
               clearInterval(pollInterval);
+              activePollersRef.current.delete(jobId);
               const attachRes = await api.bible.attachCharacterPreviewJob(projectId, {
                 preview_token: currentToken,
                 job_id: jobId,
@@ -1017,8 +1019,31 @@ export default function CharacterMatrixTab({
                   handleGeneratePreview("front");
                 }, 150);
               }
+            } else if (job.status === "completed") {
+              clearInterval(pollInterval);
+              activePollersRef.current.delete(jobId);
+              const missingImgMsg = "Google Flow selesai tanpa file gambar yang valid.";
+              setPreviewError(missingImgMsg);
+              setPreviewErrorMsg(missingImgMsg);
+              setPreviewStatusText("");
+              setIsPreviewGenerating(false);
+              setIsRollingCloseup(false);
+              setIsRollingExpression(false);
+              setIsRollingFront(false);
+            } else if (job.status === "cancelled") {
+              clearInterval(pollInterval);
+              activePollersRef.current.delete(jobId);
+              const cancelMsg = job.error_message || "Job Google Flow dibatalkan.";
+              setPreviewError(cancelMsg);
+              setPreviewErrorMsg(cancelMsg);
+              setPreviewStatusText("");
+              setIsPreviewGenerating(false);
+              setIsRollingCloseup(false);
+              setIsRollingExpression(false);
+              setIsRollingFront(false);
             } else if (job.status === "failed") {
               clearInterval(pollInterval);
+              activePollersRef.current.delete(jobId);
               const jErr = job.error_message || "Generasi preview Flow gagal.";
               if (isProxyOfflineError(jErr)) {
                 setProxyOfflineAlert({
@@ -1032,6 +1057,7 @@ export default function CharacterMatrixTab({
                 setPreviewError(jErr);
                 setPreviewErrorMsg(jErr);
               }
+              setPreviewStatusText("");
               setIsPreviewGenerating(false);
               setIsRollingCloseup(false);
               setIsRollingExpression(false);
@@ -1042,9 +1068,12 @@ export default function CharacterMatrixTab({
               );
               if (elapsedSec > 450 || pollCount > 150) {
                 clearInterval(pollInterval);
+                activePollersRef.current.delete(jobId);
+                api.flow.cancelJob(jobId).catch(() => undefined);
                 const timeoutMsg = "Waktu tunggu antrean Google Flow habis (450s).";
                 setPreviewError(timeoutMsg);
                 setPreviewErrorMsg(timeoutMsg);
+                setPreviewStatusText("");
                 setIsPreviewGenerating(false);
                 setIsRollingCloseup(false);
                 setIsRollingExpression(false);
@@ -1053,6 +1082,7 @@ export default function CharacterMatrixTab({
             }
           } catch (pollErr: any) {
             clearInterval(pollInterval);
+            activePollersRef.current.delete(jobId);
             const pErrMsg = pollErr?.response?.data?.detail || pollErr?.message || "Gagal memeriksa status job Flow.";
             setPreviewError(pErrMsg);
             setPreviewErrorMsg(pErrMsg);
@@ -1062,6 +1092,7 @@ export default function CharacterMatrixTab({
             setIsRollingFront(false);
           }
         }, 3000);
+        activePollersRef.current.set(jobId, pollInterval);
       }
     } catch (err: any) {
       console.error("Preview error:", err);
@@ -1586,10 +1617,12 @@ export default function CharacterMatrixTab({
               [targetKey]: `Google Flow sedang memproses canvas (${initialElapsed}s)...`,
             }));
 
+            let consecutivePollErrors = 0;
             const pollTimer = setInterval(async () => {
               const elapsedSec = Math.max(0, Math.round((Date.now() - startTimeMs) / 1000));
               try {
                 const j = await api.flow.getJob(job.job_id);
+                consecutivePollErrors = 0;
                 if (j.status === "completed" && j.image_url) {
                   clearInterval(pollTimer);
                   activePollersRef.current.delete(job.job_id);
@@ -1610,6 +1643,24 @@ export default function CharacterMatrixTab({
                     await onRefresh({ silent: true });
                   }
                   fetchPrompts(charId);
+                } else if (j.status === "completed") {
+                  clearInterval(pollTimer);
+                  activePollersRef.current.delete(job.job_id);
+                  setRenderingTargets((prev) => ({ ...prev, [targetKey]: false }));
+                  setPollStatus((prev) => ({ ...prev, [targetKey]: "" }));
+                  setTargetErrors((prev) => ({
+                    ...prev,
+                    [targetKey]: "Google Flow selesai tanpa file gambar yang valid.",
+                  }));
+                } else if (j.status === "cancelled") {
+                  clearInterval(pollTimer);
+                  activePollersRef.current.delete(job.job_id);
+                  setRenderingTargets((prev) => ({ ...prev, [targetKey]: false }));
+                  setPollStatus((prev) => ({ ...prev, [targetKey]: "" }));
+                  setTargetErrors((prev) => ({
+                    ...prev,
+                    [targetKey]: j.error_message || "Job Google Flow dibatalkan.",
+                  }));
                 } else if (j.status === "failed") {
                   clearInterval(pollTimer);
                   activePollersRef.current.delete(job.job_id);
@@ -1627,6 +1678,7 @@ export default function CharacterMatrixTab({
                   if (elapsedSec > 450) {
                     clearInterval(pollTimer);
                     activePollersRef.current.delete(job.job_id);
+                    api.flow.cancelJob(job.job_id).catch(() => undefined);
                     setRenderingTargets((prev) => ({ ...prev, [targetKey]: false }));
                     setPollStatus((prev) => ({ ...prev, [targetKey]: "" }));
                     setTargetErrors((prev) => ({
@@ -1635,8 +1687,18 @@ export default function CharacterMatrixTab({
                     }));
                   }
                 }
-              } catch {
-                // Polling transient error
+              } catch (pollErr: any) {
+                consecutivePollErrors += 1;
+                if (consecutivePollErrors >= 5) {
+                  clearInterval(pollTimer);
+                  activePollersRef.current.delete(job.job_id);
+                  setRenderingTargets((prev) => ({ ...prev, [targetKey]: false }));
+                  setPollStatus((prev) => ({ ...prev, [targetKey]: "" }));
+                  setTargetErrors((prev) => ({
+                    ...prev,
+                    [targetKey]: pollErr?.message || "Gagal memeriksa status job Google Flow.",
+                  }));
+                }
               }
             }, 3000);
 
@@ -2012,6 +2074,26 @@ export default function CharacterMatrixTab({
                   }
                 }
                 resolve(true);
+              } else if (job.status === "completed") {
+                clearInterval(pollInterval);
+                activePollersRef.current.delete(jobId);
+                setRenderingTargets((prev) => ({ ...prev, [targetKey]: false }));
+                setPollStatus((prev) => ({ ...prev, [targetKey]: "" }));
+                setTargetErrors((prev) => ({
+                  ...prev,
+                  [targetKey]: "Google Flow selesai tanpa file gambar yang valid.",
+                }));
+                resolve(false);
+              } else if (job.status === "cancelled") {
+                clearInterval(pollInterval);
+                activePollersRef.current.delete(jobId);
+                setRenderingTargets((prev) => ({ ...prev, [targetKey]: false }));
+                setPollStatus((prev) => ({ ...prev, [targetKey]: "" }));
+                setTargetErrors((prev) => ({
+                  ...prev,
+                  [targetKey]: job.error_message || "Job Google Flow dibatalkan.",
+                }));
+                resolve(false);
               } else if (job.status === "failed") {
                 clearInterval(pollInterval);
                 activePollersRef.current.delete(jobId);

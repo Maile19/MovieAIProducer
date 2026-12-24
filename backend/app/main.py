@@ -29,7 +29,28 @@ from backend.app.services.isolated_training_store import IsolatedTrainingStore
 import backend.app.infrastructure.database.models  # noqa: F401  (register ORM metadata)
 
 
-FLOW_MEDIA_DIR = Path(os.environ.get("FLOW_MEDIA_DIR", "/var/www/producer-media/images"))
+def _get_flow_media_dir() -> Path:
+    raw = (os.environ.get("FLOW_MEDIA_DIR") or "/var/www/producer-media/images").strip()
+    return Path(raw)
+
+
+def _get_flow_profiles_root() -> Path:
+    flow_env = (os.environ.get("FLOW_ENV") or os.environ.get("APP_ENV") or "production").strip().lower()
+    raw = (os.environ.get("FLOW_PROFILES_ROOT") or "").strip()
+    if flow_env == "staging":
+        if not raw:
+            raise RuntimeError("Staging isolation error: FLOW_PROFILES_ROOT must be explicitly set in staging")
+        resolved = Path(raw).expanduser().resolve()
+        prod_root = Path("/opt/flow-profiles").resolve()
+        if resolved == prod_root or resolved.is_relative_to(prod_root) or prod_root.is_relative_to(resolved):
+            raise RuntimeError(
+                f"Staging isolation error: FLOW_PROFILES_ROOT ({resolved}) overlaps production profiles ({prod_root})"
+            )
+        return resolved
+    return Path(raw or "/opt/flow-profiles").expanduser()
+
+
+FLOW_MEDIA_DIR = _get_flow_media_dir()
 
 
 def _has_google_flow_auth_cookies(profile_dir: Path) -> bool:
@@ -63,12 +84,12 @@ def _seed_flow_pool_if_empty(connection) -> None:
         }
         now_dt = datetime.now(timezone.utc)
         today_str = now_dt.strftime("%Y-%m-%d")
-        profiles_root = Path("/opt/flow-profiles")
+        profiles_root = _get_flow_profiles_root()
         has_profiles_root = profiles_root.exists() and profiles_root.is_dir()
         for acc_id in range(1, 13):
             if acc_id in existing_ids:
                 continue
-            profile_dir = f"/opt/flow-profiles/akun_{acc_id}"
+            profile_dir = str(profiles_root / f"akun_{acc_id}")
             if has_profiles_root:
                 is_logged_in = _has_google_flow_auth_cookies(Path(profile_dir))
                 acc_status = "active" if is_logged_in else "need_relogin"
@@ -285,6 +306,27 @@ def _ensure_sqlite_schema_sync(connection) -> None:
                 text(
                     "CREATE INDEX IF NOT EXISTS ix_flow_image_jobs_depends_on_job_id "
                     "ON flow_image_jobs (depends_on_job_id)"
+                )
+            )
+        if "next_retry_at" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN next_retry_at DATETIME"
+                )
+            )
+        if "deadline_at" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN deadline_at DATETIME"
+                )
+            )
+        if "artifact_checksum" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN artifact_checksum VARCHAR(64)"
                 )
             )
 
@@ -533,7 +575,8 @@ def create_app() -> FastAPI:
         safe_name = Path(filename).name
         if not safe_name or safe_name in (".", "..") or safe_name != filename:
             raise HTTPException(status_code=404, detail="Media file not found.")
-        media_root = FLOW_MEDIA_DIR.resolve()
+        env_media_dir = (os.environ.get("FLOW_MEDIA_DIR") or "").strip()
+        media_root = Path(env_media_dir).resolve() if env_media_dir else FLOW_MEDIA_DIR.resolve()
         target = (media_root / safe_name).resolve()
         if target.parent != media_root or not target.is_file():
             raise HTTPException(status_code=404, detail="Media file not found.")

@@ -436,6 +436,7 @@ def test_upscale_2k_and_revert_1k_end_to_end(client: TestClient, auth_headers: d
             },
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put_cfg.status_code == 200, put_cfg.text
 
@@ -1091,6 +1092,7 @@ async def test_multi_anchor_delivery_flow_and_2k_compression_providers(
             },
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put_flow.status_code == 200
 
@@ -1254,6 +1256,7 @@ def test_downstream_batch_scope_strictly_cards_4_to_8_plus_states(
             },
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put_cfg.status_code == 200
 

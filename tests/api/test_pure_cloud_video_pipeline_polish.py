@@ -1,7 +1,11 @@
 import sqlite3
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 
+from backend.app.api.deps import get_current_user
+from backend.app.api.v1 import render_jobs as render_jobs_api
 from backend.app.db import init_db as init_db_module
 from backend.app.main import create_app
 from backend.app.services import elevenlabs_service, provider_vault, video_orchestrator
@@ -18,8 +22,16 @@ def _isolated_vault(tmp_path, monkeypatch):
     return db_path
 
 
+def _authed_app():
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
+    return app
+
+
 def test_provider_schema_enrichment():
-    with TestClient(create_app()) as client:
+    with TestClient(_authed_app()) as client:
         response = client.get("/api/v1/settings/providers")
     assert response.status_code == 200
     data = response.json()
@@ -39,7 +51,7 @@ def test_provider_schema_enrichment():
 def test_elevenlabs_put_stores_encrypted_config_and_masks_key(tmp_path, monkeypatch):
     _isolated_vault(tmp_path, monkeypatch)
 
-    with TestClient(create_app()) as client:
+    with TestClient(_authed_app()) as client:
         saved = client.put(
             "/api/v1/settings/providers/elevenlabs",
             json={
@@ -74,8 +86,9 @@ class CapturingAdapter(BaseVideoAdapter):
 def test_auto_best_reports_missing_keys(tmp_path, monkeypatch):
     _isolated_vault(tmp_path, monkeypatch)
     monkeypatch.setattr(video_orchestrator, "list_configured_provider_keys", lambda: [])
+    monkeypatch.setattr(render_jobs_api, "verify_project_access", AsyncMock())
 
-    with TestClient(create_app()) as client:
+    with TestClient(_authed_app()) as client:
         response = client.post(
             "/api/v1/projects/p1/scenes/s1/render-video",
             json={"provider_key": "auto_best", "prompt": "test"},
@@ -99,8 +112,9 @@ def test_auto_best_selects_configured_cheapest(tmp_path, monkeypatch):
         lambda key: {"api_key": "k", "base_url_override": None, "extra_config_json": "{}"},
     )
     monkeypatch.setitem(video_orchestrator.ADAPTERS, "wavespeed", CapturingAdapter)
+    monkeypatch.setattr(render_jobs_api, "verify_project_access", AsyncMock())
 
-    with TestClient(create_app()) as client:
+    with TestClient(_authed_app()) as client:
         response = client.post(
             "/api/v1/projects/p1/scenes/s1/render-video",
             json={"provider_key": "auto_best", "prompt": "test"},
@@ -147,13 +161,14 @@ def test_scene_context_fallback_and_elevenlabs_audio(tmp_path, monkeypatch):
         lambda key: {"api_key": "k", "base_url_override": None, "extra_config_json": "{}"},
     )
     monkeypatch.setitem(video_orchestrator.ADAPTERS, "sand_ai", CapturingAdapter)
+    monkeypatch.setattr(render_jobs_api, "verify_project_access", AsyncMock())
     monkeypatch.setattr(
         elevenlabs_service,
         "generate_elevenlabs_audio",
         lambda text, project_id, scene_id: "/tmp/scene_audio.mp3",
     )
 
-    with TestClient(create_app()) as client:
+    with TestClient(_authed_app()) as client:
         response = client.post(
             "/api/v1/projects/p1/scenes/s1/render-video",
             json={"engine": "magi_2", "provider_key": "sand_ai"},

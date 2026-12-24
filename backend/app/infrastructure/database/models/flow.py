@@ -198,6 +198,18 @@ class FlowImageJobModel(Base):
         server_default=text("'[]'"),
         nullable=False,
     )
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime,
+        nullable=True,
+    )
+    deadline_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime,
+        nullable=True,
+    )
+    artifact_checksum: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+    )
     batch_id: Mapped[uuid.UUID | None] = mapped_column(
         GUID,
         nullable=True,

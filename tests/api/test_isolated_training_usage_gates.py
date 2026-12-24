@@ -5,10 +5,12 @@ from __future__ import annotations
 import pytest
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.app.api.deps import get_current_user
 from backend.app.api.v1 import isolated_training as api
 from backend.app.domain.isolated_training_catalog import (
     get_isolated_training_target,
@@ -22,6 +24,9 @@ def _client(tmp_path: Path, monkeypatch) -> tuple[IsolatedTrainingStore, TestCli
     store = IsolatedTrainingStore(db_path=tmp_path / "iso.db")
     monkeypatch.setattr(api, "_store", lambda: store)
     app = FastAPI()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
     app.include_router(api.router)
     return store, TestClient(app)
 

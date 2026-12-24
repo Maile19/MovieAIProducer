@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse
 import httpx
 from PIL import Image, ImageOps
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -29,7 +29,7 @@ except Exception:
 from backend.app.api.deps import get_current_user, get_session
 from backend.app.services.scene_batch_orchestrator import stamp_project_cast_bindings_async
 from backend.app.core.config import get_settings
-from backend.app.domain.catalog import STYLE_CATALOG
+from backend.app.domain.catalog import EXTRAS_CODES, STYLE_CATALOG, normalize_extras_entries
 from backend.app.domain.character_prompt_compiler import (
     CASTING_CLOSEUP_PRESET_ID,
     DirectorCharacterDynamicSlots,
@@ -67,6 +67,11 @@ from backend.app.domain.screenwriter import (
 from backend.app.core.config import get_settings
 from backend.app.core.media_cleanup import safe_delete_old_preview_file_async
 from backend.app.services.character_bank_sync import sync_character_to_bank_async
+from backend.app.domain.flow_image_prompt_compiler import (
+    compile_flow_image_prompt,
+    flow_job_provenance_fields,
+)
+from backend.app.services.flow_observability import record_flow_metric
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, check_socks5_health, get_cached_socks5_health
 from backend.app.infrastructure.database.models.flow import FlowAccountModel, FlowImageJobModel, FlowSettingModel
 from backend.app.infrastructure.database.models.project import (
@@ -128,6 +133,16 @@ async def _assert_socks5_healthy_for_flow(session: AsyncSession) -> None:
                 "message": "Belum ada akun Google Flow aktif/terdaftar di server. Tambahkan atau aktifkan akun Google Flow terlebih dahulu atau pilih provider AI lain di Render Provider.",
             },
         )
+
+
+async def _compute_active_flow_max_retries(session: AsyncSession) -> int:
+    """Compute failover retry budget from eligible active Flow accounts only (never need_relogin)."""
+    active_acc_count = (
+        await session.execute(
+            select(func.count(FlowAccountModel.id)).where(FlowAccountModel.status == "active")
+        )
+    ).scalar() or 0
+    return max(int(active_acc_count) - 1, 0)
 
 
 class BibleUpdateRequest(BaseModel):
@@ -769,6 +784,114 @@ async def update_project_bible(
             "is_locked": bible.is_locked,
             "style_parameters": bible.style_parameters,
             "world_rules": bible.world_rules,
+            "updated_at": bible.updated_at.isoformat(),
+        }
+    }
+
+
+class ExtrasSheetItem(BaseModel):
+    code: str = Field(description="Deterministic Step 5 identifier: #Extras 01 through #Extras 08")
+    label: str = ""
+    crowd_size: str = ""
+    cultural_context: str = ""
+    spatial_placement: str = ""
+    linked_scenes: str = ""
+    notes: str = ""
+
+
+class BibleExtrasUpdateRequest(BaseModel):
+    extras: list[ExtrasSheetItem] = Field(default_factory=list)
+
+
+@router.get("/projects/{project_id}/bible/extras", status_code=status.HTTP_200_OK)
+async def get_project_bible_extras(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Return Step 5 Extras 01-08 records persisted on the project's Master Production Bible."""
+    project = await _resolve_project(project_id, session)
+    bible = (
+        await session.execute(
+            select(MasterProductionBibleModel)
+            .where(MasterProductionBibleModel.project_id == project.id)
+            .order_by(MasterProductionBibleModel.version.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    raw_extras = (
+        bible.world_rules.get("extras", [])
+        if bible and isinstance(bible.world_rules, dict)
+        else []
+    )
+    return {
+        "data": {
+            "project_id": str(project.id),
+            "codes": list(EXTRAS_CODES),
+            "extras": normalize_extras_entries(raw_extras),
+            "is_locked": bool(bible.is_locked) if bible else False,
+        }
+    }
+
+
+@router.put("/projects/{project_id}/bible/extras", status_code=status.HTTP_200_OK)
+async def update_project_bible_extras(
+    project_id: str,
+    payload: BibleExtrasUpdateRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Persist Step 5 Extras 01-08 records on the project's Master Production Bible."""
+    project = await _resolve_project(project_id, session)
+    bible = (
+        await session.execute(
+            select(MasterProductionBibleModel)
+            .where(MasterProductionBibleModel.project_id == project.id)
+            .order_by(MasterProductionBibleModel.version.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if not bible:
+        now = datetime.now(timezone.utc)
+        bible = MasterProductionBibleModel(
+            project_id=project.id,
+            version=1,
+            is_locked=False,
+            style_parameters={"master_style_code": project.target_style_code},
+            world_rules={},
+            created_at=now,
+            updated_at=now,
+        )
+        session.add(bible)
+        await session.flush()
+
+    if bible.is_locked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Master Production Bible is locked (DNA Frozen). Create a new revision before modifying Extras 01-08.",
+        )
+
+    normalized_extras = normalize_extras_entries([item.model_dump() for item in payload.extras])
+    if len(normalized_extras) != len(payload.extras):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Extras entries must use unique identifiers in #Extras 01 through #Extras 08.",
+        )
+
+    updated_rules = dict(bible.world_rules or {})
+    updated_rules["extras"] = normalized_extras
+    bible.world_rules = updated_rules
+    flag_modified(bible, "world_rules")
+    bible.updated_at = datetime.now(timezone.utc)
+    await session.commit()
+    await session.refresh(bible)
+
+    return {
+        "data": {
+            "project_id": str(project.id),
+            "codes": list(EXTRAS_CODES),
+            "extras": normalized_extras,
+            "is_locked": bible.is_locked,
             "updated_at": bible.updated_at.isoformat(),
         }
     }
@@ -2559,7 +2682,8 @@ def _url_to_local_path(url: str | None) -> str | None:
     # Media images
     if clean.startswith("/media/images/"):
         fn = clean.replace("/media/images/", "")
-        p = Path("/var/www/producer-media/images") / fn
+        media_dir = Path(os.environ.get("FLOW_MEDIA_DIR", "/var/www/producer-media/images"))
+        p = media_dir / fn
         if p.exists():
             return str(p.resolve())
 
@@ -4649,15 +4773,22 @@ async def generate_character_asset(
     dna_seed = char.dna_seed
 
     target_state = None
+    had_existing_state_url = False
     if payload.target_type == "state":
         if not payload.state_id:
             raise HTTPException(status_code=400, detail="state_id is required when target_type is 'state'")
         s_uuid = _parse_uuid(payload.state_id, "state_id")
         target_state = (
-            await session.execute(select(CharacterStateModel).where(CharacterStateModel.id == s_uuid))
+            await session.execute(
+                select(CharacterStateModel).where(
+                    CharacterStateModel.id == s_uuid,
+                    CharacterStateModel.character_id == char.id,
+                )
+            )
         ).scalar_one_or_none()
         if not target_state:
-            raise HTTPException(status_code=404, detail="Character state not found")
+            raise HTTPException(status_code=404, detail="Character state not found for this character")
+        had_existing_state_url = bool((target_state.image_url or "").strip())
 
     slot_to_compile = "state" if payload.target_type == "state" else (payload.angle or "front")
     normalized_slot = _normalize_sheet_slot(slot_to_compile)
@@ -4766,7 +4897,60 @@ async def generate_character_asset(
     # 3. Google Flow Asynchronous Queue
     if normalize_provider_id(prov) == "google-flow":
         await _assert_socks5_healthy_for_flow(session)
+        flow_max_retries = await _compute_active_flow_max_retries(session)
         parsed_state_id = _parse_uuid(payload.state_id, "state_id") if payload.state_id else None
+        if payload.target_type == "state" and parsed_state_id is not None:
+            existing_job = (
+                await session.execute(
+                    select(FlowImageJobModel).where(
+                        FlowImageJobModel.character_id == char.id,
+                        FlowImageJobModel.target_type == "state",
+                        FlowImageJobModel.state_id == parsed_state_id,
+                        FlowImageJobModel.status.in_(("queued", "processing")),
+                    ).order_by(FlowImageJobModel.created_at.desc()).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_job is not None:
+                return {
+                    "status": existing_job.status,
+                    "job_id": str(existing_job.id),
+                    "deduplicated": True,
+                    "provider": "google_flow",
+                    "target_type": payload.target_type,
+                    "angle": angle_key,
+                    "state_id": payload.state_id,
+                    "trace_id": existing_job.trace_id or existing_job.prompt_trace_id,
+                    "anchors_used": anchors_used,
+                    "dna_seed": dna_seed,
+                    "compiled_prompt": existing_job.prompt or prompt,
+                    "message": "Existing active Google Flow job reused for this character state",
+                }
+        elif payload.target_type != "state":
+            existing_sheet_job = (
+                await session.execute(
+                    select(FlowImageJobModel).where(
+                        FlowImageJobModel.character_id == char.id,
+                        FlowImageJobModel.target_type == payload.target_type,
+                        FlowImageJobModel.asset_slot == angle_key,
+                        FlowImageJobModel.status.in_(("queued", "processing")),
+                    ).order_by(FlowImageJobModel.created_at.desc()).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_sheet_job is not None:
+                return {
+                    "status": existing_sheet_job.status,
+                    "job_id": str(existing_sheet_job.id),
+                    "deduplicated": True,
+                    "provider": "google_flow",
+                    "target_type": payload.target_type,
+                    "angle": angle_key,
+                    "state_id": payload.state_id,
+                    "trace_id": existing_sheet_job.trace_id or existing_sheet_job.prompt_trace_id,
+                    "anchors_used": anchors_used,
+                    "dna_seed": dna_seed,
+                    "compiled_prompt": existing_sheet_job.prompt or prompt,
+                    "message": "Existing active Google Flow job reused for this character asset slot",
+                }
         flow_prompt = prompt
         if angle_key in ("side", "three_quarter", "back", "tpose", "action") and negative_prompt:
             flow_prompt = fold_negative_bans_into_positive(
@@ -4781,6 +4965,17 @@ async def generate_character_asset(
                 [u for _, u in ref_candidates],
                 valid_ref_paths,
             )
+        flow_compiled = compile_flow_image_prompt(
+            raw_prompt=flow_prompt,
+            negative_prompt=negative_prompt,
+            scope_mode="single_block",
+            seed=dna_seed,
+            aspect_ratio=card_aspect,
+            anchors=valid_ref_paths,
+            project={"project_id": str(char.project_id)},
+            project_id=str(char.project_id),
+            trace_id=uuid.uuid4().hex[:32],
+        )
         flow_job = FlowImageJobModel(
             id=uuid.uuid4(),
             project_id=char.project_id,
@@ -4788,17 +4983,23 @@ async def generate_character_asset(
             asset_slot=angle_key,
             target_type=payload.target_type,
             state_id=parsed_state_id,
-            prompt=flow_prompt,
-            aspect_ratio=card_aspect,
+            prompt=flow_compiled["final_prompt"],
+            **flow_job_provenance_fields(
+                flow_compiled,
+                project_id=str(char.project_id),
+            ),
+            aspect_ratio=flow_compiled["aspect_ratio"],
             reference_image_paths=valid_ref_paths if valid_ref_paths else None,
             status="queued",
             retry_count=0,
-            max_retries=3,
+            max_retries=flow_max_retries,
+            failed_account_ids=[],
             created_at=datetime.now(timezone.utc),
         )
         session.add(flow_job)
         await session.commit()
         await session.refresh(flow_job)
+        record_flow_metric("jobs_submitted", 1)
 
         return {
             "status": "queued",
@@ -4807,9 +5008,10 @@ async def generate_character_asset(
             "target_type": payload.target_type,
             "angle": angle_key,
             "state_id": payload.state_id,
+            "trace_id": flow_compiled["trace_id"],
             "anchors_used": anchors_used,
             "dna_seed": dna_seed,
-            "compiled_prompt": prompt,
+            "compiled_prompt": flow_compiled["final_prompt"],
             "message": "Character render job placed in Google Flow queue",
         }
 
@@ -4870,7 +5072,33 @@ async def generate_character_asset(
 
     # 5. Persistent SQLite Updates
     dims = _read_image_dimensions_from_url(gen_res_url)
-    actual_w, actual_h = dims if dims else (width, height)
+    if payload.target_type == "state" and target_state is not None:
+        from backend.app.services.character_asset_integrity import (
+            resolve_character_image_path,
+            verify_image_file,
+        )
+
+        _local_state = _url_to_local_path(gen_res_url)
+        if _local_state:
+            _state_path: Path | None = Path(_local_state)
+            _state_path_err: str | None = None
+        else:
+            _state_path, _state_path_err = resolve_character_image_path(gen_res_url)
+        if _state_path_err or _state_path is None:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Generated state image path invalid ({_state_path_err or 'unresolved'})",
+            )
+        _ok_img, _img_err, _img_meta = verify_image_file(_state_path)
+        if not _ok_img:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=f"Generated state image file validation failed ({_img_err})",
+            )
+        actual_w = int(_img_meta.get("width") or (dims[0] if dims else width))
+        actual_h = int(_img_meta.get("height") or (dims[1] if dims else height))
+    else:
+        actual_w, actual_h = dims if dims else (width, height)
     is_2k_flag = max(actual_w, actual_h) >= 1920
 
     meta = dict(char.sheet_metadata or {})
@@ -4961,6 +5189,7 @@ async def generate_character_asset(
         "compiled_negative_prompt": effective["compiled_negative_prompt"],
         "effective_negative_prompt": negative_prompt,
         "has_override": effective["has_override"] or bool((payload.prompt_override or "").strip()),
+        "overwrote_existing": bool(had_existing_state_url) if payload.target_type == "state" else False,
     }
 
 
@@ -5010,6 +5239,15 @@ async def attach_character_job_result(
     if job.status != "completed" or not job.image_url:
         raise HTTPException(status_code=400, detail="Job is not completed or missing image_url")
 
+    # Cross-project / cross-character ownership guards
+    if job.project_id is not None and job.project_id != char.project_id:
+        raise HTTPException(status_code=404, detail="Job does not belong to this project")
+    if job.character_id is not None and job.character_id != char.id:
+        raise HTTPException(status_code=404, detail="Job does not belong to this character")
+    if payload.target_type == "state" and payload.state_id and job.state_id is not None:
+        if str(job.state_id) != str(_parse_uuid(payload.state_id, "state_id")):
+            raise HTTPException(status_code=409, detail="Job state_id does not match requested state")
+
     norm_angle = (payload.angle or "closeup").lower().strip()
     if norm_angle in ("closeup", "close_up", "headshot", "portrait", "master_closeup", "slot_1"):
         angle_key = "closeup"
@@ -5036,29 +5274,89 @@ async def attach_character_job_result(
     if payload.target_type == "state" and payload.state_id:
         s_uuid = _parse_uuid(payload.state_id, "state_id")
         target_state = (
-            await session.execute(select(CharacterStateModel).where(CharacterStateModel.id == s_uuid))
+            await session.execute(
+                select(CharacterStateModel).where(
+                    CharacterStateModel.id == s_uuid,
+                    CharacterStateModel.character_id == char.id,
+                )
+            )
         ).scalar_one_or_none()
-        if target_state:
-            target_state.image_url = job.image_url
-            meta[f"state_{target_state.id}"] = {
-                "image_url": job.image_url,
-                "prompt": job.prompt,
-                "anchors_used": job.reference_image_paths or [],
-                "provider": "google_flow",
-                "seed": char.dna_seed,
-                "aspect_ratio": job.aspect_ratio,
-                "width": actual_w,
-                "height": actual_h,
-                "resolution_width": actual_w,
-                "resolution_height": actual_h,
-                "is_2k": is_2k_flag,
-                "rendered_at": datetime.now(timezone.utc).isoformat(),
-                "status": "completed",
-            }
-            char.sheet_metadata = meta
-            flag_modified(char, "sheet_metadata")
-            _clear_stale_anchor_for_slot(char, f"state_{target_state.id}")
+        if not target_state:
+            raise HTTPException(status_code=404, detail="Character state not found for this character")
+        from backend.app.services.character_asset_integrity import (
+            resolve_character_image_path,
+            verify_image_file,
+        )
+
+        _local_attach = _url_to_local_path(job.image_url)
+        if _local_attach:
+            _attach_path: Path | None = Path(_local_attach)
+            _attach_path_err: str | None = None
+        else:
+            _attach_path, _attach_path_err = resolve_character_image_path(job.image_url)
+        if _attach_path_err or _attach_path is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"State job image path invalid ({_attach_path_err or 'unresolved'})",
+            )
+        _ok_attach, _attach_err, _attach_meta = verify_image_file(_attach_path)
+        if not _ok_attach:
+            raise HTTPException(
+                status_code=422,
+                detail=f"State job image file validation failed ({_attach_err})",
+            )
+        actual_w = int(_attach_meta.get("width") or (actual_w or 0)) or actual_w
+        actual_h = int(_attach_meta.get("height") or (actual_h or 0)) or actual_h
+        is_2k_flag = bool(actual_w and actual_h and max(actual_w, actual_h) >= 1920)
+        target_state.image_url = job.image_url
+        meta[f"state_{target_state.id}"] = {
+            "image_url": job.image_url,
+            "job_id": str(job.id),
+            "sha256_checksum": job.artifact_checksum,
+            "prompt": job.prompt,
+            "anchors_used": job.reference_image_paths or [],
+            "provider": "google_flow",
+            "seed": char.dna_seed,
+            "aspect_ratio": job.aspect_ratio,
+            "width": actual_w,
+            "height": actual_h,
+            "resolution_width": actual_w,
+            "resolution_height": actual_h,
+            "is_2k": is_2k_flag,
+            "rendered_at": datetime.now(timezone.utc).isoformat(),
+            "status": "completed",
+        }
+        char.sheet_metadata = meta
+        flag_modified(char, "sheet_metadata")
+        _clear_stale_anchor_for_slot(char, f"state_{target_state.id}")
     else:
+        from backend.app.services.character_asset_integrity import (
+            resolve_character_image_path,
+            verify_image_file,
+        )
+
+        _sheet_local = _url_to_local_path(job.image_url)
+        if _sheet_local:
+            _sheet_path: Path | None = Path(_sheet_local)
+            _sheet_path_err: str | None = None
+        else:
+            _sheet_path, _sheet_path_err = resolve_character_image_path(job.image_url)
+        if _sheet_path_err in ("path_traversal_rejected", "disallowed_path_root", "external_unverified_url"):
+            raise HTTPException(
+                status_code=422,
+                detail=f"Sheet job image path invalid ({_sheet_path_err})",
+            )
+        if _sheet_path is not None and _sheet_path.exists():
+            _ok_sheet, _sheet_err, _sheet_meta = verify_image_file(_sheet_path)
+            if not _ok_sheet:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Sheet job image file validation failed ({_sheet_err})",
+                )
+            actual_w = int(_sheet_meta.get("width") or (actual_w or 0)) or actual_w
+            actual_h = int(_sheet_meta.get("height") or (actual_h or 0)) or actual_h
+            is_2k_flag = bool(actual_w and actual_h and max(actual_w, actual_h) >= 1920)
+
         if angle_key == "closeup":
             char.closeup_image_url = job.image_url
         elif angle_key == "front":
@@ -5078,6 +5376,8 @@ async def attach_character_job_result(
 
         meta[angle_key] = {
             "image_url": job.image_url,
+            "job_id": str(job.id),
+            "sha256_checksum": job.artifact_checksum,
             "prompt": job.prompt,
             "anchors_used": job.reference_image_paths or [],
             "provider": "google_flow",
@@ -5600,6 +5900,7 @@ async def generate_character_preview(
         )
         if normalize_provider_id(prov) == "google-flow":
             await _assert_socks5_healthy_for_flow(session)
+            flow_max_retries = await _compute_active_flow_max_retries(session)
             flow_job = FlowImageJobModel(
                 id=uuid.uuid4(),
                 project_id=project.id,
@@ -5608,7 +5909,8 @@ async def generate_character_preview(
                 reference_image_paths=None,
                 status="queued",
                 retry_count=0,
-                max_retries=3,
+                max_retries=flow_max_retries,
+                failed_account_ids=[],
                 created_at=datetime.now(timezone.utc),
             )
             session.add(flow_job)
@@ -5672,6 +5974,7 @@ async def generate_character_preview(
 
         if normalize_provider_id(prov) == "google-flow":
             await _assert_socks5_healthy_for_flow(session)
+            flow_max_retries = await _compute_active_flow_max_retries(session)
             flow_job = FlowImageJobModel(
                 id=uuid.uuid4(),
                 project_id=project.id,
@@ -5680,7 +5983,8 @@ async def generate_character_preview(
                 reference_image_paths=ref_paths_expr if ref_paths_expr else None,
                 status="queued",
                 retry_count=0,
-                max_retries=3,
+                max_retries=flow_max_retries,
+                failed_account_ids=[],
                 created_at=datetime.now(timezone.utc),
             )
             session.add(flow_job)
@@ -5730,6 +6034,7 @@ async def generate_character_preview(
 
         if normalize_provider_id(prov) == "google-flow":
             await _assert_socks5_healthy_for_flow(session)
+            flow_max_retries = await _compute_active_flow_max_retries(session)
             flow_job = FlowImageJobModel(
                 id=uuid.uuid4(),
                 project_id=project.id,
@@ -5738,7 +6043,8 @@ async def generate_character_preview(
                 reference_image_paths=ref_paths if ref_paths else None,
                 status="queued",
                 retry_count=0,
-                max_retries=3,
+                max_retries=flow_max_retries,
+                failed_account_ids=[],
                 created_at=datetime.now(timezone.utc),
             )
             session.add(flow_job)
@@ -6507,15 +6813,22 @@ async def attach_character_preview_job(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Attach completed Google Flow job result into character pre-creation staging folder."""
+    p_uuid = _parse_uuid(project_id, "project_id")
     j_uuid = _parse_uuid(payload.job_id, "job_id")
     job = (await session.execute(select(FlowImageJobModel).where(FlowImageJobModel.id == j_uuid))).scalar_one_or_none()
     if not job:
         raise HTTPException(status_code=404, detail="Flow job not found")
+    if job.project_id is not None and job.project_id != p_uuid:
+        raise HTTPException(status_code=404, detail="Flow job does not belong to this project")
     if job.status != "completed" or not job.image_url:
         raise HTTPException(status_code=400, detail="Flow job not yet completed or missing image")
 
+    clean_token = (payload.preview_token or "").strip()
+    if not clean_token or ".." in clean_token or "/" in clean_token or "\\" in clean_token:
+        raise HTTPException(status_code=400, detail="Invalid preview_token")
+
     settings = get_settings()
-    temp_dir = settings.effective_preview_storage_path.parent / "temp_previews" / payload.preview_token
+    temp_dir = settings.effective_preview_storage_path.parent / "temp_previews" / clean_token
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     slot_lower = payload.slot.lower()
@@ -6534,7 +6847,14 @@ async def attach_character_preview_job(
     # Strict raster magic bytes validation before staging
     validate_raster_image_file(src_path)
 
-    shutil.copyfile(src_path, dest_file)
+    # Atomic temp-file write + replace prevents half-written preview files
+    tmp_dest = temp_dir / f".{target_slot}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        shutil.copyfile(src_path, tmp_dest)
+        os.replace(tmp_dest, dest_file)
+    except Exception:
+        tmp_dest.unlink(missing_ok=True)
+        raise
     dims = _read_image_dimensions_from_path(dest_file)
     _update_preview_manifest(temp_dir, target_slot, dest_file.name, dims=dims)
     ts = int(time.time() * 1000)

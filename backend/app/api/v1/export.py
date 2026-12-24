@@ -12,6 +12,7 @@ from sqlalchemy.orm.attributes import flag_modified
 from pydantic import BaseModel, Field
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.api.v1.projects import verify_project_access
 from backend.app.domain.blueprint_pipeline import run_blueprint_pipeline
 from backend.app.domain.storyline_template import (
     TEMPLATE_KIND,
@@ -53,7 +54,19 @@ from backend.app.services.video_orchestrator import (
 router = APIRouter(tags=["Export Package"])
 
 
-async def _resolve_project(project_id: str, session: AsyncSession) -> ProjectModel:
+async def _resolve_project(
+    project_id: str,
+    session: AsyncSession,
+    current_user: UserModel | None = None,
+    require_manage: bool = False,
+) -> ProjectModel:
+    if current_user is not None:
+        return await verify_project_access(
+            project_id,
+            current_user,
+            session,
+            require_manage=require_manage,
+        )
     try:
         p_uuid = uuid.UUID(project_id)
         stmt = select(ProjectModel).where(ProjectModel.id == p_uuid)
@@ -460,7 +473,7 @@ async def export_project_package(
     readiness gate passes; draft exports always succeed with an explicit
     DRAFT / UNVERIFIED watermark and reasons.
     """
-    project = await _resolve_project(project_id, session)
+    project = await _resolve_project(project_id, session, current_user=current_user)
 
     # 1. Fetch active bible
     bible_stmt = (
@@ -649,6 +662,7 @@ async def export_project_package(
                         "wardrobe": s.wardrobe,
                         "injuries_and_wear": s.injuries_and_wear,
                         "expression_anchor": s.expression_anchor,
+                        "image_url": s.image_url,
                     }
                     for s in states
                 ],
@@ -710,6 +724,7 @@ async def export_project_package(
                     "wardrobe": s.wardrobe,
                     "injuries_and_wear": s.injuries_and_wear or "",
                     "expression_anchor": s.expression_anchor or "",
+                    "image_url": s.image_url,
                 }
                 for s in char_states.get(c.id, [])
             ],
@@ -861,7 +876,7 @@ async def run_export_blueprint_pipeline(
     optimized payload. Callers must only offer download when
     ``certified`` is true (score 100); there is no override flag.
     """
-    await _resolve_project(project_id, session)
+    await _resolve_project(project_id, session, current_user=current_user)
     result = await run_in_threadpool(
         run_blueprint_pipeline, request.payload, request.variant
     )
@@ -875,7 +890,7 @@ async def get_canon_drift(
     session: AsyncSession = Depends(get_session),
 ):
     """Canon & Preset Drift findings for the UI warning (Blueprint v6.1)."""
-    project = await _resolve_project(project_id, session)
+    project = await _resolve_project(project_id, session, current_user=current_user)
     settings = project.settings if isinstance(project.settings, dict) else {}
     treatment = settings.get("treatment") if isinstance(settings.get("treatment"), dict) else None
     chars = (
@@ -901,7 +916,7 @@ async def sanitize_project_canon(
     """Persist canon sanitation: strip foreign preset blocks + top-level
     gate blocks, reconcile storyboard defaults to the active treatment,
     quarantine unmapped props. Explicit user action (UI button)."""
-    project = await _resolve_project(project_id, session)
+    project = await _resolve_project(project_id, session, current_user=current_user, require_manage=True)
     if not isinstance(project.settings, dict):
         project.settings = {}
     treatment = project.settings.get("treatment") if isinstance(project.settings.get("treatment"), dict) else None
@@ -928,12 +943,22 @@ async def sanitize_project_canon(
 
 
 @router.get("/projects/{project_id}/export-full-movie/readiness", status_code=status.HTTP_200_OK)
-async def get_full_movie_readiness(project_id: str) -> Dict[str, Any]:
+async def get_full_movie_readiness(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Dict[str, Any]:
+    await _resolve_project(project_id, session, current_user=current_user)
     return await run_in_threadpool(get_export_readiness, project_id)
 
 
 @router.post("/projects/{project_id}/export-full-movie", status_code=status.HTTP_202_ACCEPTED)
-async def export_full_movie(project_id: str) -> Dict[str, Any]:
+async def export_full_movie(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Dict[str, Any]:
+    await _resolve_project(project_id, session, current_user=current_user, require_manage=True)
     try:
         return await run_in_threadpool(start_full_movie_export, project_id)
     except VideoPipelineError as error:
@@ -944,7 +969,10 @@ async def export_full_movie(project_id: str) -> Dict[str, Any]:
 async def get_full_movie_export_status(
     project_id: str,
     export_id: Optional[str] = None,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await _resolve_project(project_id, session, current_user=current_user)
     try:
         return await run_in_threadpool(get_export_status, project_id, export_id)
     except VideoPipelineError as error:
@@ -952,9 +980,58 @@ async def get_full_movie_export_status(
 
 
 @router.get("/projects/{project_id}/export-full-movie/download", status_code=status.HTTP_200_OK)
-async def download_full_movie(project_id: str, export_id: Optional[str] = None):
+async def download_full_movie(
+    project_id: str,
+    export_id: Optional[str] = None,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    await _resolve_project(project_id, session, current_user=current_user)
     try:
         path = await run_in_threadpool(get_export_download_path, project_id, export_id)
     except VideoPipelineError as error:
         raise HTTPException(status_code=error.status_code, detail=str(error)) from error
     return FileResponse(path, filename=path.rsplit("/", 1)[-1])
+
+
+@router.get("/projects/{project_id}/certification-status", status_code=status.HTTP_200_OK)
+async def get_project_certification_status(
+    project_id: str,
+    check_live_providers: bool = False,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Dict[str, Any]:
+    from backend.app.services.certification_gate import evaluate_project_certification
+
+    project = await _resolve_project(project_id, session, current_user=current_user)
+    report = await evaluate_project_certification(
+        str(project.id), session, check_live_providers=check_live_providers
+    )
+    return {"data": report}
+
+
+@router.get("/projects/{project_id}/characters/asset-integrity", status_code=status.HTTP_200_OK)
+async def get_project_character_asset_integrity(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Dict[str, Any]:
+    from backend.app.services.character_asset_integrity import audit_character_state_assets
+
+    project = await _resolve_project(project_id, session, current_user=current_user)
+    chars = list(
+        (await session.execute(
+            select(CharacterModel).where(CharacterModel.project_id == project.id).order_by(CharacterModel.created_at.asc())
+        )).scalars().all()
+    )
+    char_ids = [c.id for c in chars]
+    states_by_char: dict[Any, list[Any]] = {}
+    if char_ids:
+        all_states = (
+            await session.execute(
+                select(CharacterStateModel).where(CharacterStateModel.character_id.in_(char_ids))
+            )
+        ).scalars().all()
+        for st in all_states:
+            states_by_char.setdefault(st.character_id, []).append(st)
+    return {"data": audit_character_state_assets(str(project.id), chars, states_by_char)}

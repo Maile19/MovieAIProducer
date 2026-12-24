@@ -557,7 +557,10 @@ export default function ShotListManager({
         let consecutiveErrors = 0;
         while (!shotPollCancelledRef.current) {
           if (Date.now() - startMs >= 450_000) {
-            throw new Error("Timeout menunggu antrean Google Flow untuk shot ini (450 detik).");
+            api.flow.cancelJob(queuedJobId).catch(() => undefined);
+            const timeoutErr = new Error("Timeout menunggu antrean Google Flow untuk shot ini (450 detik).");
+            (timeoutErr as any).isTerminalFlowError = true;
+            throw timeoutErr;
           }
           await new Promise((resolve) => setTimeout(resolve, 3000));
           if (shotPollCancelledRef.current) return;
@@ -573,14 +576,23 @@ export default function ShotListManager({
               }
               return;
             }
+            if (job.status === "completed") {
+              const missingErr = new Error("Google Flow selesai tanpa file gambar yang valid.");
+              (missingErr as any).isTerminalFlowError = true;
+              throw missingErr;
+            }
             if (job.status === "failed" || job.status === "cancelled") {
-              throw new Error(job.error_message || "Generasi Google Flow shot gagal.");
+              const termErr = new Error(
+                job.error_message ||
+                  (job.status === "cancelled"
+                    ? "Job Google Flow dibatalkan."
+                    : "Generasi Google Flow shot gagal.")
+              );
+              (termErr as any).isTerminalFlowError = true;
+              throw termErr;
             }
           } catch (pollErr: any) {
-            if (
-              pollErr?.message?.includes("Generasi Google Flow") ||
-              pollErr?.message?.includes("Timeout")
-            ) {
+            if (pollErr?.isTerminalFlowError) {
               throw pollErr;
             }
             consecutiveErrors++;

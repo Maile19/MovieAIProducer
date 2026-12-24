@@ -5,10 +5,12 @@ from pathlib import Path
 from typing import List, Optional
 
 import httpx
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
+from backend.app.api.deps import get_current_user, require_manager_role
 from backend.app.core.config import get_settings
+from backend.app.infrastructure.database.models.auth import UserModel
 
 router = APIRouter(prefix="/training", tags=["Training"])
 
@@ -17,7 +19,9 @@ settings = get_settings()
 KB_DB_PATH = Path("/home/ubuntu/polia-director-trainer/data/polia_kb.db")
 
 @router.get("/status")
-async def get_special_genre_kb_status():
+async def get_special_genre_kb_status(
+    current_user: UserModel = Depends(get_current_user),
+):
     """Fetch trained URL counts per special genre from the KB."""
     if not KB_DB_PATH.exists():
         return {slug: 0 for slug in SPECIAL_GENRES}
@@ -96,7 +100,9 @@ def _resolve_channel_video_urls(channel_url: str, max_videos: int) -> List[str]:
 
 
 @router.get("/genres")
-async def list_special_genres():
+async def list_special_genres(
+    current_user: UserModel = Depends(get_current_user),
+):
     """List supported special genres with their baseline directives."""
     return {
         "genres": [
@@ -106,7 +112,10 @@ async def list_special_genres():
 
 
 @router.get("/jobs")
-async def get_training_jobs(genre: Optional[str] = Query(None)):
+async def get_training_jobs(
+    genre: Optional[str] = Query(None),
+    current_user: UserModel = Depends(get_current_user),
+):
     """Fetch training queue and jobs for special genres."""
     if genre and genre not in SPECIAL_GENRES:
         raise HTTPException(status_code=400, detail=f"Invalid genre '{genre}'. Must be one of: {list(SPECIAL_GENRES.keys())}")
@@ -131,7 +140,11 @@ async def get_training_jobs(genre: Optional[str] = Query(None)):
 
 
 @router.post("/jobs", status_code=status.HTTP_201_CREATED)
-async def add_training_url(req: AddTrainingURLRequest):
+async def add_training_url(
+    req: AddTrainingURLRequest,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     """Add a video or expand a channel URL and enqueue training for special genre."""
     if req.genre not in SPECIAL_GENRES:
         raise HTTPException(
@@ -182,7 +195,11 @@ async def add_training_url(req: AddTrainingURLRequest):
 
 
 @router.delete("/jobs/{job_id}")
-async def cancel_or_delete_job(job_id: str):
+async def cancel_or_delete_job(
+    job_id: str,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     """Cancel pending job or delete record."""
     async with httpx.AsyncClient(timeout=10.0) as client:
         try:
@@ -196,7 +213,12 @@ async def cancel_or_delete_job(job_id: str):
 
 
 @router.post("/jobs/{job_id}/retry")
-async def retry_training_job(job_id: str, req: RetryJobRequest):
+async def retry_training_job(
+    job_id: str,
+    req: RetryJobRequest,
+    current_user: UserModel = Depends(get_current_user),
+):
+    require_manager_role(current_user)
     """Retry a failed or stalled training job."""
     async with httpx.AsyncClient(timeout=10.0) as client:
         try:

@@ -87,6 +87,7 @@ async function syncStandalonePortalsToStorageAndSQLite(
   try {
     // Fetch latest server snapshot so we preserve activeProviderId & masked encrypted API keys
     const getRes = await fetch(`/api/v1/projects/${projectId}/render-provider`, {
+      credentials: 'include',
       headers: { Accept: 'application/json' },
     });
     if (!getRes.ok && !baseSnapshot.configs) {
@@ -128,6 +129,7 @@ async function syncStandalonePortalsToStorageAndSQLite(
 
     await fetch(`/api/v1/projects/${projectId}/render-provider`, {
       method: 'PUT',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     });
@@ -174,6 +176,7 @@ export default function FreeGeneratePortals({
     async function loadFromServer() {
       try {
         const res = await fetch(`/api/v1/projects/${projectId}/render-provider`, {
+          credentials: 'include',
           headers: { Accept: 'application/json' },
         });
         if (!res.ok || !isMounted) return;

@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.api.v1.projects import verify_project_access
 from backend.app.infrastructure.database.models.project import ProjectModel
 from backend.app.infrastructure.database.models.auth import UserModel
 from pydantic import BaseModel, Field
@@ -436,8 +437,14 @@ class UniversalGeneratePayload(BaseModel):
 
 
 @router.put("/{project_id}/render-provider", status_code=status.HTTP_200_OK)
-def save_render_settings(project_id: str, payload: RenderSettingsPayload):
+async def save_render_settings(
+    project_id: str,
+    payload: RenderSettingsPayload,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
     """Save global AI render provider settings with Fernet key encryption and mask preservation."""
+    await verify_project_access(project_id, current_user, session, require_manage=True)
     conn = get_db()
     row = conn.execute(
         "SELECT provider_configs_json FROM project_render_settings WHERE project_id = ?",
@@ -561,8 +568,13 @@ def save_render_settings(project_id: str, payload: RenderSettingsPayload):
 
 
 @router.get("/{project_id}/render-provider", status_code=status.HTTP_200_OK)
-def get_render_settings(project_id: str):
+async def get_render_settings(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
     """Retrieve global AI render provider settings with masked API keys."""
+    await verify_project_access(project_id, current_user, session)
     conn = get_db()
     row = conn.execute(
         "SELECT * FROM project_render_settings WHERE project_id = ?",
@@ -614,8 +626,14 @@ def get_render_settings(project_id: str):
 
 
 @router.post("/{project_id}/render-provider/test-key", status_code=status.HTTP_200_OK)
-async def test_render_provider_key(project_id: str, payload: TestKeyPayload):
+async def test_render_provider_key(
+    project_id: str,
+    payload: TestKeyPayload,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
     """Probe / ping the provider API key & base URL to verify credentials before batch rendering."""
+    await verify_project_access(project_id, current_user, session, require_manage=True)
     key_to_use = (payload.apiKey or "").strip()
 
     # If incoming key is masked or empty, lookup decrypted stored key
@@ -657,12 +675,7 @@ async def generate_universal_render(
         project_uuid = uuid.UUID(project_id)
     except (ValueError, TypeError):
         raise HTTPException(status_code=422, detail="Invalid project_id")
-    project_result = await session.execute(select(ProjectModel).where(ProjectModel.id == project_uuid))
-    project = project_result.scalar_one_or_none()
-    if project is None:
-        raise HTTPException(status_code=404, detail="Project not found")
-    if project.owner_id and str(project.owner_id) != str(current_user.id):
-        raise HTTPException(status_code=403, detail="Project access denied")
+    await verify_project_access(str(project_uuid), current_user, session, require_manage=True)
     if payload.project_id and payload.project_id != project_id:
         raise HTTPException(status_code=422, detail="Payload project_id must match URL project_id")
     scene = None

@@ -140,6 +140,16 @@ export interface PropItem {
   action?: string;
 }
 
+export interface ExtrasItem {
+  code: string;
+  label?: string;
+  crowd_size?: string;
+  cultural_context?: string;
+  spatial_placement?: string;
+  linked_scenes?: string;
+  notes?: string;
+}
+
 export interface GenerationMeta {
   engine: "polya_ai_director_llm" | "procedural_fallback";
   model?: string | null;
@@ -3374,8 +3384,8 @@ export const api = {
         method: "POST",
       });
     },
-    listJobs: async (limit: number = 30): Promise<{ jobs: FlowJob[] }> => {
-      return apiRequest(`/api/flow/images/jobs?limit=${limit}`);
+    listJobs: async (projectId: string, limit: number = 30): Promise<{ jobs: FlowJob[] }> => {
+      return apiRequest(`/api/flow/images/jobs?project_id=${encodeURIComponent(projectId)}&limit=${limit}`);
     },
   },
 

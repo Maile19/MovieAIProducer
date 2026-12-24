@@ -906,13 +906,17 @@ export default function SceneDetailDrawer({
     while (pending.size > 0 && !batchCancelledRef.current && isMountedRef.current) {
       const now = Date.now();
       if (now - lastProgressAt >= 300_000 || now - batchStartAt >= 900_000) {
-        for (const item of Array.from(pending.values())) {
+        const timedOutItems = Array.from(pending.values());
+        await Promise.allSettled(
+          timedOutItems.map((item) => api.flow.cancelJob(item.jobId))
+        );
+        for (const item of timedOutItems) {
           failed++;
           activeBatchJobIdsRef.current = activeBatchJobIdsRef.current.filter((id) => id !== item.jobId);
           setBatchShotStatuses((prev) => ({ ...prev, [item.shotId]: "failed" }));
           setBatchShotErrors((prev) => ({
             ...prev,
-            [item.shotId]: "Timeout menunggu antrean Google Flow.",
+            [item.shotId]: "Timeout menunggu antrean Google Flow (job dibatalkan).",
           }));
         }
         setBatchProgress((prev) =>
@@ -987,6 +991,21 @@ export default function SceneDetailDrawer({
             await syncSceneShots();
             setShotsRefreshKey((k) => k + 1);
             onSceneUpdated({ silent: true });
+          }
+        } else if (job.status === "completed") {
+          pending.delete(item.jobId);
+          activeBatchJobIdsRef.current = activeBatchJobIdsRef.current.filter((id) => id !== item.jobId);
+          failed++;
+          lastProgressAt = Date.now();
+          if (isMountedRef.current) {
+            setBatchShotStatuses((prev) => ({ ...prev, [item.shotId]: "failed" }));
+            setBatchShotErrors((prev) => ({
+              ...prev,
+              [item.shotId]: "Google Flow selesai tanpa file gambar yang valid.",
+            }));
+            setBatchProgress((prev) =>
+              prev ? { ...prev, failed: prev.failed + 1 } : prev
+            );
           }
         } else if (job.status === "failed" || job.status === "cancelled") {
           pending.delete(item.jobId);

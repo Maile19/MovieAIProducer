@@ -24,7 +24,7 @@ export function WorkerPoolStatusBar() {
 
   const fetchWorkers = useCallback(async () => {
     try {
-      const res = await fetch("/api/v1/workers", { cache: "no-store" });
+      const res = await fetch("/api/v1/workers", { cache: "no-store", credentials: "include" });
       if (res.ok) {
         const data = await res.json();
         setWorkers(data.workers || []);
@@ -43,7 +43,7 @@ export function WorkerPoolStatusBar() {
   const handleRecoverLeases = async () => {
     setLoading(true);
     try {
-      const res = await fetch("/api/v1/workers/recover-leases", { method: "POST" });
+      const res = await fetch("/api/v1/workers/recover-leases", { method: "POST", credentials: "include" });
       if (res.ok) {
         const data = await res.json();
         setMessage(`Recovered ${data.recovered_segments} expired leases.`);
@@ -60,6 +60,7 @@ export function WorkerPoolStatusBar() {
     try {
       const res = await fetch("/api/v1/workers/upsert", {
         method: "POST",
+        credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           worker_id: workerId.trim(),

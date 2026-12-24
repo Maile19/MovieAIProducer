@@ -420,7 +420,12 @@ export default function StudioPage() {
       };
       const cleanError = (err: any): string => {
         const raw = err?.message || String(err || "error tidak diketahui");
-        return raw.length > 300 ? `${raw.slice(0, 300)}…` : raw;
+        return raw.length > 480 ? `${raw.slice(0, 480)}…` : raw;
+      };
+      const isSocks5OfflineError = (err: any): boolean => {
+        const code = err?.code || err?.detail?.error_code || err?.detail?.code || "";
+        const msg = String(err?.message || err || "");
+        return code === "SOCKS5_PROXY_OFFLINE" || msg.includes("SOCKS5_PROXY_OFFLINE");
       };
       const targetKey = target?.shotId || target?.sceneId || projectId;
 
@@ -446,12 +451,32 @@ export default function StudioPage() {
           timeoutMs: provider === "muse_image" ? 180_000 : 60_000,
         };
         let res: any;
-        if (target?.shotId) {
-          res = await api.scenes.generateShotPreview(target.shotId, payloadBase);
-        } else if (target?.sceneId) {
-          res = await api.scenes.generatePreview(target.sceneId, payloadBase);
-        } else {
-          res = await api.previews.generateProjectPreview(projectId, payloadBase);
+        try {
+          if (target?.shotId) {
+            res = await api.scenes.generateShotPreview(target.shotId, payloadBase);
+          } else if (target?.sceneId) {
+            res = await api.scenes.generatePreview(target.sceneId, payloadBase);
+          } else {
+            res = await api.previews.generateProjectPreview(projectId, payloadBase);
+          }
+        } catch (enqueueErr: any) {
+          if (provider === "google_flow" && isSocks5OfflineError(enqueueErr)) {
+            const proxyDetail =
+              enqueueErr?.detail?.proxy_detail ||
+              enqueueErr?.detail?.message ||
+              cleanError(enqueueErr);
+            setLiveStatus((prev) =>
+              prev
+                ? { ...prev, socksHealthy: false, socksDetail: proxyDetail }
+                : { workerStatus: "unknown", workerHealthy: false, socksHealthy: false, socksDetail: proxyDetail }
+            );
+            const socksErr = new Error(
+              `[SOCKS5_PROXY_OFFLINE] Tunnel SOCKS5 Android offline (${proxyDetail}). Pastikan aplikasi SOCKS5 / reverse tunnel di HP Android aktif.`
+            );
+            (socksErr as any).code = "SOCKS5_PROXY_OFFLINE";
+            throw socksErr;
+          }
+          throw enqueueErr;
         }
         if (!isCurrent()) throw new Error("__aborted__");
 
@@ -474,8 +499,9 @@ export default function StudioPage() {
 
         patchProgress({ status: "queued", label: "Mengantre di Google Flow…", jobId: queuedJobId });
         const pollStartedAt = Date.now();
-        const deadline = pollStartedAt + 450_000;
+        const deadline = pollStartedAt + 600_000;
         let lastStatus = "queued";
+        let lastRetryCount = 0;
         let processingSeen = false;
         let consecutiveErrors = 0;
         while (Date.now() < deadline) {
@@ -497,6 +523,7 @@ export default function StudioPage() {
           }
           if (!isCurrent()) throw new Error("__aborted__");
           lastStatus = job.status;
+          lastRetryCount = typeof job.retry_count === "number" ? job.retry_count : lastRetryCount;
           if (job.status === "completed" && job.image_url) {
             return { url: job.image_url, provider: "google_flow" };
           }
@@ -504,30 +531,52 @@ export default function StudioPage() {
             throw new Error(`Google Flow selesai tanpa image_url (job_id: ${queuedJobId}).`);
           }
           if (job.status === "failed") {
-            throw new Error(`${job.error_message || "Generasi Google Flow gagal"} (job_id: ${queuedJobId})`);
+            const terminalReason = job.error_message || "Generasi Google Flow gagal";
+            const retryTag = `retry ${job.retry_count ?? 0}/${job.max_retries ?? 0}`;
+            if (terminalReason.includes("SOCKS5_PROXY_OFFLINE")) {
+              setLiveStatus((prev) =>
+                prev
+                  ? { ...prev, socksHealthy: false, socksDetail: terminalReason }
+                  : { workerStatus: "unknown", workerHealthy: false, socksHealthy: false, socksDetail: terminalReason }
+              );
+              const socksErr = new Error(
+                `[SOCKS5_PROXY_OFFLINE] Proxy SOCKS5 Android terputus saat render (${retryTag}, job_id: ${queuedJobId}): ${terminalReason}`
+              );
+              (socksErr as any).code = "SOCKS5_PROXY_OFFLINE";
+              throw socksErr;
+            }
+            throw new Error(`${terminalReason} (${retryTag}, job_id: ${queuedJobId})`);
           }
           if (job.status === "cancelled") {
-            throw new Error(`Google Flow dibatalkan (job_id: ${queuedJobId}).`);
+            throw new Error(
+              `Google Flow dibatalkan (${job.error_message || "cancelled"}, retry ${job.retry_count ?? 0}/${job.max_retries ?? 0}, job_id: ${queuedJobId}).`
+            );
           }
           if (job.status === "processing") {
             processingSeen = true;
           } else if (!processingSeen && job.status === "queued" && Date.now() - pollStartedAt > 120_000) {
+            await api.flow.cancelJob(queuedJobId).catch(() => undefined);
             throw new Error(
-              `Google Flow masih queued setelah 120 detik tanpa diproses (job_id: ${queuedJobId}, status: ${lastStatus}).`
+              `Google Flow masih queued setelah 120 detik tanpa diproses dan dibatalkan (retry ${lastRetryCount}, job_id: ${queuedJobId}, status: ${lastStatus}).`
             );
           }
+          const retryProgressSuffix =
+            typeof job.retry_count === "number" && job.retry_count > 0
+              ? ` • retry ${job.retry_count}/${job.max_retries ?? "?"}`
+              : "";
           patchProgress({
             status: job.status,
             label:
               job.status === "processing"
-                ? `Render Google Flow di akun #${job.assigned_account_id ?? "…"}…`
-                : "Mengantre di Google Flow…",
+                ? `Render Google Flow di akun #${job.assigned_account_id ?? "…"}${retryProgressSuffix}…`
+                : `Mengantre di Google Flow${retryProgressSuffix}…`,
             jobId: queuedJobId,
             accountId: job.assigned_account_id ?? null,
           });
         }
+        await api.flow.cancelJob(queuedJobId).catch(() => undefined);
         throw new Error(
-          `Waktu tunggu antrean Google Flow habis setelah 450 detik (job_id: ${queuedJobId}, status terakhir: ${lastStatus}). ` +
+          `Waktu tunggu antrean Google Flow habis setelah 600 detik dan job dibatalkan (retry ${lastRetryCount}, job_id: ${queuedJobId}, status terakhir: ${lastStatus}). ` +
             `Salin job_id ini untuk memeriksa status manual via endpoint GET /api/flow/images/jobs/${queuedJobId} atau halaman Settings.`
         );
       };
@@ -557,7 +606,13 @@ export default function StudioPage() {
           await applySuccess(outcome.url, "google_flow", true);
         } catch (err: any) {
           if (isCurrent()) {
-            setPreviewError(`Muse Image gagal: ${museError} | Google Flow gagal: ${cleanError(err)}`);
+            if (isSocks5OfflineError(err)) {
+              setPreviewError(
+                `SOCKS5_PROXY_OFFLINE — ${cleanError(err)} | Muse Image: ${museError}`
+              );
+            } else {
+              setPreviewError(`Muse Image gagal: ${museError} | Google Flow gagal: ${cleanError(err)}`);
+            }
           }
         }
       } finally {

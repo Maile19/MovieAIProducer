@@ -55,6 +55,7 @@ export default function FreeGenerateVideoPortals({
     setError(null);
     try {
       const res = await fetch(`/api/v1/projects/${projectId}/video-portals`, {
+        credentials: 'include',
         headers: { Accept: 'application/json' },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -102,6 +103,7 @@ export default function FreeGenerateVideoPortals({
     try {
       const res = await fetch(`/api/v1/projects/${projectId}/video-portals`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, url, note: newNote.trim() || null }),
       });
@@ -129,6 +131,7 @@ export default function FreeGenerateVideoPortals({
     try {
       const res = await fetch(`/api/v1/projects/${projectId}/video-portals/${id}`, {
         method: 'DELETE',
+        credentials: 'include',
         headers: { Accept: 'application/json' },
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

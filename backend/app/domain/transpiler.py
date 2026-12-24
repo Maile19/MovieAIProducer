@@ -312,6 +312,14 @@ def _style_medium_tags(
     }
 
 
+def _clean_transpiler_str(value: Any) -> str:
+    """Normalize string values for transpiler assembly, stripping None/null/undefined literals."""
+    if value is None:
+        return ""
+    text = " ".join(str(value).split())
+    return "" if text.lower() in ("none", "null", "undefined") else text
+
+
 class LivePromptTranspiler:
     """Transpiler engine compiling cinematic parameters to generative models."""
 
@@ -378,6 +386,17 @@ class LivePromptTranspiler:
                 .replace("photorealistic", "stylized luminous")
                 .replace("Photorealistic", "Stylized luminous")
             )
+
+        camera_code = _clean_transpiler_str(camera_code) or "#Cam 01"
+        lens_code = _clean_transpiler_str(lens_code) or "#Lens 01"
+        comp_code = _clean_transpiler_str(comp_code) or "#Comp 01"
+        light_code = _clean_transpiler_str(light_code) or "#Light 01"
+        act_code = _clean_transpiler_str(act_code) or "#Act 01"
+        speed_code = _clean_transpiler_str(speed_code) or "#Speed 01"
+        slugline = _clean_transpiler_str(slugline)
+        narrative_goal = _clean_transpiler_str(narrative_goal)
+        action_description = _clean_transpiler_str(action_description)
+        env_dna = _clean_transpiler_str(env_dna)
 
         camera_name = _lookup_name(CAMERA_MATRIX, camera_code)
         lens_item = _lookup_item(LENS_MATRIX, lens_code)
@@ -494,16 +513,34 @@ class LivePromptTranspiler:
                         f"CONTINUITY: {'; '.join(continuity_parts)}. {segment_action_part}"
                     )
 
-        beat_parts = [p.strip() for p in (slugline, narrative_goal) if p and p.strip()]
+        beat_parts: list[str] = []
+        seen_beats: set[str] = set()
+        for part in (slugline, narrative_goal):
+            if part and part.lower() not in seen_beats:
+                beat_parts.append(part)
+                seen_beats.add(part.lower())
+
         if segment_action_part:
             beat_parts.append(segment_action_part)
-        elif action_description and action_description.strip():
-            beat_parts.append(action_description.strip())
+        elif action_description:
+            cleaned_action = action_description
+            action_low = cleaned_action.lower()
+            joined_comma = ", ".join(beat_parts).lower()
+            joined_semi = "; ".join(beat_parts).lower()
+            if action_low not in seen_beats and action_low != joined_comma and action_low != joined_semi:
+                for existing in list(beat_parts):
+                    ex_low = existing.lower()
+                    for sep in (", ", "; ", " - ", " — "):
+                        if action_low.startswith(ex_low + sep):
+                            cleaned_action = cleaned_action[len(existing) + len(sep) :].strip()
+                            action_low = cleaned_action.lower()
+                if cleaned_action and action_low not in seen_beats:
+                    beat_parts.append(cleaned_action)
         action_part = "; ".join(beat_parts) if beat_parts else f"performing with {act_spec}"
         if non_verbal and "slapstick" not in action_part.lower():
             action_part += " (expressive non-verbal physical staging)"
 
-        env_part = env_dna or (slugline.strip() if slugline.strip() else "cinematic environment")
+        env_part = env_dna or (slugline if slugline and slugline.lower() not in seen_beats else "cinematic environment")
         style_detail_bits = [b for b in (eff_aesthetic, eff_color_grade) if b]
         style_suffix = f" ({'; '.join(style_detail_bits)})" if style_detail_bits else ""
         medium = _style_medium_tags(style_family, style_name, eff_aesthetic, eff_color_grade)

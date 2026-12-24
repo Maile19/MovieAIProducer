@@ -25,25 +25,34 @@ mkdir -p "$PROFILE_DIR"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE="${ROOT_DIR}/.env"
+DB_FILE="${ROOT_DIR}/data/movieai.db"
+DEFAULT_SOCKS5_URL="socks5://127.0.0.1:10808"
 
-# Baca konfigurasi proxy dari .env jika ada
 PROXY_SERVER=""
-if [ -f "$ENV_FILE" ]; then
-    # Cari FLOW_SOCKS5_PROXY atau SOCKS5_PROXY
-    PROXY_VAL=$(grep -E "^(FLOW_SOCKS5_PROXY|SOCKS5_PROXY)=" "$ENV_FILE" | head -n 1 | cut -d '=' -f2- | tr -d '"' | tr -d "'" | tr -d '[:space:]')
+if command -v sqlite3 >/dev/null 2>&1 && [ -f "$DB_FILE" ]; then
+    DB_PROXY=$(sqlite3 "$DB_FILE" "SELECT value FROM flow_settings WHERE key='socks5_proxy';" 2>/dev/null || true)
+    if [ -n "$DB_PROXY" ]; then
+        PROXY_SERVER="$DB_PROXY"
+    fi
+fi
+
+if [ -z "$PROXY_SERVER" ] && [ -f "$ENV_FILE" ]; then
+    PROXY_VAL=$(grep -E "^(FLOW_SOCKS5_PROXY|SOCKS5_PROXY)=" "$ENV_FILE" | head -n 1 | cut -d '=' -f2- | tr -d '"' | tr -d "'" | tr -d '[:space:]' || true)
     if [ -n "$PROXY_VAL" ]; then
         PROXY_SERVER="$PROXY_VAL"
     fi
 fi
 
+if [ -z "$PROXY_SERVER" ]; then
+    PROXY_SERVER="$DEFAULT_SOCKS5_URL"
+fi
+EGRESS_MODE="socks5"
+
 echo "============================================================"
 echo ">> Menyiapkan sesi login untuk Akun #${ACCOUNT_NUM}..."
 echo ">> Direktori Profil: ${PROFILE_DIR}"
-if [ -n "$PROXY_SERVER" ]; then
-    echo ">> Proxy Server    : ${PROXY_SERVER}"
-else
-    echo ">> Proxy Server    : Direct (Tidak ada proxy yang dikonfigurasi di .env)"
-fi
+echo ">> Egress Mode     : ${EGRESS_MODE} (SOCKS5 tunnel)"
+echo ">> Proxy Server    : ${PROXY_SERVER}"
 echo "============================================================"
 
 # 1. Hentikan sementara flow-image-worker jika sedang berjalan
@@ -189,9 +198,7 @@ CHROME_ARGS=(
     "--start-maximized"
 )
 
-if [ -n "$PROXY_SERVER" ]; then
-    CHROME_ARGS+=("--proxy-server=${PROXY_SERVER}")
-fi
+CHROME_ARGS+=("--proxy-server=${PROXY_SERVER}")
 
 echo ">> Membuka Google Chrome di DISPLAY=:99..."
 /usr/bin/google-chrome-stable "${CHROME_ARGS[@]}" "https://labs.google/fx/tools/flow" > /tmp/chrome_flow_login.log 2>&1 &

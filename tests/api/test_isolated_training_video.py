@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.app.api.deps import get_current_user
 from backend.app.api.v1 import isolated_training as api
 from backend.app.services import isolated_training_store as store_mod
 from backend.app.services import video_multimodal as vm
@@ -127,6 +129,9 @@ def media_env(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(api.httpx, "Client", _FakeBridgeClient)
     _FakeBridgeClient.calls = []
     app = FastAPI()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
     app.include_router(api.router)
     return SimpleEnv(store=store, clip_dir=clip_dir, client=TestClient(app))
 

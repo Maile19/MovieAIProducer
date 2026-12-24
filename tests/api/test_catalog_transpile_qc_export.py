@@ -26,7 +26,7 @@ def test_matrix_catalog_endpoints(client: TestClient):
     assert len(cam_resp.json()["data"]["cameras"]) == 34
 
 
-def test_prompt_transpiler_all_engines(client: TestClient):
+def test_prompt_transpiler_all_engines(client: TestClient, auth_headers: dict[str, str]):
     engines = ["veo", "kling", "runway", "sora", "comfyui"]
 
     for eng in engines:
@@ -48,7 +48,7 @@ def test_prompt_transpiler_all_engines(client: TestClient):
             "bg_description": "Distant magnetic monorail passing overhead",
             "aspect_ratio": "16:9",
         }
-        resp = client.post("/api/v1/transpile", json=payload)
+        resp = client.post("/api/v1/transpile", json=payload, headers=auth_headers)
         assert resp.status_code == 200
         res_data = resp.json()["data"]
         assert "positive_prompt" in res_data
@@ -67,7 +67,7 @@ def test_qc_scorecard_evaluation(client: TestClient, auth_headers: dict[str, str
         "temporal_jitter": 0.05,
         "audio_snr_db": 36.0,
     }
-    pass_resp = client.post("/api/v1/qc/evaluate", json=pass_payload)
+    pass_resp = client.post("/api/v1/qc/evaluate", json=pass_payload, headers=auth_headers)
     assert pass_resp.status_code == 200
     qc_pass = pass_resp.json()["data"]
     assert qc_pass["overall_score"] >= 0.85
@@ -82,7 +82,7 @@ def test_qc_scorecard_evaluation(client: TestClient, auth_headers: dict[str, str
         "temporal_jitter": 0.35,
         "audio_snr_db": 10.0,
     }
-    fail_resp = client.post("/api/v1/qc/evaluate", json=fail_payload)
+    fail_resp = client.post("/api/v1/qc/evaluate", json=fail_payload, headers=auth_headers)
     assert fail_resp.status_code == 200
     qc_fail = fail_resp.json()["data"]
     assert qc_fail["overall_score"] < 0.75
@@ -103,7 +103,7 @@ def test_qc_scorecard_evaluation(client: TestClient, auth_headers: dict[str, str
     shot_id = sh_resp.json()["data"]["id"]
 
     pass_payload["shot_id"] = shot_id
-    save_qc_resp = client.post("/api/v1/qc/evaluate", json=pass_payload)
+    save_qc_resp = client.post("/api/v1/qc/evaluate", json=pass_payload, headers=auth_headers)
     assert save_qc_resp.status_code == 200
     assert "report_id" in save_qc_resp.json()["data"]
 

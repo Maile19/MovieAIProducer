@@ -1,8 +1,13 @@
 import inspect
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from fastapi.testclient import TestClient
 
+from backend.app.api.deps import get_current_user
+from backend.app.api.v1 import export as export_api
+from backend.app.api.v1 import render_jobs as render_jobs_api
 from backend.app.db import init_db as init_db_module
 from backend.app.main import create_app
 from backend.app.services import provider_vault
@@ -44,7 +49,11 @@ def test_all_five_adapters_are_concrete():
 
 
 def test_providers_catalog_shape():
-    with TestClient(create_app()) as client:
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
+    with TestClient(app) as client:
         response = client.get("/api/v1/settings/providers")
     assert response.status_code == 200
     data = response.json()
@@ -62,7 +71,11 @@ def test_provider_credential_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(provider_vault, "SECRET_KEY_PATH", str(tmp_path / "secret.key"))
     init_db_module.init_db()
 
-    with TestClient(create_app()) as client:
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
+    with TestClient(app) as client:
         response = client.put(
             "/api/v1/settings/providers/sand_ai",
             json={
@@ -108,8 +121,13 @@ def test_render_status_and_stream_lifecycle(tmp_path, monkeypatch):
         lambda key: {"api_key": "k", "base_url_override": None, "extra_config_json": "{}"},
     )
     monkeypatch.setitem(video_orchestrator.ADAPTERS, "sand_ai", FakeAdapter)
+    monkeypatch.setattr(render_jobs_api, "verify_project_access", AsyncMock())
 
-    with TestClient(create_app()) as client:
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
+    with TestClient(app) as client:
         started = client.post(
             "/api/v1/projects/p1/scenes/s1/render-video",
             json={
@@ -140,6 +158,11 @@ def test_export_without_completed_scenes_returns_409(tmp_path, monkeypatch):
     monkeypatch.setattr(video_orchestrator, "DB_PATH", db_path)
     init_db_module.init_db()
 
-    with TestClient(create_app()) as client:
+    monkeypatch.setattr(export_api, "_resolve_project", AsyncMock())
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
+    with TestClient(app) as client:
         response = client.post("/api/v1/projects/empty/export-full-movie")
     assert response.status_code == 409, response.text

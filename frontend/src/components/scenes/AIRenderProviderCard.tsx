@@ -91,6 +91,7 @@ export default function AIRenderProviderCard({
       // 1. Coba baca langsung dari backend SQLite sebagai Source of Truth (Multi-Device Sync HP & PC)
       try {
         const res = await fetch(`/api/v1/projects/${projectId}/render-provider`, {
+          credentials: 'include',
           headers: { Accept: 'application/json' },
         });
         if (res.ok) {
@@ -209,6 +210,7 @@ export default function AIRenderProviderCard({
     try {
       const res = await fetch(`/api/v1/projects/${projectId}/render-provider/test-key`, {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           providerId: activeProvider.id,
@@ -278,6 +280,7 @@ export default function AIRenderProviderCard({
 
       const res = await fetch(`/api/v1/projects/${projectId}/render-provider`, {
         method: 'PUT',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
@@ -319,6 +322,7 @@ export default function AIRenderProviderCard({
       emitFreePortalsUpdated(projectId, updatedPortals);
       await fetch(`/api/v1/projects/${projectId}/render-provider`, {
         method: 'PUT',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });

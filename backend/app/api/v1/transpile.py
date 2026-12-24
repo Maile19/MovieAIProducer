@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.api.deps import get_current_user, get_session
+from backend.app.api.v1.projects import verify_project_access
 from backend.app.infrastructure.database.models.auth import ProjectMemberModel, UserModel
 from backend.app.domain.catalog import STYLE_CATALOG
 from backend.app.domain.isolated_training_catalog import (
@@ -167,6 +168,7 @@ def _safe_uuid(raw: str | None) -> uuid.UUID | None:
 @router.post("/transpile", status_code=status.HTTP_200_OK)
 async def transpile_prompt(
     payload: TranspileRequest,
+    current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Transpile Hollywood cinematographic matrices + real DB DNA + Dual RAG (8765 + 8766) into generative engine prompt."""
@@ -177,11 +179,24 @@ async def transpile_prompt(
     project_uuid = _safe_uuid(payload.project_id)
     char_uuid = _safe_uuid(payload.character_id)
 
+    if payload.project_id and project_uuid is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    if payload.scene_id and scene_uuid is None:
+        raise HTTPException(status_code=404, detail="Scene not found")
+    if payload.shot_id and shot_uuid is None:
+        raise HTTPException(status_code=404, detail="Shot not found")
+    if payload.character_id and char_uuid is None:
+        raise HTTPException(status_code=404, detail="Character not found")
+
     shot = (await session.execute(select(ShotModel).where(ShotModel.id == shot_uuid))).scalar_one_or_none() if shot_uuid else None
+    if shot_uuid and shot is None:
+        raise HTTPException(status_code=404, detail="Shot not found")
     if shot and not scene_uuid:
         scene_uuid = shot.scene_id
 
     scene = (await session.execute(select(SceneModel).where(SceneModel.id == scene_uuid))).scalar_one_or_none() if scene_uuid else None
+    if scene_uuid and scene is None:
+        raise HTTPException(status_code=404, detail="Scene not found")
     if scene and not shot:
         shot = (
             await session.execute(
@@ -192,7 +207,19 @@ async def transpile_prompt(
     if scene and not project_uuid:
         project_uuid = scene.project_id
 
-    project = (await session.execute(select(ProjectModel).where(ProjectModel.id == project_uuid))).scalar_one_or_none() if project_uuid else None
+    char_obj = (await session.execute(select(CharacterModel).where(CharacterModel.id == char_uuid))).scalar_one_or_none() if char_uuid else None
+    if char_uuid and char_obj is None:
+        raise HTTPException(status_code=404, detail="Character not found")
+    if char_obj and not project_uuid:
+        project_uuid = char_obj.project_id
+
+    project = None
+    if project_uuid is not None:
+        project = await verify_project_access(str(project_uuid), current_user, session)
+        if scene and scene.project_id != project.id:
+            raise HTTPException(status_code=403, detail="Not authorized for this project")
+        if char_obj and char_obj.project_id != project.id:
+            raise HTTPException(status_code=403, detail="Not authorized for this project")
     bible = None
     if project:
         bible = (
@@ -205,7 +232,6 @@ async def transpile_prompt(
         ).scalar_one_or_none()
 
     # Resolve Character + act-mapped #State
-    char_obj = (await session.execute(select(CharacterModel).where(CharacterModel.id == char_uuid))).scalar_one_or_none() if char_uuid else None
     if not char_obj and project:
         proj_chars = list(
             (

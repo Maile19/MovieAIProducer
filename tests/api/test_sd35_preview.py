@@ -754,6 +754,7 @@ def test_scene_and_shot_preview_respect_provider_override_for_mock_and_flow(
             },
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put_res.status_code == 200
 

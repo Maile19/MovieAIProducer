@@ -261,6 +261,14 @@ async def audit_scene_qc(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Execute deterministic narrative, continuity, optical, and asset-readiness QC audit for a scene."""
+    try:
+        s_uuid = uuid.UUID(scene_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid scene UUID")
+    scene = (await session.execute(select(SceneModel).where(SceneModel.id == s_uuid))).scalar_one_or_none()
+    if not scene:
+        raise HTTPException(status_code=404, detail="Scene not found")
+    await _load_project_with_access(str(scene.project_id), current_user, session)
     audit_result = await _execute_scene_audit(scene_id, session)
     return {"data": audit_result}
 
@@ -272,14 +280,7 @@ async def get_project_qc_summary(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Compute real project-wide QC Continuum aggregate score and top continuity gaps."""
-    try:
-        p_uuid = uuid.UUID(project_id)
-        project = (await session.execute(select(ProjectModel).where(ProjectModel.id == p_uuid))).scalar_one_or_none()
-    except ValueError:
-        project = (await session.execute(select(ProjectModel).where(ProjectModel.slug == project_id))).scalar_one_or_none()
-
-    if not project:
-        raise HTTPException(status_code=404, detail="Project not found")
+    project = await _load_project_with_access(project_id, current_user, session)
 
     _, bible, chars, states_by_char = await _load_project_qc_context(project.id, session)
     scenes = list(
@@ -317,9 +318,44 @@ async def get_project_qc_summary(
 @router.post("/qc/evaluate", status_code=status.HTTP_200_OK)
 async def evaluate_qc(
     payload: QCEvaluateRequest,
+    current_user: UserModel = Depends(get_current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """Execute automated QC evaluation scorecard against cinematic thresholds (or scene audit when scene_id supplied without numeric overrides)."""
+    authorized_project_id: uuid.UUID | None = None
+    if payload.project_id:
+        _auth_proj = await _load_project_with_access(str(payload.project_id), current_user, session)
+        authorized_project_id = _auth_proj.id
+
+    if payload.scene_id:
+        try:
+            _sc_uuid = uuid.UUID(payload.scene_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid scene UUID")
+        _sc_row = (await session.execute(select(SceneModel).where(SceneModel.id == _sc_uuid))).scalar_one_or_none()
+        if not _sc_row:
+            raise HTTPException(status_code=404, detail="Scene not found")
+        if authorized_project_id and _sc_row.project_id != authorized_project_id:
+            raise HTTPException(status_code=403, detail="Not authorized for this project")
+        await _load_project_with_access(str(_sc_row.project_id), current_user, session)
+        authorized_project_id = _sc_row.project_id
+
+    shot_uuid: uuid.UUID | None = None
+    if payload.shot_id:
+        try:
+            shot_uuid = uuid.UUID(payload.shot_id)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid shot UUID")
+        _sh_row = (await session.execute(select(ShotModel).where(ShotModel.id == shot_uuid))).scalar_one_or_none()
+        if not _sh_row:
+            raise HTTPException(status_code=404, detail="Shot not found")
+        _sh_scene = (await session.execute(select(SceneModel).where(SceneModel.id == _sh_row.scene_id))).scalar_one_or_none()
+        if not _sh_scene:
+            raise HTTPException(status_code=404, detail="Scene not found")
+        if authorized_project_id and _sh_scene.project_id != authorized_project_id:
+            raise HTTPException(status_code=403, detail="Not authorized for this project")
+        await _load_project_with_access(str(_sh_scene.project_id), current_user, session)
+
     explicit_numeric = bool(
         payload.model_fields_set
         & {"face_similarity", "clip_score", "aesthetic_score", "temporal_jitter", "audio_snr_db"}
@@ -354,6 +390,14 @@ async def evaluate_qc(
                     _custom_thresholds = _cand
                     break
 
+    _metric_fields = ("face_similarity", "clip_score", "aesthetic_score", "temporal_jitter", "audio_snr_db")
+    _supplied_fields = sorted(payload.model_fields_set & set(_metric_fields))
+    _defaulted_fields = [f for f in _metric_fields if f not in payload.model_fields_set]
+    _is_mock_only = len(_supplied_fields) == 0
+    _calibration_status = "MOCK_ONLY" if _is_mock_only else "UNCALIBRATED"
+    _evaluation_method = "placeholder_default" if _is_mock_only else "caller_supplied_metrics"
+    _evaluation_source = "QCEvaluateRequest.defaults" if _is_mock_only else "external_caller"
+
     result = QCEvaluationEngine.evaluate(
         face_similarity=payload.face_similarity,
         clip_score=payload.clip_score,
@@ -362,13 +406,29 @@ async def evaluate_qc(
         audio_snr_db=payload.audio_snr_db,
         custom_thresholds=_custom_thresholds,
     )
+    if _is_mock_only:
+        result["passed"] = False
+    result["calibration_status"] = _calibration_status
+    result["certification_eligible"] = False
+    result["evaluation_method"] = _evaluation_method
+    result["evaluation_source"] = _evaluation_source
+    result["evaluated_at"] = datetime.now(timezone.utc).isoformat()
+    result["defaulted_fields"] = _defaulted_fields
+    from backend.app.services.qc_inference import get_all_inference_readiness
 
-    shot_uuid: uuid.UUID | None = None
-    if payload.shot_id:
-        try:
-            shot_uuid = uuid.UUID(payload.shot_id)
-        except ValueError:
-            shot_uuid = None
+    _inf_readiness = get_all_inference_readiness()["engines"]
+    result["inference_engines"] = {k: v["status"] for k, v in _inf_readiness.items()}
+    result["inference_engine_details"] = _inf_readiness
+    if isinstance(result.get("findings_json"), dict):
+        result["findings_json"] = {
+            **result["findings_json"],
+            "calibration_status": _calibration_status,
+            "certification_eligible": False,
+            "evaluation_method": _evaluation_method,
+            "evaluation_source": _evaluation_source,
+            "evaluated_at": result["evaluated_at"],
+            "defaulted_fields": _defaulted_fields,
+        }
 
     asset_uuid: uuid.UUID | None = None
     if payload.asset_id:
@@ -402,3 +462,13 @@ async def evaluate_qc(
             await session.rollback()
 
     return {"data": result}
+
+
+@router.get("/qc/inference-readiness", status_code=status.HTTP_200_OK)
+async def get_qc_inference_readiness(
+    current_user: UserModel = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Return honest package/config/validation readiness for perceptual QC engines."""
+    from backend.app.services.qc_inference import get_all_inference_readiness
+
+    return {"data": get_all_inference_readiness()}

@@ -1049,10 +1049,15 @@ def _load_lead_character_refs_sqlite(
     if st_tbl:
         placeholders = ",".join("?" for _ in chars_dicts)
         _st_cols = _sqlite_columns(conn, "character_states")
-        _id_col = ", id" if "id" in _st_cols else ""
-        _scene_col = ", scene_id" if "scene_id" in _st_cols else ""
+        _select_cols: list[str] = ["character_id"]
+        if "id" in _st_cols:
+            _select_cols.insert(0, "id")
+        if "scene_id" in _st_cols:
+            _select_cols.append("scene_id")
+        _select_cols += ["state_code", "wardrobe", "injuries_and_wear", "expression_anchor"]
+        _select_sql = ", ".join(_select_cols)
         st_rows = conn.execute(
-            f"SELECT{_id_col}, character_id{_scene_col}, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
+            f"SELECT {_select_sql} FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
             tuple(str(c["id"]) for c in chars_dicts),
         ).fetchall()
         for st in st_rows:
@@ -1154,10 +1159,15 @@ def compile_and_enqueue_batch_target_sync(
     if chars_dicts:
         placeholders = ",".join("?" for _ in chars_dicts)
         _st_cols = _sqlite_columns(conn, "character_states")
-        _id_col = ", id" if "id" in _st_cols else ""
-        _scene_col = ", scene_id" if "scene_id" in _st_cols else ""
+        _select_cols: list[str] = ["character_id"]
+        if "id" in _st_cols:
+            _select_cols.insert(0, "id")
+        if "scene_id" in _st_cols:
+            _select_cols.append("scene_id")
+        _select_cols += ["state_code", "wardrobe", "injuries_and_wear", "expression_anchor"]
+        _select_sql = ", ".join(_select_cols)
         st_rows = conn.execute(
-            f"SELECT{_id_col}, character_id{_scene_col}, state_code, wardrobe, injuries_and_wear, expression_anchor FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
+            f"SELECT {_select_sql} FROM character_states WHERE character_id IN ({placeholders}) ORDER BY state_code ASC",
             tuple(str(c["id"]) for c in chars_dicts),
         ).fetchall()
         for st in st_rows:

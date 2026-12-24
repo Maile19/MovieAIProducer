@@ -488,3 +488,52 @@ TECHNIQUE_CATALOG: list[dict[str, Any]] = [
 
 def get_cinematic_techniques() -> list[dict[str, Any]]:
     return [dict(entry) for entry in TECHNIQUE_CATALOG]
+
+
+# ==========================================
+# CHARACTER VISUAL STATES & STEP 5 EXTRAS SLOTS (v6.1)
+# ==========================================
+CHARACTER_STATE_CODES: list[str] = [f"#State {i:02d}" for i in range(1, 6)]
+EXTRAS_CODES: list[str] = [f"#Extras {i:02d}" for i in range(1, 9)]
+
+
+def normalize_extras_code(raw_code: str | None) -> str | None:
+    """Normalize 'Extras 01' / '#Extras 1' / '#Extras 01' -> '#Extras 01', or None if out of range."""
+    import re
+
+    text = str(raw_code or "").strip()
+    m = re.fullmatch(r"#?\s*extras\s*0?([1-8])", text, flags=re.IGNORECASE)
+    if not m:
+        return None
+    return f"#Extras {int(m.group(1)):02d}"
+
+
+def normalize_extras_entries(raw_extras: Any) -> list[dict[str, Any]]:
+    """Validate and normalize Step 5 Extras 01-08 entries without inventing category definitions."""
+    if not isinstance(raw_extras, list):
+        return []
+    seen: set[str] = set()
+    normalized: list[dict[str, Any]] = []
+    for item in raw_extras:
+        if not isinstance(item, dict):
+            continue
+        code = normalize_extras_code(item.get("code") or item.get("extras_code") or item.get("id"))
+        if not code or code in seen:
+            continue
+        seen.add(code)
+        normalized.append(
+            {
+                "code": code,
+                "label": str(item.get("label") or item.get("name") or "").strip(),
+                "crowd_size": str(item.get("crowd_size") or item.get("ensemble_size") or "").strip(),
+                "cultural_context": str(
+                    item.get("cultural_context") or item.get("cultural_coherence") or ""
+                ).strip(),
+                "spatial_placement": str(item.get("spatial_placement") or "").strip(),
+                "linked_scenes": str(item.get("linked_scenes") or "").strip(),
+                "notes": str(item.get("notes") or "").strip(),
+            }
+        )
+    normalized.sort(key=lambda e: e["code"])
+    return normalized
+

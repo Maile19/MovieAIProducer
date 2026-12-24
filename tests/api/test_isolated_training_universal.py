@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from backend.app.api.deps import get_current_user
 from backend.app.api.v1 import catalog as catalog_api
 from backend.app.api.v1 import isolated_training as api
 from backend.app.domain.director_rag import DirectorRAGClient
@@ -113,6 +114,9 @@ def test_api_endpoints_keep_styles_isolated(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(api, "_store", lambda: store)
 
     app = FastAPI()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
     app.include_router(api.router)
     client = TestClient(app)
 
@@ -159,6 +163,9 @@ def test_techniques_isolation_and_catalog_separation(tmp_path: Path, monkeypatch
     monkeypatch.setattr(api, "_store", lambda: store)
 
     app = FastAPI()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id="00000000-0000-0000-0000-000000000001", role="SUPERADMIN", is_active=True
+    )
     app.include_router(api.router)
     app.include_router(catalog_api.router)
     client = TestClient(app)

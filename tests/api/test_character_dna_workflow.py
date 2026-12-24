@@ -995,6 +995,7 @@ def test_explicit_legacy_provider_rejected_and_global_muse_applies(client: TestC
             "configs": base_configs,
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put_flow.status_code == 200
 
@@ -1021,6 +1022,7 @@ def test_explicit_legacy_provider_rejected_and_global_muse_applies(client: TestC
             "configs": base_configs,
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put_muse.status_code == 200
 
@@ -1135,6 +1137,7 @@ def test_preview_endpoints_reject_explicit_9router_and_apply_global_muse(
             },
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put_res.status_code == 200
 
@@ -1237,6 +1240,7 @@ def test_flow_accounts_seeded_and_character_sheet_accepts_google_flow_aliases(
             },
             "freePortals": [],
         },
+        headers=auth_headers,
     )
     assert put1.status_code == 200
     assert put1.json()["activeProviderId"] == "google-flow"
@@ -1249,9 +1253,10 @@ def test_flow_accounts_seeded_and_character_sheet_accepts_google_flow_aliases(
             "configs": {},
             "freePortals": [{"id": "fp-1", "name": "Whisk", "url": "https://labs.google/fx/tools/whisk"}],
         },
+        headers=auth_headers,
     )
     assert put2.status_code == 200
-    get_cfg = client.get(f"/api/v1/projects/{project_id}/render-provider")
+    get_cfg = client.get(f"/api/v1/projects/{project_id}/render-provider", headers=auth_headers)
     assert get_cfg.status_code == 200
     assert get_cfg.json()["configs"]["seedream-5-5"]["apiKey"].startswith("sk-s••••")
     assert len(get_cfg.json()["freePortals"]) == 1

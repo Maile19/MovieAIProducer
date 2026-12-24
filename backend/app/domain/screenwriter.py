@@ -2055,7 +2055,7 @@ CAST & ROLE LOCKING (DYNAMIC, STRICT):
 3. SELF-REFERENCE BLOCKLIST: Absolutely NO character may use their own name, title, nickname, or profession as a vocative when speaking about themselves.
 
 CONTINUITY & ANTI-LOOPING (STRICT):
-1. PERSISTENT STATE TRACKING: Track object states (e.g., 'titan_core_stone'). If 'shattered' or 'destroyed', all references to breaking/activating it are forbidden.
+1. PERSISTENT STATE TRACKING: Track object states (e.g., 'key_artifact'). If 'shattered' or 'destroyed', all references to breaking/activating it are forbidden.
 2. FINAL SCENE LOCK: Once resolution line triggered (e.g., 'The road is open. Let us walk.'), generation terminates immediately; siege/combat callbacks forbidden.
 3. SLIDING WINDOW DEDUPLICATION: Reject all duplicate or near-duplicate lines (semantic similarity > 0.75)."""
 # Static blueprint block removed: the system prompt carries identity only.
@@ -7745,18 +7745,12 @@ Return valid JSON in this exact structure:
     ) -> list[dict[str, Any]]:
         """Orchestrate act-by-act generation for the treatment's act count."""
         results = []
-        world_state = {"titan_core_stone": "intact"}
         _contract = kwargs.get("blueprint_contract")
         _dist = getattr(getattr(_contract, "screenwriter_config", None), "freytag_act_distribution", None)
         _num_acts = len(_dist) if _dist else len(treatment.get("acts") or []) or 4
 
         for current_act in range(1, _num_acts + 1):
-            # Pass current_act to the generation logic
             logger.info("Generating Act %d...", current_act)
-
-            # This is where the actual generation happens (likely calling generate_act_scenes or similar)
-            # Since I don't have the exact call site, I will assume a method exists or add a wrapper.
-            # Assuming generate_act_scenes exists.
 
             act_result = await self.generate_act_scenes(
                 act_number=current_act,
@@ -7766,13 +7760,9 @@ Return valid JSON in this exact structure:
                 **kwargs
             )
 
-            # Logic to update world_state (e.g. if Act 4 shatters the core)
-            if current_act == 4:
-                world_state["titan_core_stone"] = "shattered"
-
             results.append(act_result)
 
-        logger.info("Act 5 complete, resolution finalized.")
+        logger.info("Full production generation complete (%d acts).", _num_acts)
         return results
 
     @staticmethod

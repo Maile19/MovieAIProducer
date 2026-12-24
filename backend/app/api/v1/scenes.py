@@ -47,7 +47,7 @@ from backend.app.domain.blueprint_presets import (
     list_master_blueprint_presets,
     resolve_blueprint_contract,
 )
-from backend.app.domain.catalog import validate_matrix_code
+from backend.app.domain.catalog import normalize_extras_entries, validate_matrix_code
 from backend.app.domain.director_blueprint import PolyaDirectorBlueprintEngine
 from backend.app.domain import generation_log as genlog
 from backend.app.domain.isolated_training_catalog import effective_project_rag_techniques
@@ -4545,29 +4545,30 @@ async def import_blueprint_storyline(
             )
 
     roster_synced: list[str] = []
+    synced_char_by_name: dict[str, CharacterModel] = {}
     if getattr(payload, "auto_sync_roster", False):
         for _name in normalized.get("unknown_characters") or []:
-            session.add(
-                CharacterModel(
-                    id=uuid.uuid4(),
-                    project_id=project.id,
-                    name=_name,
-                    role="SUPPORTING",
-                    base_prompt=(
-                        f"Character portrait of {_name}. isolated on a flat seamless "
-                        "Neutral Matte Light-Medium Studio Gray (#D4D4D4) studio "
-                        "background, even softbox lighting, zero environment props "
-                        "or color cast."
-                    ),
-                    narrative_summary="",
-                    voice_dna_profile="",
-                    sheet_metadata={
-                        "dialogue_mode": dialogue_mode_for_name(_name),
-                        "source": "storyline_import_auto_sync",
-                    },
-                    created_at=now,
-                )
+            _new_char = CharacterModel(
+                id=uuid.uuid4(),
+                project_id=project.id,
+                name=_name,
+                role="SUPPORTING",
+                base_prompt=(
+                    f"Character portrait of {_name}. isolated on a flat seamless "
+                    "Neutral Matte Light-Medium Studio Gray (#D4D4D4) studio "
+                    "background, even softbox lighting, zero environment props "
+                    "or color cast."
+                ),
+                narrative_summary="",
+                voice_dna_profile="",
+                sheet_metadata={
+                    "dialogue_mode": dialogue_mode_for_name(_name),
+                    "source": "storyline_import_auto_sync",
+                },
+                created_at=now,
             )
+            session.add(_new_char)
+            synced_char_by_name[_name.strip().lower()] = _new_char
             roster_synced.append(_name)
         if roster_synced:
             warnings.append(
@@ -4575,6 +4576,147 @@ async def import_blueprint_storyline(
                 + ", ".join(roster_synced)
                 + "."
             )
+
+    # Preserve character visual states (#State 01-05) from exported JSON packages
+    _orig_env = raw_storyline if isinstance(raw_storyline, dict) and raw_storyline else extras
+    _raw_data = _orig_env.get("data") if isinstance(_orig_env.get("data"), dict) else {}
+    _raw_proj = (
+        storyline.get("project")
+        if isinstance(storyline, dict) and isinstance(storyline.get("project"), dict)
+        else _orig_env.get("project")
+        if isinstance(_orig_env.get("project"), dict)
+        else {}
+    )
+    _imported_chars = (
+        _raw_data.get("characters")
+        if isinstance(_raw_data.get("characters"), list)
+        else _raw_proj.get("characters")
+        if isinstance(_raw_proj.get("characters"), list)
+        else []
+    )
+    states_imported = 0
+    if _imported_chars:
+        existing_chars_rows = (
+            await session.execute(select(CharacterModel).where(CharacterModel.project_id == project.id))
+        ).scalars().all()
+        chars_by_name: dict[str, CharacterModel] = {
+            c.name.strip().lower(): c for c in existing_chars_rows if getattr(c, "name", None)
+        }
+        chars_by_name.update(synced_char_by_name)
+        for _imp_c in _imported_chars:
+            if not isinstance(_imp_c, dict):
+                continue
+            _cname_raw = str(_imp_c.get("name") or "").strip()
+            _cname = _cname_raw.lower()
+            if not _cname:
+                continue
+            _target_char = chars_by_name.get(_cname)
+            if not _target_char and getattr(payload, "auto_sync_roster", False):
+                _target_char = CharacterModel(
+                    id=uuid.uuid4(),
+                    project_id=project.id,
+                    name=_cname_raw,
+                    role=str(_imp_c.get("role") or "SUPPORTING"),
+                    base_prompt=str(
+                        _imp_c.get("base_prompt")
+                        or _imp_c.get("base_visual_prompt")
+                        or f"Character portrait of {_cname_raw}."
+                    ),
+                    narrative_summary=str(_imp_c.get("narrative_summary") or ""),
+                    voice_dna_profile=str(_imp_c.get("voice_dna_profile") or ""),
+                    dna_seed=_imp_c.get("dna_seed"),
+                    sheet_metadata={
+                        "dialogue_mode": _imp_c.get("dialogue_mode") or dialogue_mode_for_name(_cname_raw),
+                        "source": "storyline_import_auto_sync",
+                    },
+                    created_at=now,
+                )
+                session.add(_target_char)
+                chars_by_name[_cname] = _target_char
+                if _cname_raw not in roster_synced:
+                    roster_synced.append(_cname_raw)
+            if not _target_char:
+                continue
+            _imp_states = _imp_c.get("states") or _imp_c.get("evolution_states") or []
+            if not isinstance(_imp_states, list) or not _imp_states:
+                continue
+            _existing_codes = set(
+                (
+                    await session.execute(
+                        select(CharacterStateModel.state_code).where(
+                            CharacterStateModel.character_id == _target_char.id
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for _st in _imp_states:
+                if not isinstance(_st, dict):
+                    continue
+                _scode = str(_st.get("state_code") or "").strip()
+                if not _scode or _scode in _existing_codes:
+                    continue
+                session.add(
+                    CharacterStateModel(
+                        id=uuid.uuid4(),
+                        character_id=_target_char.id,
+                        state_code=_scode,
+                        state_label=str(_st.get("state_label") or _scode),
+                        wardrobe=str(_st.get("wardrobe") or _st.get("wardrobe_override") or ""),
+                        injuries_and_wear=str(_st.get("injuries_and_wear") or _st.get("physical_damage") or ""),
+                        expression_anchor=str(_st.get("expression_anchor") or _st.get("emotional_anchor") or ""),
+                        image_url=_st.get("image_url"),
+                        created_at=now,
+                    )
+                )
+                _existing_codes.add(_scode)
+                states_imported += 1
+
+    # Preserve Step 5 Extras 01-08 from exported JSON packages when present
+    _imp_bible = (
+        _orig_env.get("bible")
+        if isinstance(_orig_env.get("bible"), dict)
+        else _raw_data.get("bible")
+        if isinstance(_raw_data.get("bible"), dict)
+        else {}
+    )
+    _imp_world_rules = _imp_bible.get("world_rules") if isinstance(_imp_bible.get("world_rules"), dict) else {}
+    _imp_extras = normalize_extras_entries(
+        _imp_world_rules.get("extras")
+        or _orig_env.get("extras")
+        or (storyline.get("extras") if isinstance(storyline, dict) else None)
+        or []
+    )
+    extras_imported = 0
+    if _imp_extras:
+        _mpb = (
+            await session.execute(
+                select(MasterProductionBibleModel)
+                .where(MasterProductionBibleModel.project_id == project.id)
+                .order_by(MasterProductionBibleModel.version.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if _mpb is None:
+            _mpb = MasterProductionBibleModel(
+                project_id=project.id,
+                version=1,
+                is_locked=False,
+                style_parameters={"master_style_code": project.target_style_code},
+                world_rules={"extras": _imp_extras},
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(_mpb)
+            extras_imported = len(_imp_extras)
+        elif not _mpb.is_locked:
+            _wr = dict(_mpb.world_rules or {})
+            _wr["extras"] = _imp_extras
+            _mpb.world_rules = _wr
+            flag_modified(_mpb, "world_rules")
+            _mpb.updated_at = now
+            extras_imported = len(_imp_extras)
 
     await session.commit()
     return {
@@ -4584,6 +4726,8 @@ async def import_blueprint_storyline(
             "characters_matched": list(normalized["characters_matched"]),
             "unknown_characters": list(normalized.get("unknown_characters") or []),
             "roster_synced": roster_synced,
+            "states_imported": states_imported,
+            "extras_imported": extras_imported,
             "unwrapped_from": normalized.get("unwrapped_from"),
             "inspected_paths": list(normalized.get("inspected_paths") or []),
             "warnings": warnings,
@@ -4659,6 +4803,43 @@ async def attach_scene_preview(
     if not scene:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Scene not found")
     await _ensure_scene_project_access(scene, current_user, session)
+
+    raw_preview_url = (payload.preview_url or "").strip()
+    if (
+        not raw_preview_url
+        or ".." in raw_preview_url
+        or "\\" in raw_preview_url
+        or raw_preview_url.lower().startswith(("javascript:", "data:", "vbscript:"))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid preview_url",
+        )
+
+    if payload.job_id:
+        try:
+            job_uuid = uuid.UUID(str(payload.job_id))
+        except ValueError:
+            job_uuid = None
+        if job_uuid is not None:
+            from backend.app.infrastructure.database.models.flow import FlowImageJobModel
+
+            flow_job = (
+                await session.execute(
+                    select(FlowImageJobModel).where(FlowImageJobModel.id == job_uuid)
+                )
+            ).scalar_one_or_none()
+            if flow_job is not None:
+                if flow_job.project_id is not None and flow_job.project_id != scene.project_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Flow job does not belong to this project",
+                    )
+                if flow_job.scene_id is not None and flow_job.scene_id != scene.id:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Flow job does not belong to this scene",
+                    )
 
     shot_stmt = select(ShotModel).where(ShotModel.scene_id == s_uuid).order_by(ShotModel.shot_number.asc())
     shots = (await session.execute(shot_stmt)).scalars().all()

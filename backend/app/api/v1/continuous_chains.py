@@ -11,8 +11,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from backend.app.api.deps import get_session
+from backend.app.api.deps import get_current_user, get_session, require_manager_role
+from backend.app.api.v1.projects import verify_project_access
 from backend.app.domain.isolated_training_catalog import normalize_style_key
+from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.services.chain_orchestrator import ChainOrchestrator
 from backend.app.services.continuous_compiler import ContinuousCompiler
 from backend.app.services.ffmpeg_chainer import FFmpegChainer
@@ -43,11 +45,36 @@ class WorkerUpsertRequest(BaseModel):
     status: str = "IDLE"
 
 
+async def _verify_chain_access(
+    chain_id: str,
+    current_user: UserModel,
+    db: AsyncSession,
+    *,
+    require_manage: bool = False,
+) -> str:
+    row = (
+        await db.execute(
+            text("SELECT project_id FROM continuous_chains WHERE chain_id = :chain_id"),
+            {"chain_id": chain_id},
+        )
+    ).fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Chain '{chain_id}' not found.",
+        )
+    await verify_project_access(str(row[0]), current_user, db, require_manage=require_manage)
+    return str(row[0])
+
+
 @router.post("/chains/compile")
 async def compile_chain(
     payload: ChainCompileRequest,
     request: Request,
+    current_user: UserModel = Depends(get_current_user),
+    db: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await verify_project_access(payload.project_id, current_user, db, require_manage=True)
     db_engine = request.app.state.db_engine
     compiler = ContinuousCompiler(db_engine)
     allowlist: List[str] = []
@@ -87,7 +114,9 @@ async def compile_chain(
 
 
 @router.get("/chains/strategy-status")
-async def get_strategy_status() -> Dict[str, Any]:
+async def get_strategy_status(
+    current_user: UserModel = Depends(get_current_user),
+) -> Dict[str, Any]:
     import sqlite3
     template_path = Path("/home/ubuntu/MovieAIProducer/backend/app/templates/seamless_ai_video_prompt_template.json")
     seamless_ready = template_path.exists()
@@ -140,8 +169,10 @@ async def get_strategy_status() -> Dict[str, Any]:
 @router.get("/chains/{chain_id}")
 async def get_chain(
     chain_id: str,
+    current_user: UserModel = Depends(get_current_user),
     db: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await _verify_chain_access(chain_id, current_user, db)
     chain_row = (
         await db.execute(
             text(
@@ -218,6 +249,7 @@ async def get_chain(
 
 @router.get("/workers")
 async def list_workers(
+    current_user: UserModel = Depends(get_current_user),
     db: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
     rows = (
@@ -248,8 +280,10 @@ async def list_workers(
 @router.post("/workers/upsert")
 async def upsert_worker(
     payload: WorkerUpsertRequest,
+    current_user: UserModel = Depends(get_current_user),
     db: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    require_manager_role(current_user)
     await db.execute(
         text(
             "INSERT INTO worker_accounts (worker_id, provider, proxy_url, status, updated_at) "
@@ -277,7 +311,11 @@ async def upsert_worker(
 
 
 @router.post("/workers/recover-leases")
-async def recover_leases(request: Request) -> Dict[str, Any]:
+async def recover_leases(
+    request: Request,
+    current_user: UserModel = Depends(get_current_user),
+) -> Dict[str, Any]:
+    require_manager_role(current_user)
     pool = WorkerPoolService(request.app.state.db_engine)
     recovered = await pool.recover_expired_leases()
     return {"recovered_segments": recovered}
@@ -289,7 +327,10 @@ async def run_chain_endpoint(
     background_tasks: BackgroundTasks,
     request: Request,
     skip_existing: bool = True,
+    current_user: UserModel = Depends(get_current_user),
+    db: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await _verify_chain_access(chain_id, current_user, db, require_manage=True)
     orch = ChainOrchestrator(request.app.state.db_engine)
     background_tasks.add_task(orch.run_chain, chain_id, skip_existing)
     return {"chain_id": chain_id, "status": "RUNNING", "skip_existing": skip_existing}
@@ -301,7 +342,10 @@ async def upload_segment_override(
     segment_index: int,
     request: Request,
     file: UploadFile = File(...),
+    current_user: UserModel = Depends(get_current_user),
+    db: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await _verify_chain_access(chain_id, current_user, db, require_manage=True)
     db_engine = request.app.state.db_engine
     upload_dir = Path("./data/assets/chains") / chain_id
     upload_dir.mkdir(parents=True, exist_ok=True)
@@ -353,7 +397,10 @@ async def upload_segment_override(
 async def stitch_chain_endpoint(
     chain_id: str,
     request: Request,
+    current_user: UserModel = Depends(get_current_user),
+    db: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await _verify_chain_access(chain_id, current_user, db, require_manage=True)
     orch = ChainOrchestrator(request.app.state.db_engine)
     try:
         final_path = await orch.stitch_chain(chain_id)
@@ -366,8 +413,10 @@ async def stitch_chain_endpoint(
 async def download_segment_start_frame(
     chain_id: str,
     segment_index: int,
+    current_user: UserModel = Depends(get_current_user),
     db: AsyncSession = Depends(get_session),
 ):
+    await _verify_chain_access(chain_id, current_user, db)
     row = (
         await db.execute(
             text(

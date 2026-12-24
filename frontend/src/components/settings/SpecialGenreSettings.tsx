@@ -199,7 +199,7 @@ export default function SpecialGenreSettings() {
 
   const fetchStyles = useCallback(async () => {
     try {
-      const res = await fetch("/api/v1/isolated-training/styles");
+      const res = await fetch("/api/v1/isolated-training/styles", { credentials: "include" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       // Map wire flags (enabled_train/enabled_use) to card state; missing = enabled.
@@ -219,7 +219,7 @@ export default function SpecialGenreSettings() {
 
   const fetchDatasets = useCallback(async (styleKey: string) => {
     try {
-      const res = await fetch(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/datasets`);
+      const res = await fetch(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/datasets`, { credentials: "include" });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
       setDatasets((prev) => ({ ...prev, [styleKey]: data.items || [] }));
@@ -294,6 +294,7 @@ export default function SpecialGenreSettings() {
       await handleMessage(
         await fetch(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/urls`, {
           method: "POST",
+          credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             url: input.url.trim(),
@@ -353,6 +354,7 @@ export default function SpecialGenreSettings() {
     try {
       await new Promise<void>((resolve, reject) => {
         const xhr = new XMLHttpRequest();
+        xhr.withCredentials = true;
         xhr.open("POST", `/api/v1/isolated-training/${encodeURIComponent(styleKey)}/files`);
         xhr.upload.onprogress = (event) => {
           if (event.lengthComputable) {
@@ -420,6 +422,7 @@ export default function SpecialGenreSettings() {
             : `/api/v1/isolated-training/${encodeURIComponent(styleKey)}/notes`,
           {
             method: editingId ? "PUT" : "POST",
+            credentials: "include",
             headers: { "Content-Type": "application/json" },
             body,
           },
@@ -465,7 +468,7 @@ export default function SpecialGenreSettings() {
       await handleMessage(
         await fetch(
           `/api/v1/isolated-training/${encodeURIComponent(styleKey)}/${item.item_type}s/${item.id}`,
-          { method: "DELETE" },
+          { method: "DELETE", credentials: "include" },
         ),
         "Gagal menghapus item",
       );
@@ -484,6 +487,7 @@ export default function SpecialGenreSettings() {
       await handleMessage(
         await fetch(`/api/v1/isolated-training/${encodeURIComponent(styleKey)}/train`, {
           method: "POST",
+          credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({}),
         }),

@@ -23,6 +23,7 @@ import {
 import {
   api,
   EnvironmentItem,
+  ExtrasItem,
   PropItem,
   GenerationMeta,
   WorldPropVariation,
@@ -76,7 +77,46 @@ export default function WorldPropsTab({
     ? worldRules.environments
     : [];
   const propsList: PropItem[] = Array.isArray(worldRules?.props) ? worldRules.props : [];
+  const extrasList: ExtrasItem[] = Array.isArray(worldRules?.extras) ? worldRules.extras : [];
   const generationMeta: GenerationMeta | undefined = worldRules?.generation_meta;
+
+  const EXTRAS_CODES = [
+    "#Extras 01",
+    "#Extras 02",
+    "#Extras 03",
+    "#Extras 04",
+    "#Extras 05",
+    "#Extras 06",
+    "#Extras 07",
+    "#Extras 08",
+  ];
+  const [editingExtrasCode, setEditingExtrasCode] = useState<string | null>(null);
+  const [extrasDraft, setExtrasDraft] = useState<ExtrasItem | null>(null);
+
+  const handleSaveExtrasItem = async () => {
+    if (!projectId || !extrasDraft || isLocked || isSavingEdit) return;
+    try {
+      setIsSavingEdit(true);
+      setErrorMsg(null);
+      const nextExtras = [
+        ...extrasList.filter((item) => item.code !== extrasDraft.code),
+        extrasDraft,
+      ].sort((a, b) => a.code.localeCompare(b.code));
+      const nextRules = { ...(worldRules || {}), extras: nextExtras };
+      if (onSave) {
+        await onSave(nextRules);
+      } else {
+        await api.bible.update(projectId, { world_rules: nextRules });
+      }
+      setEditingExtrasCode(null);
+      setExtrasDraft(null);
+      if (onRefresh) await onRefresh();
+    } catch (err: any) {
+      setErrorMsg(err?.message || "Failed to save Extras 01-08 record.");
+    } finally {
+      setIsSavingEdit(false);
+    }
+  };
 
   const hasData = environments.length > 0 || propsList.length > 0;
 
@@ -783,6 +823,133 @@ export default function WorldPropsTab({
           </div>
         </div>
       )}
+
+      {/* Step 5: Extras & Crowd Sheets (#Extras 01 - #Extras 08) */}
+      <div className="space-y-3 pt-2 border-t border-border/60">
+        <div className="flex items-center justify-between gap-2">
+          <h4 className="font-cinzel text-xs font-bold uppercase tracking-wider text-obsidian-primary flex items-center gap-2">
+            <Users className="w-3.5 h-3.5 text-amber-500" />
+            <span>Step 5: Extras &amp; Crowd Sheets (#Extras 01 – #Extras 08)</span>
+          </h4>
+          <span className="text-[10px] font-mono text-obsidian-muted">
+            {extrasList.length} / 8 persisted
+          </span>
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {EXTRAS_CODES.map((code) => {
+            const existing = extrasList.find((e) => e.code === code);
+            const isEditing = editingExtrasCode === code && extrasDraft;
+            return (
+              <div
+                key={code}
+                className="p-3 rounded-xl bg-canvas border border-border space-y-2 font-mono text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-bold text-amber-400">{code}</span>
+                  {!isLocked && !isEditing && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingExtrasCode(code);
+                        setExtrasDraft(
+                          existing
+                            ? { ...existing }
+                            : {
+                                code,
+                                label: "",
+                                crowd_size: "",
+                                cultural_context: "",
+                                spatial_placement: "",
+                                linked_scenes: "",
+                                notes: "",
+                              }
+                        );
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-border text-[10px] text-obsidian-secondary hover:text-obsidian-primary"
+                    >
+                      <Edit3 className="w-3 h-3" />
+                      <span>{existing ? "Edit" : "Define"}</span>
+                    </button>
+                  )}
+                </div>
+                {isEditing && extrasDraft ? (
+                  <div className="space-y-1.5">
+                    <input
+                      type="text"
+                      value={extrasDraft.label || ""}
+                      onChange={(e) => setExtrasDraft({ ...extrasDraft, label: e.target.value })}
+                      placeholder="Ensemble label"
+                      className="w-full px-2 py-1 rounded bg-panel border border-border text-xs text-obsidian-primary"
+                    />
+                    <input
+                      type="text"
+                      value={extrasDraft.crowd_size || ""}
+                      onChange={(e) => setExtrasDraft({ ...extrasDraft, crowd_size: e.target.value })}
+                      placeholder="Crowd size (e.g. 12-person market cluster)"
+                      className="w-full px-2 py-1 rounded bg-panel border border-border text-xs text-obsidian-primary"
+                    />
+                    <input
+                      type="text"
+                      value={extrasDraft.cultural_context || ""}
+                      onChange={(e) =>
+                        setExtrasDraft({ ...extrasDraft, cultural_context: e.target.value })
+                      }
+                      placeholder="Cultural & period context"
+                      className="w-full px-2 py-1 rounded bg-panel border border-border text-xs text-obsidian-primary"
+                    />
+                    <input
+                      type="text"
+                      value={extrasDraft.spatial_placement || ""}
+                      onChange={(e) =>
+                        setExtrasDraft({ ...extrasDraft, spatial_placement: e.target.value })
+                      }
+                      placeholder="Spatial placement"
+                      className="w-full px-2 py-1 rounded bg-panel border border-border text-xs text-obsidian-primary"
+                    />
+                    <div className="flex items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={handleSaveExtrasItem}
+                        disabled={isSavingEdit}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-amber-500 text-canvas font-bold text-[10px]"
+                      >
+                        <Check className="w-3 h-3" />
+                        <span>Save</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditingExtrasCode(null);
+                          setExtrasDraft(null);
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-border text-[10px] text-obsidian-muted"
+                      >
+                        <X className="w-3 h-3" />
+                        <span>Cancel</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : existing ? (
+                  <div className="space-y-1 text-[11px] text-obsidian-secondary font-sans">
+                    {existing.label && (
+                      <div className="font-semibold text-obsidian-primary">{existing.label}</div>
+                    )}
+                    {existing.crowd_size && <div>Size: {existing.crowd_size}</div>}
+                    {existing.cultural_context && <div>Context: {existing.cultural_context}</div>}
+                    {existing.spatial_placement && (
+                      <div>Placement: {existing.spatial_placement}</div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-obsidian-muted italic font-sans">
+                    Not yet defined for this project.
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
 
       {/* Multi-Option AI Variations Modal */}
       {variationTarget && (

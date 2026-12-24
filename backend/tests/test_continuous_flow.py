@@ -7,11 +7,14 @@ import uuid
 from pathlib import Path
 import re
 
+from types import SimpleNamespace
+
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
 
+from backend.app.api.deps import get_current_user
 from backend.app.main import _ensure_sqlite_schema_sync, create_app
 from backend.app.services.worker_pool import WorkerPoolService
 from backend.app.core.config import get_settings
@@ -75,12 +78,22 @@ def test_should_skip_segment(tmp_path: Path):
     valid_file.write_bytes(b"0" * (51 * 1024))
     assert WorkerPoolService.should_skip_segment({"status": "DONE", "output_video_path": str(valid_file)}) is True
 
+def _authed_flow_app():
+    app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(
+        id=uuid.UUID("00000000-0000-0000-0000-000000000001"),
+        role="SUPERADMIN",
+        is_active=True,
+    )
+    return app
+
+
 def test_compile_endpoint_and_workers_smoke(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "smoke_movieai.db"
     monkeypatch.setenv("DATABASE_PATH", str(db_file))
     monkeypatch.setenv("APP_ENV", "test")
     get_settings.cache_clear()
-    app = create_app()
+    app = _authed_flow_app()
     with TestClient(app) as client:
         w_resp = client.get("/api/v1/workers")
         assert w_resp.status_code == 200
@@ -101,7 +114,7 @@ def test_compile_endpoint_and_workers_smoke(tmp_path: Path, monkeypatch):
 def test_compile_seamless_template_strategy(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "test_seamless.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
-    app = create_app()
+    app = _authed_flow_app()
     with TestClient(app) as client:
         proj_id = str(uuid.uuid4())
         async def _seed():
@@ -117,7 +130,7 @@ def test_compile_seamless_template_strategy(tmp_path: Path, monkeypatch):
 def test_compile_isolated_training_db_strategy(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "test_isolated.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
-    app = create_app()
+    app = _authed_flow_app()
     with TestClient(app) as client:
         proj_id = str(uuid.uuid4())
         async def _seed():
@@ -133,7 +146,7 @@ def test_compile_isolated_training_db_strategy(tmp_path: Path, monkeypatch):
 def test_strategy_status_endpoint(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "test_status.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
-    app = create_app()
+    app = _authed_flow_app()
     with TestClient(app) as client:
         resp = client.get("/api/v1/chains/strategy-status")
         assert resp.status_code == 200
@@ -145,7 +158,7 @@ def test_strategy_status_endpoint(tmp_path: Path, monkeypatch):
 def test_compiled_prompt_sanitization(tmp_path: Path, monkeypatch):
     db_file = tmp_path / "test_sanitization.db"
     monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_file}")
-    app = create_app()
+    app = _authed_flow_app()
     with TestClient(app) as client:
         proj_id = str(uuid.uuid4())
         async def _seed():

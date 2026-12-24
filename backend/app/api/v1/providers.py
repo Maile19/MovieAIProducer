@@ -1,12 +1,19 @@
 import json
 from typing import Any, Dict
 
-from fastapi import APIRouter, Body, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
+
+from backend.app.api.deps import get_current_user, require_manager_role
+from backend.app.infrastructure.database.models.auth import UserModel
 
 from backend.app.domain.video_providers import (
     AUDIO_PROVIDER,
     VIDEO_ENGINES,
     resolve_best_provider,
+)
+from backend.app.services.provider_readiness import (
+    evaluate_provider_readiness,
+    get_all_providers_readiness,
 )
 from backend.app.services.provider_vault import (
     get_provider_credential,
@@ -19,7 +26,9 @@ router = APIRouter(prefix="/settings", tags=["Provider Settings"])
 
 
 @router.get("/providers", status_code=status.HTTP_200_OK)
-async def list_providers() -> Dict[str, Any]:
+async def list_providers(
+    current_user: UserModel = Depends(get_current_user),
+) -> Dict[str, Any]:
     configured_keys = list_configured_provider_keys()
     catalog: Dict[str, Any] = {}
 
@@ -33,6 +42,7 @@ async def list_providers() -> Dict[str, Any]:
                 "key": provider.key,
                 "name": provider.name,
                 "configured": configured,
+                "readiness_status": evaluate_provider_readiness(provider.key)["status"],
                 "base_url": (credential or {}).get("base_url_override") or provider.default_base_url,
                 "portal_url": provider.portal_url,
                 "tier": provider.tier.value,
@@ -65,6 +75,7 @@ async def list_providers() -> Dict[str, Any]:
         "base_url": (audio_credential or {}).get("base_url_override") or AUDIO_PROVIDER["base_url"],
         "portal_url": AUDIO_PROVIDER["portal_url"],
         "configured": audio_configured,
+        "readiness_status": evaluate_provider_readiness(AUDIO_PROVIDER["key"])["status"],
         "extra_config": audio_config,
     }
     if audio_configured:
@@ -79,11 +90,21 @@ async def list_providers() -> Dict[str, Any]:
     return catalog
 
 
+@router.get("/providers/readiness", status_code=status.HTTP_200_OK)
+async def get_providers_readiness(
+    check_live: bool = False,
+    current_user: UserModel = Depends(get_current_user),
+) -> Dict[str, Any]:
+    return {"data": get_all_providers_readiness(check_live_health=check_live)}
+
+
 @router.put("/providers/{provider_key}", status_code=status.HTTP_200_OK)
 async def update_provider(
     provider_key: str,
     data: Dict[str, Any] = Body(...),
+    current_user: UserModel = Depends(get_current_user),
 ) -> Dict[str, Any]:
+    require_manager_role(current_user)
     api_key = data.get("api_key")
     if not api_key:
         raise HTTPException(status_code=400, detail="api_key is required")

@@ -235,7 +235,7 @@ def test_failover_exhausts_all_5_active_accounts_without_duplicates_or_sync_fall
 ):
     """Scenario 2: Consecutive failures across all 5 active accounts -> tries #1..#5 once each, then marks failed."""
     db_path = _isolated_flow_state
-    job_id = _insert_job(db_path, max_retries=3)
+    job_id = _insert_job(db_path, max_retries=10)
 
     attempts: list[int] = []
 
@@ -740,7 +740,7 @@ def test_worker_skips_accounts_6_to_12_need_relogin_without_error(
     conn.commit()
 
     monkeypatch.setattr(fiw, "DB_PATH", db_path)
-    job_id = _insert_job(db_path, prompt="Test 12-account pool skip 6-12")
+    job_id = _insert_job(db_path, prompt="Test 12-account pool skip 6-12", max_retries=10)
 
     claimed_accounts: list[int] = []
     for _ in range(5):

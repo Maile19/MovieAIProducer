@@ -160,14 +160,26 @@ export default function SettingsPage() {
         try {
           const job = await api.flow.getJob(jobId);
           setActiveTestJob(job);
-          if (job.status === "completed" || job.status === "failed" || attempts > 60) {
+          if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
             clearInterval(poll);
             setTestingAccountId(null);
+            if (job.status === "failed") {
+              showNotification(job.error_message || `Test job Akun #${accountId} gagal.`, "error");
+            } else if (job.status === "cancelled") {
+              showNotification(job.error_message || `Test job Akun #${accountId} dibatalkan.`, "info");
+            }
+            loadData();
+          } else if (attempts > 60) {
+            clearInterval(poll);
+            api.flow.cancelJob(jobId).catch(() => undefined);
+            setTestingAccountId(null);
+            showNotification(`Timeout menunggu test job Akun #${accountId} (job dibatalkan).`, "error");
             loadData();
           }
-        } catch {
+        } catch (pollErr: any) {
           clearInterval(poll);
           setTestingAccountId(null);
+          showNotification(pollErr?.message || `Gagal memeriksa status test job Akun #${accountId}.`, "error");
         }
       }, 2500);
     } catch (err: any) {

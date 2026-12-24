@@ -1,10 +1,15 @@
 import os
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.concurrency import run_in_threadpool
+
+from backend.app.api.deps import get_current_user, get_session
+from backend.app.api.v1.projects import verify_project_access
+from backend.app.infrastructure.database.models.auth import UserModel
 
 from backend.app.services.video_orchestrator import (
     VideoPipelineError,
@@ -51,7 +56,10 @@ async def render_video(
     project_id: str,
     scene_id: str,
     payload: RenderVideoRequest,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await verify_project_access(project_id, current_user, session, require_manage=True)
     try:
         return await run_in_threadpool(
             start_render_job,
@@ -71,7 +79,10 @@ async def get_video_status(
     project_id: str,
     scene_id: str,
     job_id: Optional[str] = None,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
 ) -> Dict[str, Any]:
+    await verify_project_access(project_id, current_user, session)
     try:
         return await run_in_threadpool(get_job_status, project_id, scene_id, job_id)
     except VideoPipelineError as error:
@@ -82,7 +93,13 @@ async def get_video_status(
     "/{project_id}/scenes/{scene_id}/audio/stream",
     status_code=status.HTTP_200_OK,
 )
-async def get_scene_audio_stream(project_id: str, scene_id: str):
+async def get_scene_audio_stream(
+    project_id: str,
+    scene_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+):
+    await verify_project_access(project_id, current_user, session)
     try:
         audio_path = await run_in_threadpool(get_audio_path, project_id, scene_id)
     except VideoPipelineError as error:
@@ -99,7 +116,10 @@ async def get_video_stream(
     scene_id: str,
     job_id: Optional[str] = None,
     download: bool = False,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
 ):
+    await verify_project_access(project_id, current_user, session)
     try:
         video_path = await run_in_threadpool(get_video_path, project_id, scene_id, job_id)
     except VideoPipelineError as error:

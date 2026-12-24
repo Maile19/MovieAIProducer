@@ -1,4 +1,11 @@
-from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt
+from backend.app.domain.flow_image_prompt_compiler import (
+    ALLOWED_ASPECT_RATIOS,
+    API_ASPECT_RATIOS,
+    MAX_PROMPT_CHARS,
+    SUPPORTED_ASPECT_RATIOS,
+    compile_flow_image_prompt,
+)
+from backend.app.domain.transpiler import LivePromptTranspiler
 
 
 def test_compiler_is_deterministic_and_records_snapshot_hash():
@@ -69,5 +76,72 @@ def test_trace_id_is_supplied_or_deterministic():
     args = dict(raw_prompt="x", trace_id="trace-1")
     assert compile_flow_image_prompt(**args)["trace_id"] == "trace-1"
     assert compile_flow_image_prompt(raw_prompt="x")["trace_id"] == compile_flow_image_prompt(raw_prompt="x")["trace_id"]
+
+
+def test_aspect_ratio_sets_aligned_between_api_and_compiler():
+    assert API_ASPECT_RATIOS == SUPPORTED_ASPECT_RATIOS == ALLOWED_ASPECT_RATIOS
+    for ratio in ("16:9", "3:4", "1:1", "9:16", "4:3", "3:2", "2:3", "21:9"):
+        out = compile_flow_image_prompt(raw_prompt="frame", aspect_ratio=ratio)
+        assert out["aspect_ratio"] == ratio
+        assert out["normalization"]["aspect_ratio_changed"] is False
+
+
+def test_compiler_deduplicates_camera_scene_shot_and_drops_none_tokens():
+    out = compile_flow_image_prompt(
+        raw_prompt="INT. LAB - NIGHT Discover formula #Cam 01 #Lens 01 hero enters room",
+        scope_mode="shot_scope",
+        scene={"slugline": "INT. LAB - NIGHT", "narrative_goal": "Discover formula"},
+        shot={
+            "shot_number": None,
+            "camera_code": "#Cam 01",
+            "lens_code": "#Lens 01",
+            "comp_code": None,
+            "light_code": "None",
+            "action_description": "",
+        },
+        source_map={
+            "scene_scope": "INT. LAB - NIGHT Discover formula",
+            "camera": "#Cam 01 #Lens 01 None null",
+        },
+        camera="#Cam 01 #Lens 01 None",
+    )
+    final_prompt = out["final_prompt"]
+    assert "None" not in final_prompt
+    assert "Shot:" not in final_prompt
+    assert final_prompt.count("INT. LAB - NIGHT") == 1
+    assert final_prompt.count("#Cam 01") == 1
+    assert final_prompt.count("#Lens 01") == 1
+
+
+def test_transpiler_deduplicates_scene_and_action_and_handles_none_codes():
+    res = LivePromptTranspiler.transpile(
+        provider_target="google_flow",
+        camera_code="None",
+        lens_code="#Lens 01",
+        slugline="INT. ARCHIVE - NIGHT",
+        narrative_goal="Recover the lost film reel",
+        action_description="INT. ARCHIVE - NIGHT, Recover the lost film reel",
+    )
+    prompt = res["positive_prompt"]
+    assert "None (None)" not in prompt
+    assert prompt.count("INT. ARCHIVE - NIGHT") == 1
+    assert prompt.count("Recover the lost film reel") == 1
+
+
+def test_max_prompt_chars_truncation_sheds_rag_and_style_before_subject_action():
+    subject_action = "Hero leaps across neon rooftops in pouring rain " + ("X" * (MAX_PROMPT_CHARS - 120))
+    rag_text = "RAG_CUE " * 40
+    style_text = "STYLE_CUE " * 40
+    out = compile_flow_image_prompt(
+        raw_prompt=subject_action,
+        scope_mode="single_block",
+        rag=rag_text,
+        style=style_text,
+    )
+    final = out["final_prompt"]
+    assert len(final) <= MAX_PROMPT_CHARS
+    assert "Hero leaps across neon rooftops in pouring rain" in final
+    assert "RAG_CUE" not in final
+    assert "STYLE_CUE" not in final
 
 

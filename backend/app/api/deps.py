@@ -14,6 +14,20 @@ from backend.app.infrastructure.database import (
 from backend.app.infrastructure.database.models.auth import UserModel
 
 
+MANAGER_ROLES = frozenset({"SUPERADMIN", "SHOWRUNNER", "ADMIN", "OWNER"})
+
+
+def require_manager_role(current_user: UserModel) -> UserModel:
+    """Restrict privileged configuration/training mutations to manager roles."""
+    role = str(getattr(current_user, "role", "") or "").strip().upper()
+    if role not in MANAGER_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Manager role (SUPERADMIN/SHOWRUNNER/ADMIN/OWNER) is required.",
+        )
+    return current_user
+
+
 def resolve_cookie_domain_and_secure(
     request: Request,
     settings: Settings,

@@ -9,6 +9,7 @@ from sqlalchemy import and_, case, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
+from backend.app.domain.catalog import normalize_extras_entries
 from backend.app.infrastructure.database.models.character import (
     CharacterModel,
     CharacterStateModel,
@@ -186,6 +187,7 @@ async def compute_project_pipeline_status(
 
     mpb_envs = []
     mpb_props = []
+    mpb_extras = []
     mpb_locked = False
     if mpb:
         mpb_locked = bool(mpb.is_locked)
@@ -196,6 +198,7 @@ async def compute_project_pipeline_status(
             props = mpb.world_rules.get("props", [])
             if isinstance(props, list):
                 mpb_props = props
+            mpb_extras = normalize_extras_entries(mpb.world_rules.get("extras", []))
 
     # 5. Shots metrics
     shot_stmt = select(
@@ -351,7 +354,10 @@ async def compute_project_pipeline_status(
         "stage": 5,
         **HOLLYWOOD_16_STAGES_META[5],
         "status": s05_status,
-        "metrics": {"character_states_count": total_states},
+        "metrics": {
+            "character_states_count": total_states,
+            "extras_count": len(mpb_extras),
+        },
         "gate_signoff": get_gate_signoff(5),
     }
 
@@ -579,7 +585,17 @@ async def compute_project_pipeline_status(
         mapped_stages = step_stage_map[step_num]
         step_meta = HOLLYWOOD_12_STEPS_META[step_num]
         step_status = derive_step_status(mapped_stages)
-        steps_result[step_meta["code"]] = {
+        step_metrics: dict[str, Any] = {}
+        if step_num == 5:
+            extras_count = len(mpb_extras)
+            step_metrics["extras_count"] = extras_count
+            if extras_count == 0:
+                step_status = "not_started" if s05_status == "not_started" else "in_progress"
+            elif s05_status == "completed":
+                step_status = "completed"
+            else:
+                step_status = "in_progress"
+        step_entry: dict[str, Any] = {
             "step": step_num,
             "code": step_meta["code"],
             "name": step_meta["name"],
@@ -588,6 +604,9 @@ async def compute_project_pipeline_status(
             "mapped_stages": mapped_stages,
             "is_current": False,
         }
+        if step_metrics:
+            step_entry["metrics"] = step_metrics
+        steps_result[step_meta["code"]] = step_entry
 
     completed_steps_count = sum(1 for st in steps_result.values() if st["status"] == "completed")
     current_working_step = 12
