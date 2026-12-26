@@ -3,12 +3,40 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import secrets
 from typing import Any
 
 COMPILER_VERSION = "flow-image-v2"
 NORMALIZATION_VERSION = "flow-prompt-normalization-v1"
 CANONICAL_PROMPT_HASH_COLUMN = "final_prompt_sha256"
 MAX_PROMPT_CHARS = 4000
+FLOW_SEED_MAX = 2147483647
+_SEED_TOKEN_RE = re.compile(r"\s*--seed:\s*\d+", re.IGNORECASE)
+
+
+def resolve_flow_seed(*candidates: Any) -> int:
+    """Resolve the single positive seed used by a Flow job.
+
+    Explicit values (request seed, cast/DNA seed) win over generated values.
+    Zero and non-positive seeds are treated as unspecified because Flow expects
+    a positive 32-bit seed. Generated seeds stay inside the provider's range.
+    """
+    for value in candidates:
+        if value is None or value == "":
+            continue
+        try:
+            seed = int(value)
+        except (TypeError, ValueError):
+            continue
+        if 0 < seed <= FLOW_SEED_MAX:
+            return seed
+    return secrets.randbelow(FLOW_SEED_MAX) + 1
+
+
+def flow_seed_token(seed: int) -> str:
+    """Canonical seed token embedded into the final Flow prompt."""
+    return f"--seed: {int(seed)}"
 
 ALLOWED_ASPECT_RATIOS = frozenset({"16:9", "3:4", "1:1", "9:16", "4:3", "3:2", "2:3", "21:9"})
 API_ASPECT_RATIOS = ALLOWED_ASPECT_RATIOS
@@ -153,7 +181,12 @@ def compile_flow_image_prompt(*, raw_prompt: str, negative_prompt: str | None = 
     derived_camera = " ".join(camera_codes)
     shot_scope = scope_mode == "shot_scope"
     scene_scope = scope_mode in ("scene_scope", "time_coded")
-    raw_prompt_clean = _clean_text(raw_prompt)
+    raw_prompt_text = raw_prompt or ""
+    if seed is not None:
+        # The compiler owns the seed token. Strip any caller-supplied token
+        # before assembly so stale or duplicated values cannot survive.
+        raw_prompt_text = _SEED_TOKEN_RE.sub(" ", raw_prompt_text)
+    raw_prompt_clean = _clean_text(raw_prompt_text)
     raw_lower = raw_prompt_clean.lower()
 
     segments: list[tuple[int, str]] = []
@@ -244,13 +277,14 @@ def compile_flow_image_prompt(*, raw_prompt: str, negative_prompt: str | None = 
             add(f"Inherited scene: {inherited}", 5)
 
     add(raw_prompt_clean)
-    prompt = _assemble_prompt(segments)
+    seed_suffix = f" {flow_seed_token(seed)}" if seed is not None else ""
+    prompt = _assemble_prompt(segments, limit=MAX_PROMPT_CHARS - len(seed_suffix))
 
     normalization = _normalize_aspect_ratio(aspect_ratio)
     ratio = normalization["normalized_aspect_ratio"]
     anchor_refs = anchors or []
     anchor_status = "present" if anchor_refs else "none"
-    normalized_prompt = " ".join(prompt.split())
+    normalized_prompt = " ".join((prompt + seed_suffix).split())
     prompt_sha256 = hashlib.sha256(normalized_prompt.encode()).hexdigest()
     normalized_trace_id = trace_id or hashlib.sha256(
         json.dumps({"prompt": normalized_prompt, "scene_id": scene_id, "shot_id": shot_id}, sort_keys=True, separators=(",", ":")).encode()

@@ -1,9 +1,15 @@
+import hashlib
+import json
+
 from backend.app.domain.flow_image_prompt_compiler import (
     ALLOWED_ASPECT_RATIOS,
     API_ASPECT_RATIOS,
+    FLOW_SEED_MAX,
     MAX_PROMPT_CHARS,
     SUPPORTED_ASPECT_RATIOS,
     compile_flow_image_prompt,
+    flow_seed_token,
+    resolve_flow_seed,
 )
 from backend.app.domain.transpiler import LivePromptTranspiler
 
@@ -30,7 +36,9 @@ def test_provenance_includes_sources_seed_aspect_anchors_and_ids():
         aspect_ratio="9:16", anchors=["ref.png"], project={"project_id": "p"},
         scene_id="s", shot_id="h",
     )
-    assert out["prompt"] == "keep the light"
+    assert out["prompt"] == "keep the light --seed: 17"
+    assert out["final_prompt"] == out["snapshot"]["final_prompt"]
+    assert out["final_prompt_sha256"] == hashlib.sha256(out["final_prompt"].encode("utf-8")).hexdigest()
     assert out["negative_prompt"] == "blur"
     assert out["aspect_ratio"] == "9:16"
     assert out["snapshot"]["seed"] == 17
@@ -59,7 +67,7 @@ def test_source_specific_content_is_normalized_and_mapped():
 def test_normalizes_cinematic_ratio_and_exposes_canonical_provenance():
     out = compile_flow_image_prompt(raw_prompt="cinematic frame", aspect_ratio="2.39:1",
                                     anchors=[{"path": "ref.png"}], seed=9)
-    assert out["final_prompt"] == "cinematic frame"
+    assert out["final_prompt"] == "cinematic frame --seed: 9"
     assert out["final_prompt_sha256"]
     assert out["aspect_ratio"] == "16:9"
     assert out["normalization"]["original_aspect_ratio"] == "2.39:1"
@@ -69,7 +77,11 @@ def test_normalizes_cinematic_ratio_and_exposes_canonical_provenance():
     assert out["seed"] == 9
     assert out["snapshot"]["seed"] == 9
     assert out["snapshot"]["final_prompt"] == out["final_prompt"]
-    assert out["final_prompt_sha256"] == __import__("hashlib").sha256(out["final_prompt"].encode()).hexdigest()
+    assert out["final_prompt_sha256"] == hashlib.sha256(out["final_prompt"].encode("utf-8")).hexdigest()
+    expected_snapshot_hash = hashlib.sha256(
+        json.dumps(out["snapshot"], sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+    assert out["snapshot_hash"] == expected_snapshot_hash
 
 
 def test_trace_id_is_supplied_or_deterministic():
@@ -143,5 +155,39 @@ def test_max_prompt_chars_truncation_sheds_rag_and_style_before_subject_action()
     assert "Hero leaps across neon rooftops in pouring rain" in final
     assert "RAG_CUE" not in final
     assert "STYLE_CUE" not in final
+
+
+def test_resolve_flow_seed_auto_generates_valid_positive_seed():
+    seed = resolve_flow_seed(None, "", 0, -42, "not-a-seed", FLOW_SEED_MAX + 1)
+    assert isinstance(seed, int)
+    assert 1 <= seed <= FLOW_SEED_MAX
+
+
+def test_resolve_flow_seed_prefers_explicit_and_replaces_stale_token_without_drift():
+    chosen = resolve_flow_seed(779595, 111222)
+    assert chosen == 779595
+    out = compile_flow_image_prompt(
+        raw_prompt="Dramatic portrait in rain --seed: 111222",
+        scope_mode="single_block",
+        seed=chosen,
+        aspect_ratio="16:9",
+    )
+    assert out["final_prompt"].count("--seed:") == 1
+    assert out["final_prompt"].endswith(flow_seed_token(779595))
+    assert out["final_prompt"] == out["snapshot"]["final_prompt"]
+    assert out["final_prompt_sha256"] == hashlib.sha256(out["final_prompt"].encode("utf-8")).hexdigest()
+    assert out["snapshot_hash"] == hashlib.sha256(
+        json.dumps(out["snapshot"], sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ).hexdigest()
+
+
+def test_seed_token_preserved_inside_max_prompt_chars_limit():
+    raw = "A" * (MAX_PROMPT_CHARS + 200)
+    seed = 424242
+    out = compile_flow_image_prompt(raw_prompt=raw, scope_mode="single_block", seed=seed)
+    assert len(out["final_prompt"]) <= MAX_PROMPT_CHARS
+    assert out["final_prompt"].endswith(f"--seed: {seed}")
+    assert out["final_prompt"] == out["snapshot"]["final_prompt"]
+    assert out["final_prompt_sha256"] == hashlib.sha256(out["final_prompt"].encode("utf-8")).hexdigest()
 
 

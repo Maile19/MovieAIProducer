@@ -28,7 +28,12 @@ from backend.app.core.media_cleanup import (
 )
 
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
-from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt, COMPILER_VERSION, flow_job_provenance_fields
+from backend.app.domain.flow_image_prompt_compiler import (
+    compile_flow_image_prompt,
+    COMPILER_VERSION,
+    flow_job_provenance_fields,
+    resolve_flow_seed,
+)
 from backend.app.domain.character_prompt_compiler import (
     build_scene_character_description,
     resolve_scene_cast,
@@ -55,6 +60,7 @@ from backend.app.infrastructure.database.models.project import (
 from backend.app.infrastructure.database.models.story import SceneModel, ShotModel
 from backend.app.infrastructure.reference_paths import (
     build_cast_reference_paths,
+    build_cast_reference_paths_with_diagnostics,
     validate_reference_image_paths,
 )
 
@@ -145,24 +151,37 @@ def _select_lead_character_and_state(
     states_by_char: dict[str, list[dict[str, Any]]],
     narrative_goal: str,
     act_number: int,
+    *,
+    slugline: str = "",
+    dialogues: list[str] | None = None,
+    shot_layers: dict[str, Any] | None = None,
+    scene_id: str | None = None,
+    scene_metadata: dict[str, Any] | None = None,
+    allow_first_char_fallback: bool = False,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Resolve the lead character and state via the canonical resolve_scene_cast rules.
+
+    Never falls back to chars[0] unless allow_first_char_fallback=True is explicitly requested.
+    """
     if not chars:
         return None, None
-    goal_low = (narrative_goal or "").lower()
-    lead_char = next(
-        (c for c in chars if c.get("name") and str(c["name"]).lower() in goal_low),
-        chars[0],
+    t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(act_number, 4) or 1
+    resolved = resolve_scene_cast(
+        characters=chars,
+        states_by_char=states_by_char,
+        narrative_goal=narrative_goal or "",
+        slugline=slugline or "",
+        dialogues=dialogues,
+        shot_layers=shot_layers,
+        scene_id=scene_id,
+        preferred_state_code=f"#State 0{t_num}",
+        scene_metadata=scene_metadata,
+        allow_first_char_fallback=allow_first_char_fallback,
     )
-    st_rows = states_by_char.get(str(lead_char["id"]), [])
-    lead_state = None
-    if st_rows:
-        t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(act_number, 4) or 1
-        t_code = f"#State 0{t_num}"
-        lead_state = next(
-            (s for s in st_rows if (s.get("state_code") or "").upper() == t_code.upper()),
-            st_rows[0],
-        )
-    return lead_char, lead_state
+    lead = resolved.get("lead")
+    if not lead:
+        return None, None
+    return lead.get("character"), lead.get("state")
 
 
 async def _load_project_compile_context_async(
@@ -256,9 +275,13 @@ async def _load_project_compile_context_async(
 
 
 def _character_match_payload(resolved: dict[str, Any]) -> dict[str, Any]:
+    cast = resolved.get("cast") or []
     return {
         "fallback_first_char": bool(resolved.get("fallback_first_char")),
         "establishing": bool(resolved.get("establishing")),
+        "unmatched": bool(resolved.get("unmatched")),
+        "resolved_character_ids": [str(e["character"].get("id") or "") for e in cast],
+        "ambiguous_characters": list(resolved.get("ambiguous_characters") or []),
         "cast": [
             {
                 "character_id": str(e["character"].get("id") or ""),
@@ -267,7 +290,7 @@ def _character_match_payload(resolved: dict[str, Any]) -> dict[str, Any]:
                 "state_code": (e.get("state") or {}).get("state_code"),
                 "state_source": e.get("state_source"),
             }
-            for e in (resolved.get("cast") or [])
+            for e in cast
         ],
     }
 
@@ -305,6 +328,7 @@ def _build_compile_spec(
         shot_layers=shot_layers,
         scene_id=str(scene.id),
         preferred_state_code=f"#State 0{t_num}",
+        scene_metadata=getattr(scene, "scene_metadata", None) if isinstance(getattr(scene, "scene_metadata", None), dict) else None,
     )
     cast_entries = resolved["cast"]
     lead_entry = cast_entries[0] if cast_entries else None
@@ -394,7 +418,7 @@ def _build_compile_spec(
         "validated_refs": validated_refs,
         "aspect_ratio": ctx["eff_aspect"],
         "max_retries": ctx["max_retries"],
-        "seed": lead_char.get("dna_seed") if lead_char else None,
+        "seed": resolve_flow_seed(lead_char.get("dna_seed") if lead_char else None),
         "character_match": _character_match_payload(resolved),
         "subjectless": subjectless,
         "srt_index": srt_shot.srt_index if srt_shot is not None else None,
@@ -429,21 +453,29 @@ async def compile_target_flow_job_inputs_async(
         srt_shot=srt_shot,
     )
     transpile_res = await LivePromptTranspiler.transpile_with_rag(**spec["transpile_kwargs"])
-    prompt = transpile_res["positive_prompt"]
-    seed_val = spec.get("seed")
-    if seed_val is not None and not spec.get("subjectless") and "--seed:" not in prompt:
-        prompt = f"{prompt}\n--seed: {seed_val}"
+    flow_compiled = compile_flow_image_prompt(
+        raw_prompt=transpile_res["positive_prompt"],
+        negative_prompt=transpile_res.get("negative_prompt"),
+        scope_mode="single_block",
+        seed=resolve_flow_seed(spec.get("seed")),
+        aspect_ratio=spec["aspect_ratio"],
+        anchors=spec["validated_refs"] or [],
+        project={"project_id": str(scene.project_id)},
+        scene_id=str(scene.id),
+        shot_id=str(shot.id) if shot else None,
+    )
 
     return {
-        "prompt": prompt,
-        "negative_prompt": transpile_res.get("negative_prompt"),
-        "aspect_ratio": spec["aspect_ratio"],
+        "prompt": flow_compiled["final_prompt"],
+        "negative_prompt": flow_compiled["negative_prompt"],
+        "aspect_ratio": flow_compiled["aspect_ratio"],
         "reference_image_paths": spec["validated_refs"],
         "max_retries": spec["max_retries"],
-        "seed": seed_val,
+        "seed": flow_compiled["seed"],
         "character_match": spec.get("character_match"),
         "srt_index": spec.get("srt_index"),
         "srt_shot": spec.get("srt_shot"),
+        "flow_compiled": flow_compiled,
     }
 
 
@@ -798,6 +830,12 @@ async def enqueue_batch_target_async(
         scene_id=scene.id,
         shot_id=shot.id if shot else None,
         prompt=compiled["prompt"],
+        **flow_job_provenance_fields(
+            compiled["flow_compiled"],
+            project_id=str(scene.project_id),
+            scene_id=str(scene.id),
+            shot_id=str(shot.id) if shot else None,
+        ),
         aspect_ratio=compiled["aspect_ratio"],
         reference_image_paths=compiled["reference_image_paths"] or None,
         status=initial_status,
@@ -926,7 +964,7 @@ async def enqueue_full_batch_async(
         provenance = compile_flow_image_prompt(
             raw_prompt=transpile_res["positive_prompt"],
             negative_prompt=transpile_res.get("negative_prompt"), scope_mode="single_block",
-            seed=spec.get("seed"), aspect_ratio=spec["aspect_ratio"], anchors=spec.get("validated_refs") or [],
+            seed=resolve_flow_seed(spec.get("seed")), aspect_ratio=spec["aspect_ratio"], anchors=spec.get("validated_refs") or [],
             project={"project_id": str(scene.project_id)}, scene_id=str(scene.id), shot_id=str(shot.id) if shot else None,
         )
         job = FlowImageJobModel(
@@ -1017,30 +1055,49 @@ def _sqlite_columns(conn: sqlite3.Connection, table: str) -> set[str]:
         return set()
 
 
-def _load_lead_character_refs_sqlite(
+def _load_scene_cast_refs_sqlite(
     conn: sqlite3.Connection,
     *,
     project_id: str | None,
     narrative_goal: str,
     act_number: int,
-) -> tuple[str | None, str | None]:
-    """Load lead character face/front anchor paths from SQLite if characters table exists."""
+    slugline: str = "",
+    dialogues: list[str] | None = None,
+    shot_layers: dict[str, Any] | None = None,
+    scene_id: str | None = None,
+    scene_metadata: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, str | None]], dict[str, Any]]:
+    """Load resolved scene cast entries, non-stale face/front refs, and diagnostics from SQLite."""
+    empty_diag: dict[str, Any] = {
+        "resolved_character_ids": [],
+        "ambiguous_characters": [],
+        "fallback_first_char": False,
+        "establishing": False,
+        "unmatched": False,
+        "stale_refs": [],
+    }
     if not project_id:
-        return None, None
+        return [], [], empty_diag
     tbl = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='characters'"
     ).fetchone()
     if not tbl:
-        return None, None
+        return [], [], empty_diag
 
-    _seed_col = ", dna_seed" if "dna_seed" in _sqlite_columns(conn, "characters") else ""
+    _char_cols = _sqlite_columns(conn, "characters")
+    _select_char_cols = ["id", "name", "base_prompt", "closeup_image_url", "front_image_url"]
+    if "dna_seed" in _char_cols:
+        _select_char_cols.append("dna_seed")
+    if "sheet_metadata" in _char_cols:
+        _select_char_cols.append("sheet_metadata")
+    _char_sql = ", ".join(_select_char_cols)
     char_rows = conn.execute(
-        f"SELECT id, name, base_prompt, closeup_image_url, front_image_url{_seed_col} FROM characters WHERE project_id = ? ORDER BY created_at ASC",
+        f"SELECT {_char_sql} FROM characters WHERE project_id = ? ORDER BY created_at ASC",
         (project_id,),
     ).fetchall()
     chars_dicts = [dict(r) for r in char_rows]
     if not chars_dicts:
-        return None, None
+        return [], [], empty_diag
 
     states_by_char: dict[str, list[dict[str, Any]]] = {}
     st_tbl = conn.execute(
@@ -1063,15 +1120,73 @@ def _load_lead_character_refs_sqlite(
         for st in st_rows:
             states_by_char.setdefault(str(st["character_id"]), []).append(dict(st))
 
-    lead_char, _ = _select_lead_character_and_state(
-        chars_dicts,
-        states_by_char,
-        narrative_goal,
-        act_number,
+    t_num = PolyaScreenwriterEngine._resolve_act_to_state_number(act_number, 4) or 1
+    resolved = resolve_scene_cast(
+        characters=chars_dicts,
+        states_by_char=states_by_char,
+        narrative_goal=narrative_goal or "",
+        slugline=slugline or "",
+        dialogues=dialogues,
+        shot_layers=shot_layers,
+        scene_id=scene_id,
+        preferred_state_code=f"#State 0{t_num}",
+        scene_metadata=scene_metadata,
+        allow_first_char_fallback=False,
     )
-    if not lead_char:
+    cast_entries = resolved.get("cast") or []
+    cast_refs: list[dict[str, str | None]] = []
+    stale_refs: list[dict[str, str]] = []
+    for entry in cast_entries:
+        ch = entry["character"]
+        ch_meta = _parse_json_dict(ch.get("sheet_metadata"))
+        anchors_stale = bool(ch_meta.get("downstream_anchor_stale"))
+        closeup_url = ch.get("closeup_image_url")
+        front_url = ch.get("front_image_url")
+        if anchors_stale and bool((ch_meta.get("front") or {}).get("anchor_stale", True)):
+            if front_url:
+                stale_refs.append({"ref": str(front_url), "reason": "stale", "character_id": str(ch.get("id") or "")})
+            front_url = None
+        cast_refs.append({"closeup": closeup_url, "front": front_url})
+
+    diag = {
+        "resolved_character_ids": [str(e["character"].get("id") or "") for e in cast_entries],
+        "resolved_character_names": [e["character"].get("name") for e in cast_entries],
+        "ambiguous_characters": list(resolved.get("ambiguous_characters") or []),
+        "fallback_first_char": bool(resolved.get("fallback_first_char")),
+        "establishing": bool(resolved.get("establishing")),
+        "unmatched": bool(resolved.get("unmatched")),
+        "stale_refs": stale_refs,
+    }
+    return cast_entries, cast_refs, diag
+
+
+def _load_lead_character_refs_sqlite(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None,
+    narrative_goal: str,
+    act_number: int,
+    slugline: str = "",
+    dialogues: list[str] | None = None,
+    shot_layers: dict[str, Any] | None = None,
+    scene_id: str | None = None,
+    scene_metadata: dict[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Load lead character face/front anchor paths from SQLite using canonical cast resolution."""
+    _, cast_refs, _ = _load_scene_cast_refs_sqlite(
+        conn,
+        project_id=project_id,
+        narrative_goal=narrative_goal,
+        act_number=act_number,
+        slugline=slugline,
+        dialogues=dialogues,
+        shot_layers=shot_layers,
+        scene_id=scene_id,
+        scene_metadata=scene_metadata,
+    )
+    if not cast_refs:
         return None, None
-    return lead_char.get("closeup_image_url"), lead_char.get("front_image_url")
+    return cast_refs[0].get("closeup"), cast_refs[0].get("front")
 
 
 def resolve_batch_target_reference_paths_sync(
@@ -1082,8 +1197,9 @@ def resolve_batch_target_reference_paths_sync(
     primary_shot_row: sqlite3.Row | None,
     ignore_existing_preview: bool,
     is_primary_or_first_shot: bool = False,
+    out_diagnostics: dict[str, Any] | None = None,
 ) -> list[str]:
-    """Compile and validate reference_image_paths after Shot #1 commits its preview_url."""
+    """Compile and validate reference_image_paths using full cast_bindings and canonical ordering."""
     active_shot = shot_row or primary_shot_row
     shot_layers = _parse_json_dict(active_shot["fg_bg_layers"] if active_shot else None)
     primary_layers = _parse_json_dict(primary_shot_row["fg_bg_layers"] if primary_shot_row else None)
@@ -1095,22 +1211,36 @@ def resolve_batch_target_reference_paths_sync(
         ignore_existing_preview=ignore_existing_preview,
     )
 
-    project_id = str(scene_row["project_id"]) if (scene_row and "project_id" in scene_row.keys() and scene_row["project_id"]) else None
-    narrative_goal = str(scene_row["narrative_goal"] or "") if (scene_row and "narrative_goal" in scene_row.keys()) else ""
-    act_number = int(scene_row["act_number"] or 1) if (scene_row and "act_number" in scene_row.keys() and scene_row["act_number"] is not None) else 1
+    scene_keys = set(scene_row.keys()) if scene_row is not None and hasattr(scene_row, "keys") else set()
+    project_id = str(scene_row["project_id"]) if ("project_id" in scene_keys and scene_row["project_id"]) else None
+    scene_id = str(scene_row["id"]) if ("id" in scene_keys and scene_row["id"]) else None
+    slugline = str(scene_row["slugline"] or "") if "slugline" in scene_keys else ""
+    narrative_goal = str(scene_row["narrative_goal"] or "") if "narrative_goal" in scene_keys else ""
+    act_number = int(scene_row["act_number"] or 1) if ("act_number" in scene_keys and scene_row["act_number"] is not None) else 1
+    scene_metadata = _parse_json_dict(scene_row["scene_metadata"]) if "scene_metadata" in scene_keys else {}
 
-    face_cand, front_cand = _load_lead_character_refs_sqlite(
+    dialogues: list[str] = []
+    for sr in (active_shot, primary_shot_row):
+        if sr is not None and hasattr(sr, "keys") and "dialogue" in sr.keys() and sr["dialogue"]:
+            dialogues.append(str(sr["dialogue"]))
+
+    _, cast_refs, cast_diag = _load_scene_cast_refs_sqlite(
         conn,
         project_id=project_id,
         narrative_goal=narrative_goal,
         act_number=act_number,
+        slugline=slugline,
+        dialogues=dialogues,
+        shot_layers=shot_layers or primary_layers,
+        scene_id=scene_id,
+        scene_metadata=scene_metadata,
     )
 
-    return validate_reference_image_paths(
-        background_path=bg_cand,
-        char_face_path=face_cand,
-        char_front_path=front_cand,
-    )
+    validated, ref_diags = build_cast_reference_paths_with_diagnostics(bg_cand, cast_refs)
+    if out_diagnostics is not None:
+        out_diagnostics.update(cast_diag)
+        out_diagnostics["reference_diagnostics"] = list(ref_diags) + list(cast_diag.get("stale_refs") or [])
+    return validated
 
 
 def compile_and_enqueue_batch_target_sync(
@@ -1260,10 +1390,19 @@ def compile_and_enqueue_batch_target_sync(
         for e in cast_entries
     ]
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
-    final_prompt = transpile_res["positive_prompt"]
-    _seed_val = lead_char.get("dna_seed") if lead_char else None
-    if _seed_val is not None and not subjectless and "--seed:" not in final_prompt:
-        final_prompt = f"{final_prompt}\n--seed: {_seed_val}"
+    shot_id_val = str(shot_row["id"]) if shot_row else None
+    flow_compiled = compile_flow_image_prompt(
+        raw_prompt=transpile_res["positive_prompt"],
+        negative_prompt=transpile_res.get("negative_prompt"),
+        scope_mode="single_block",
+        seed=resolve_flow_seed(lead_char.get("dna_seed") if lead_char else None),
+        aspect_ratio=eff_aspect,
+        anchors=validated_refs,
+        project={"project_id": project_id},
+        scene_id=scene_id,
+        shot_id=shot_id_val,
+    )
+    final_prompt = flow_compiled["final_prompt"]
 
     active_row = conn.execute("SELECT COUNT(*) FROM flow_accounts WHERE status = 'active'").fetchone()
     active_count = int(active_row[0]) if active_row else 0
@@ -1271,7 +1410,6 @@ def compile_and_enqueue_batch_target_sync(
 
     new_job_id = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).isoformat()
-    shot_id_val = str(shot_row["id"]) if shot_row else None
     ref_json = json.dumps(validated_refs) if validated_refs else None
 
     cols = {c[1] for c in conn.execute("PRAGMA table_info(flow_image_jobs)").fetchall()}
@@ -1294,7 +1432,7 @@ def compile_and_enqueue_batch_target_sync(
         scene_id,
         shot_id_val,
         final_prompt,
-        eff_aspect,
+        flow_compiled["aspect_ratio"],
         ref_json,
         initial_status,
         0,
@@ -1316,6 +1454,29 @@ def compile_and_enqueue_batch_target_sync(
     if "delete_old_file" in cols:
         insert_cols.append("delete_old_file")
         insert_vals.append(1 if delete_old_file else 0)
+    provenance = flow_job_provenance_fields(
+        flow_compiled,
+        project_id=project_id,
+        scene_id=scene_id,
+        shot_id=shot_id_val,
+    )
+    json_provenance_cols = {
+        "prompt_snapshot",
+        "prompt_aspect_normalization",
+        "prompt_anchor_refs",
+        "prompt_source_map",
+        "prompt_trace",
+        "source_map_json",
+        "anchor_refs_json",
+        "anchor_status_json",
+        "normalization",
+    }
+    for prov_col, prov_val in provenance.items():
+        if prov_col in cols and prov_col not in insert_cols:
+            insert_cols.append(prov_col)
+            insert_vals.append(
+                json.dumps(prov_val) if prov_col in json_provenance_cols and prov_val is not None else prov_val
+            )
 
     placeholders = ", ".join("?" for _ in insert_cols)
     col_str = ", ".join(insert_cols)

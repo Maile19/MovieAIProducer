@@ -29,6 +29,7 @@ import re
 import signal
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -39,12 +40,58 @@ from zoneinfo import ZoneInfo
 from PIL import Image, ImageChops, ImageStat
 from playwright.sync_api import BrowserContext, Page, sync_playwright
 
+# Phase 30A (BUG-01): Pin staging app root on sys.path and remove production repo
+# entries injected by editable-install .pth files BEFORE importing backend.*
+_WORKER_APP_ROOT = Path(__file__).resolve().parent.parent.parent
+_EARLY_FLOW_ENV = (os.environ.get("FLOW_ENV") or "production").strip().lower()
+_CANONICAL_PROD_REPO_ROOT = Path("/home/ubuntu/MovieAIProducer").resolve()
+
+
+def _enforce_sys_path_isolation(
+    *,
+    app_root: Path = _WORKER_APP_ROOT,
+    flow_env: str | None = None,
+) -> list[str]:
+    """Ensure app_root precedes site-packages and strip production repo paths in staging."""
+    eff_env = (flow_env if flow_env is not None else (os.environ.get("FLOW_ENV") or "production")).strip().lower()
+    root_resolved = app_root.resolve()
+    root_str = str(root_resolved)
+    removed: list[str] = []
+
+    if eff_env == "staging" and root_resolved != _CANONICAL_PROD_REPO_ROOT:
+        cleaned: list[str] = []
+        for entry in sys.path:
+            if not entry:
+                cleaned.append(entry)
+                continue
+            try:
+                resolved = Path(entry).resolve()
+            except Exception:
+                cleaned.append(entry)
+                continue
+            # Strip exact production/rollback repo roots only (keep .venv/site-packages!).
+            if resolved == _CANONICAL_PROD_REPO_ROOT or resolved.name.startswith("MovieAIProducer-rollback-"):
+                removed.append(entry)
+                continue
+            cleaned.append(entry)
+        sys.path[:] = cleaned
+
+    if root_str in sys.path:
+        sys.path.remove(root_str)
+    sys.path.insert(0, root_str)
+    return removed
+
+
+if _EARLY_FLOW_ENV == "staging" or _WORKER_APP_ROOT != _CANONICAL_PROD_REPO_ROOT:
+    _enforce_sys_path_isolation(app_root=_WORKER_APP_ROOT, flow_env=_EARLY_FLOW_ENV)
+
 from backend.app.core.anchor_optimizer import get_optimized_anchor_path
 from backend.app.core.media_cleanup import safe_delete_old_media_file_sqlite
 from backend.app.core.proxy_health import (
     DEFAULT_SOCKS5_URL,
     check_socks5_health,
     get_cached_socks5_health,
+    resolve_egress_mode,
 )
 from backend.app.infrastructure.database.engine import (
     is_sqlite_locked_error,
@@ -52,6 +99,16 @@ from backend.app.infrastructure.database.engine import (
 )
 from backend.app.infrastructure.reference_paths import resolve_url_to_local_path
 from backend.app.services.character_bank_sync import sync_character_to_bank_sqlite
+from backend.app.services.flow_observability import (
+    build_flow_attempt_event,
+    emit_flow_attempt_log,
+    extract_http_status_from_error,
+    extract_source_fields_used,
+    record_flow_metric,
+    record_generation_duration_ms,
+    resolve_job_prompt_hash,
+    resolve_job_trace_id,
+)
 from backend.app.services.scene_batch_orchestrator import (
     compile_and_enqueue_batch_target_sync,
     resolve_batch_target_reference_paths_sync,
@@ -63,17 +120,283 @@ logging.basicConfig(
 )
 logger = logging.getLogger("flow_image_worker")
 
-# Timezone & Directories
+# Timezone & Directories (env-parameterized; production defaults preserved verbatim)
 WIB_TZ = ZoneInfo("Asia/Jakarta")
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
-MEDIA_DIR = Path("/var/www/producer-media/images")
-DEBUG_DIR = Path("/var/www/producer-media/debug")
+PROD_DB_PATH = (BASE_DIR / "data" / "movieai.db").resolve()
+PROD_DATA_DIR = (BASE_DIR / "data").resolve()
+CANONICAL_PROD_DATA_DIR = Path("/home/ubuntu/MovieAIProducer/data").resolve()
+CANONICAL_PROD_DB_PATH = Path("/home/ubuntu/MovieAIProducer/data/movieai.db").resolve()
+PROD_MEDIA_ROOT = Path("/var/www/producer-media").resolve()
+PROD_MEDIA_DIR = Path("/var/www/producer-media/images").resolve()
+PROD_DEBUG_DIR = Path("/var/www/producer-media/debug").resolve()
+PROD_LOCK_FILE_PATH = Path("/tmp/flow_worker.lock").resolve()
+PROD_PROFILE_LOCK_DIR = Path("/tmp").resolve()
+PROD_ANCHOR_CACHE_DIR = Path("/tmp/flow_anchor_cache").resolve()
+PROD_PROFILES_ROOT = Path("/opt/flow-profiles").resolve()
+PROD_DISPLAY = ":99"
+
 CONFIG_PATH = BASE_DIR / "backend" / "config" / "flow_selectors.json"
-DB_PATH = BASE_DIR / "data" / "movieai.db"
-LOCK_FILE_PATH = Path("/tmp/flow_worker.lock")
+FLOW_ENV = (os.environ.get("FLOW_ENV") or "production").strip().lower()
+MEDIA_DIR = Path(os.environ.get("FLOW_MEDIA_DIR") or "/var/www/producer-media/images")
+DEBUG_DIR = Path(os.environ.get("FLOW_DEBUG_DIR") or "/var/www/producer-media/debug")
+DB_PATH = Path(os.environ.get("FLOW_DB_PATH") or str(BASE_DIR / "data" / "movieai.db"))
+LOCK_FILE_PATH = Path(os.environ.get("FLOW_LOCK_FILE_PATH") or "/tmp/flow_worker.lock")
+PROFILE_LOCK_DIR = Path(os.environ.get("FLOW_PROFILE_LOCK_DIR") or "/tmp")
+PROFILES_ROOT: Path | None = (
+    Path(os.environ["FLOW_PROFILES_ROOT"])
+    if os.environ.get("FLOW_PROFILES_ROOT", "").strip()
+    else None
+)
+WORKER_DISPLAY = (os.environ.get("FLOW_DISPLAY") or os.environ.get("DISPLAY") or ":99").strip()
+
+
+def _is_same_or_within(candidate: Path, protected: Path) -> bool:
+    cand = candidate.resolve()
+    prot = protected.resolve()
+    return cand == prot or cand.is_relative_to(prot)
+
+
+def _is_overlapping_path(candidate: Path, protected: Path) -> bool:
+    cand = candidate.resolve()
+    prot = protected.resolve()
+    return cand == prot or cand.is_relative_to(prot) or prot.is_relative_to(cand)
+
+
+def resolve_worker_runtime_config(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Resolve worker paths from environment without silent fallback in staging mode."""
+    src = os.environ if env is None else env
+    flow_env = (src.get("FLOW_ENV") or "production").strip().lower()
+    if flow_env == "staging":
+        required_keys = (
+            "FLOW_DB_PATH",
+            "FLOW_MEDIA_DIR",
+            "FLOW_DEBUG_DIR",
+            "FLOW_LOCK_FILE_PATH",
+            "FLOW_PROFILE_LOCK_DIR",
+            "FLOW_ANCHOR_CACHE_DIR",
+            "FLOW_PROFILES_ROOT",
+            "FLOW_DISPLAY",
+        )
+        missing = [k for k in required_keys if not str(src.get(k) or "").strip()]
+        if missing:
+            raise ValueError(
+                f"Staging isolation error: missing required environment variable(s): {', '.join(missing)}"
+            )
+        return {
+            "flow_env": flow_env,
+            "db_path": Path(src["FLOW_DB_PATH"]).expanduser().resolve(),
+            "media_dir": Path(src["FLOW_MEDIA_DIR"]).expanduser().resolve(),
+            "debug_dir": Path(src["FLOW_DEBUG_DIR"]).expanduser().resolve(),
+            "lock_file_path": Path(src["FLOW_LOCK_FILE_PATH"]).expanduser().resolve(),
+            "profile_lock_dir": Path(src["FLOW_PROFILE_LOCK_DIR"]).expanduser().resolve(),
+            "anchor_cache_dir": Path(src["FLOW_ANCHOR_CACHE_DIR"]).expanduser().resolve(),
+            "profiles_root": Path(src["FLOW_PROFILES_ROOT"]).expanduser().resolve(),
+            "display": src["FLOW_DISPLAY"].strip(),
+        }
+
+    return {
+        "flow_env": flow_env,
+        "db_path": Path(src.get("FLOW_DB_PATH") or str(BASE_DIR / "data" / "movieai.db")).expanduser().resolve(),
+        "media_dir": Path(src.get("FLOW_MEDIA_DIR") or "/var/www/producer-media/images").expanduser().resolve(),
+        "debug_dir": Path(src.get("FLOW_DEBUG_DIR") or "/var/www/producer-media/debug").expanduser().resolve(),
+        "lock_file_path": Path(src.get("FLOW_LOCK_FILE_PATH") or "/tmp/flow_worker.lock").expanduser().resolve(),
+        "profile_lock_dir": Path(src.get("FLOW_PROFILE_LOCK_DIR") or "/tmp").expanduser().resolve(),
+        "anchor_cache_dir": Path(src.get("FLOW_ANCHOR_CACHE_DIR") or "/tmp/flow_anchor_cache").expanduser().resolve(),
+        "profiles_root": (
+            Path(src["FLOW_PROFILES_ROOT"]).expanduser().resolve()
+            if str(src.get("FLOW_PROFILES_ROOT") or "").strip()
+            else None
+        ),
+        "display": (src.get("FLOW_DISPLAY") or src.get("DISPLAY") or PROD_DISPLAY).strip(),
+    }
+
+
+def validate_staging_isolation(config: dict[str, Any]) -> None:
+    """Fail closed if staging configuration overlaps any protected production resource."""
+    if (config.get("flow_env") or "").lower() != "staging":
+        return
+
+    violations: list[str] = []
+    db_path: Path = config["db_path"]
+    media_dir: Path = config["media_dir"]
+    debug_dir: Path = config["debug_dir"]
+    lock_file_path: Path = config["lock_file_path"]
+    profile_lock_dir: Path = config["profile_lock_dir"]
+    anchor_cache_dir: Path = config["anchor_cache_dir"]
+    profiles_root: Path | None = config.get("profiles_root")
+    display: str = str(config.get("display") or "").strip()
+
+    if (
+        _is_same_or_within(db_path, PROD_DATA_DIR)
+        or db_path == PROD_DB_PATH
+        or _is_same_or_within(db_path, CANONICAL_PROD_DATA_DIR)
+        or db_path == CANONICAL_PROD_DB_PATH
+    ):
+        violations.append(
+            f"FLOW_DB_PATH ({db_path}) overlaps production data dir ({PROD_DATA_DIR} / {CANONICAL_PROD_DATA_DIR})"
+        )
+    if _is_overlapping_path(media_dir, PROD_MEDIA_ROOT):
+        violations.append(f"FLOW_MEDIA_DIR ({media_dir}) overlaps production media root ({PROD_MEDIA_ROOT})")
+    if _is_overlapping_path(debug_dir, PROD_MEDIA_ROOT):
+        violations.append(f"FLOW_DEBUG_DIR ({debug_dir}) overlaps production media root ({PROD_MEDIA_ROOT})")
+    if (
+        lock_file_path == PROD_LOCK_FILE_PATH
+        or lock_file_path.parent.resolve() == PROD_PROFILE_LOCK_DIR
+        or _is_same_or_within(lock_file_path, PROD_DATA_DIR)
+        or _is_same_or_within(lock_file_path, CANONICAL_PROD_DATA_DIR)
+        or _is_same_or_within(lock_file_path, PROD_MEDIA_ROOT)
+        or _is_same_or_within(lock_file_path, PROD_PROFILES_ROOT)
+    ):
+        violations.append(
+            f"FLOW_LOCK_FILE_PATH ({lock_file_path}) uses production lock path/directory ({PROD_LOCK_FILE_PATH})"
+        )
+    if (
+        profile_lock_dir.resolve() == PROD_PROFILE_LOCK_DIR
+        or _is_overlapping_path(profile_lock_dir, PROD_DATA_DIR)
+        or _is_overlapping_path(profile_lock_dir, CANONICAL_PROD_DATA_DIR)
+        or _is_overlapping_path(profile_lock_dir, PROD_MEDIA_ROOT)
+        or _is_overlapping_path(profile_lock_dir, PROD_PROFILES_ROOT)
+    ):
+        violations.append(
+            f"FLOW_PROFILE_LOCK_DIR ({profile_lock_dir}) must not be shared production /tmp or production directories"
+        )
+    if _is_overlapping_path(anchor_cache_dir, PROD_ANCHOR_CACHE_DIR):
+        violations.append(
+            f"FLOW_ANCHOR_CACHE_DIR ({anchor_cache_dir}) overlaps production cache ({PROD_ANCHOR_CACHE_DIR})"
+        )
+    if profiles_root is None:
+        violations.append("FLOW_PROFILES_ROOT must be explicitly configured in staging")
+    elif _is_overlapping_path(profiles_root, PROD_PROFILES_ROOT):
+        violations.append(
+            f"FLOW_PROFILES_ROOT ({profiles_root}) overlaps production profiles ({PROD_PROFILES_ROOT})"
+        )
+    if not display or display == PROD_DISPLAY:
+        violations.append(f"FLOW_DISPLAY ({display!r}) must be separate from production display ({PROD_DISPLAY!r})")
+
+    # Phase 30A (BUG-01): Validate optional app-level storage path overrides when set.
+    for env_key in ("PREVIEW_STORAGE_PATH", "ASSET_STORAGE_PATH", "DATABASE_PATH"):
+        raw_val = config.get(env_key) or os.environ.get(env_key)
+        if not raw_val:
+            continue
+        p = Path(str(raw_val)).expanduser().resolve()
+        if (
+            _is_same_or_within(p, CANONICAL_PROD_DATA_DIR)
+            or _is_same_or_within(p, PROD_DATA_DIR)
+            or _is_overlapping_path(p, PROD_MEDIA_ROOT)
+        ):
+            violations.append(f"{env_key} ({p}) overlaps production storage")
+
+    if violations:
+        raise RuntimeError("Staging isolation check failed: " + "; ".join(violations))
+
+
+def validate_module_import_isolation(
+    *,
+    expected_root: Path = _WORKER_APP_ROOT,
+    flow_env: str | None = None,
+) -> dict[str, str]:
+    """Fail closed if any loaded backend.* module originates from production/rollback repos in staging."""
+    eff_env = (flow_env if flow_env is not None else FLOW_ENV).strip().lower()
+    expected = expected_root.resolve()
+    origins: dict[str, str] = {}
+    violations: list[str] = []
+
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or (mod_name != "backend" and not mod_name.startswith("backend.")):
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file:
+            continue
+        mod_path = Path(mod_file).resolve()
+        origins[mod_name] = str(mod_path)
+        if eff_env == "staging" and expected != _CANONICAL_PROD_REPO_ROOT:
+            if not mod_path.is_relative_to(expected):
+                violations.append(f"{mod_name} -> {mod_path} (expected under {expected})")
+            elif mod_path.is_relative_to(_CANONICAL_PROD_REPO_ROOT):
+                violations.append(f"{mod_name} -> {mod_path} (production repo leak)")
+
+    if violations:
+        raise RuntimeError(
+            "Staging import isolation violation detected: " + "; ".join(violations[:10])
+        )
+    return origins
+
+
+def validate_storage_settings_isolation(*, flow_env: str | None = None) -> dict[str, str]:
+    """Verify backend.app.core.config settings do not point at production storage in staging."""
+    eff_env = (flow_env if flow_env is not None else FLOW_ENV).strip().lower()
+    from backend.app.core.config import get_settings
+
+    settings = get_settings()
+    resolved = {
+        "preview_storage_path": str(Path(settings.effective_preview_storage_path).expanduser().resolve()),
+        "asset_storage_path": str(Path(settings.asset_storage_path).expanduser().resolve()),
+        "database_path": str(Path(settings.database_path).expanduser().resolve()),
+    }
+    if eff_env == "staging":
+        violations: list[str] = []
+        for name, val in resolved.items():
+            p = Path(val)
+            if (
+                _is_same_or_within(p, CANONICAL_PROD_DATA_DIR)
+                or _is_same_or_within(p, PROD_DATA_DIR)
+                or _is_overlapping_path(p, PROD_MEDIA_ROOT)
+            ):
+                violations.append(f"settings.{name} ({p}) overlaps production storage")
+        if violations:
+            raise RuntimeError(
+                "Staging storage settings isolation violation: " + "; ".join(violations)
+            )
+    return resolved
+
+
+def validate_account_profile_isolation(
+    profile_dir: str,
+    *,
+    flow_env: str | None = None,
+    profiles_root: Path | None = None,
+) -> Path:
+    """Reject production Chrome profiles when running in staging mode."""
+    eff_env = (flow_env if flow_env is not None else FLOW_ENV).strip().lower()
+    eff_root = profiles_root if profiles_root is not None else PROFILES_ROOT
+    resolved = Path(profile_dir).expanduser().resolve()
+    if eff_env == "staging":
+        if _is_overlapping_path(resolved, PROD_PROFILES_ROOT):
+            raise RuntimeError(
+                f"Staging isolation error: account profile_dir ({resolved}) overlaps production profiles ({PROD_PROFILES_ROOT})"
+            )
+        if eff_root is None:
+            raise RuntimeError("Staging isolation error: FLOW_PROFILES_ROOT is required to validate profile_dir")
+        root_resolved = eff_root.expanduser().resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise RuntimeError(
+                f"Staging isolation error: account profile_dir ({resolved}) is outside FLOW_PROFILES_ROOT ({root_resolved})"
+            )
+    return resolved
+
+
+def _apply_runtime_config(config: dict[str, Any]) -> None:
+    global FLOW_ENV, DB_PATH, MEDIA_DIR, DEBUG_DIR, LOCK_FILE_PATH, PROFILE_LOCK_DIR, PROFILES_ROOT, WORKER_DISPLAY
+    FLOW_ENV = config["flow_env"]
+    DB_PATH = config["db_path"]
+    MEDIA_DIR = config["media_dir"]
+    DEBUG_DIR = config["debug_dir"]
+    LOCK_FILE_PATH = config["lock_file_path"]
+    PROFILE_LOCK_DIR = config["profile_lock_dir"]
+    PROFILES_ROOT = config["profiles_root"]
+    WORKER_DISPLAY = config["display"]
 
 # Concurrency & Stagger
 DEFAULT_MAX_CONCURRENT_BROWSERS = 2
+JOB_OVERALL_DEADLINE_SECONDS = 240
+ATTEMPT_HEARTBEAT_STALE_SECONDS = 90
+STALE_PROCESSING_THRESHOLD_MINUTES = 2
+ALLOWED_IMAGE_FORMATS = frozenset({"JPEG", "PNG", "WEBP"})
+ALLOWED_IMAGE_MIME_TYPES = frozenset({"image/jpeg", "image/png", "image/webp"})
+_FORMAT_TO_MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp"}
+MIN_ARTIFACT_DIMENSION = 64
+MAX_ARTIFACT_DIMENSION = 16384
 _LAUNCH_LOCK = threading.Lock()
 _LAST_LAUNCH_TIME = 0.0
 
@@ -284,13 +607,15 @@ def stagger_browser_launch():
 class AccountProfileLock:
     """Strict per-account profile directory lock to guarantee no two workers touch the same profile."""
 
-    def __init__(self, account_id: int):
+    def __init__(self, account_id: int, lock_dir: Path | None = None):
         self.account_id = account_id
-        self.lock_path = Path(f"/tmp/flow_account_{account_id}.lock")
+        self.lock_dir = Path(lock_dir) if lock_dir is not None else PROFILE_LOCK_DIR
+        self.lock_path = self.lock_dir / f"flow_account_{account_id}.lock"
         self._fp = None
 
     def acquire(self) -> bool:
         try:
+            self.lock_dir.mkdir(parents=True, exist_ok=True)
             self._fp = open(self.lock_path, "w")
             fcntl.flock(self._fp, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return True
@@ -321,6 +646,81 @@ class ProxyOfflineError(Exception):
 class RateLimitError(Exception):
     """Raised when Google Flow returns a rate-limit / quota indicator."""
     pass
+
+
+class DeterministicRejectionError(Exception):
+    """Raised when Google Flow rejects the prompt itself (safety/policy/400-class).
+
+    These failures are prompt-deterministic: retrying on another account cannot
+    succeed, so they must terminate the job instead of failing over.
+    """
+    pass
+
+
+class JobCancelledError(Exception):
+    """Raised when a Flow job was cancelled by the client/UI while running."""
+    pass
+
+
+class JobDeadlineExceededError(Exception):
+    """Raised when a Flow job exceeds the server-side 240s overall deadline."""
+    pass
+
+
+# Substrings that mark a provider-side rejection of the request itself. Matched
+# case-insensitively against the sanitized error text.
+_DETERMINISTIC_REJECTION_MARKERS = (
+    "policy violation",
+    "violates our policy",
+    "prohibited content",
+    "content policy",
+    "safety filter",
+    "blocked by safety",
+    "unsafe content",
+    "invalid argument",
+    "invalid_argument",
+    "bad request",
+    "http 400",
+    "status 400",
+    "prompt rejected",
+)
+
+
+def classify_deterministic_rejection(error_msg: str) -> bool:
+    """Classify an error as a prompt-deterministic provider rejection."""
+    text = (error_msg or "").lower()
+    return any(marker in text for marker in _DETERMINISTIC_REJECTION_MARKERS)
+
+
+def is_deterministic_snapshot_error(error_msg: str) -> bool:
+    """True when the error is a deterministic prompt/snapshot integrity error.
+
+    Such errors are prompt-deterministic: retrying on another account cannot
+    succeed, so they must terminate the job without penalizing/cooling
+    down the account (no record_account_failure, no consecutive_failures).
+    """
+    text = (error_msg or "")
+    return (
+        "Prompt hash does not match immutable snapshot" in text
+        or "Stored prompt differs from snapshot final_prompt" in text
+        or "Stored canonical prompt hash does not match prompt" in text
+        or "Stored snapshot does not match prompt_snapshot_hash" in text
+        or "Stored prompt differs from immutable snapshot" in text
+        or "differs from immutable snapshot" in text
+        or "Embedded snapshot hash does not match" in text
+        or "Legacy prompt hash alias does not match" in text
+        or "Prompt snapshot exists without prompt_snapshot_hash" in text
+        or "Prompt snapshot must be an object" in text
+        or "Prompt snapshot is invalid JSON" in text
+        or ("Stored envelope field " in text and " is missing" in text)
+    )
+
+
+def compute_retry_backoff_seconds(retry_count: int, *, base: float = 5.0, cap: float = 120.0) -> float:
+    """Bounded exponential backoff with jitter for requeued Flow jobs."""
+    exp = base * (2 ** max(0, int(retry_count)))
+    jittered = exp * (0.75 + random.random() * 0.5)
+    return round(min(cap, jittered), 2)
 
 
 def ensure_worker_sqlite_schema(conn: sqlite3.Connection) -> None:
@@ -378,8 +778,59 @@ def ensure_worker_sqlite_schema(conn: sqlite3.Connection) -> None:
                 tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN ignore_existing_preview BOOLEAN NOT NULL DEFAULT 0")
             if "delete_old_file" not in cols:
                 tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN delete_old_file BOOLEAN NOT NULL DEFAULT 0")
+            if "next_retry_at" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN next_retry_at DATETIME")
+            if "deadline_at" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN deadline_at DATETIME")
+            if "attempt_deadline_at" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN attempt_deadline_at DATETIME")
+            if "heartbeat_at" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN heartbeat_at DATETIME")
+            if "artifact_checksum" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN artifact_checksum VARCHAR(64)")
+            if "runtime_anchor_status_json" not in cols:
+                tx_conn.execute("ALTER TABLE flow_image_jobs ADD COLUMN runtime_anchor_status_json JSON")
 
     run_sqlite_immediate_tx(conn, _migrate)
+
+
+def backfill_prompt_snapshot_alignment(conn: sqlite3.Connection) -> int:
+    """Backfill job.prompt from prompt_snapshot.final_prompt for legacy rows.
+
+    Pre-existing rows may store the raw prompt in `prompt` while the compiled
+    snapshot stores the canonical normalized prompt in `final_prompt`. The
+    immutable-snapshot check (`_execution_prompt_from_job`) requires
+    prompt == snapshot.final_prompt (and matching sha256). This is an
+    auditable one-time compatibility path: mismatched rows are updated to
+    the snapshot value and a warning is logged.
+    """
+    updated = 0
+    rows = conn.execute(
+        "SELECT id, prompt, prompt_snapshot FROM flow_image_jobs WHERE prompt_snapshot IS NOT NULL"
+    ).fetchall()
+    for row in rows:
+        jid = str(row["id"])
+        snap_raw = row["prompt_snapshot"]
+        try:
+            snap = json.loads(snap_raw) if isinstance(snap_raw, str) else snap_raw
+        except Exception:
+            continue
+        if not isinstance(snap, dict):
+            continue
+        final_prompt = snap.get("final_prompt")
+        if not final_prompt or final_prompt == row["prompt"]:
+            continue
+        cur = conn.execute(
+            "UPDATE flow_image_jobs SET prompt = ? WHERE id = ?",
+            (final_prompt, jid),
+        )
+        if cur.rowcount > 0:
+            updated += 1
+            logger.warning(
+                f"[PromptBackfill] Job {jid} prompt diselaraskan ke snapshot.final_prompt "
+                f"(len prompt={len(row['prompt'] or '')} -> {len(final_prompt)})."
+            )
+    return updated
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -439,10 +890,11 @@ def auto_recover_cooldown_accounts(conn: sqlite3.Connection):
 
 
 def recover_all_busy_accounts_on_startup(conn: sqlite3.Connection):
-    """Reset all accounts marked 'busy' to 'active' on worker startup (no active browser)."""
-    now_utc = datetime.now(timezone.utc).isoformat()
+    """Reset all accounts marked 'busy' to 'active' and account stranded processing jobs on startup."""
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
 
-    def _tx(c: sqlite3.Connection) -> tuple[int, int]:
+    def _tx(c: sqlite3.Connection) -> tuple[int, int, int]:
         cursor = c.cursor()
         cursor.execute(
             """
@@ -450,23 +902,77 @@ def recover_all_busy_accounts_on_startup(conn: sqlite3.Connection):
             SET status = 'active', updated_at = ?
             WHERE status = 'busy'
             """,
-            (now_utc,),
+            (now_iso,),
         )
         acc_cnt = cursor.rowcount
-        cursor.execute(
-            """
-            UPDATE flow_image_jobs
-            SET status = 'queued'
-            WHERE status = 'processing'
-            """
-        )
-        job_cnt = cursor.rowcount
-        return acc_cnt, job_cnt
 
-    acc_count, job_count = run_sqlite_immediate_tx(conn, _tx)
+        cols = _get_table_columns(c, "flow_image_jobs")
+        has_assigned = "assigned_account_id" in cols
+        has_retry = "retry_count" in cols
+        has_max_retry = "max_retries" in cols
+        has_next_retry = "next_retry_at" in cols
+
+        select_fields = ["id"]
+        if has_assigned:
+            select_fields.append("assigned_account_id")
+        if has_retry:
+            select_fields.append("retry_count")
+        if has_max_retry:
+            select_fields.append("max_retries")
+
+        cursor.execute(f"SELECT {', '.join(select_fields)} FROM flow_image_jobs WHERE status = 'processing'")
+        rows = cursor.fetchall()
+        requeued_cnt = 0
+        failed_cnt = 0
+        for row in rows:
+            jid = str(row["id"])
+            acc_id = row["assigned_account_id"] if has_assigned else None
+            if acc_id is not None:
+                record_failed_account_for_job(jid, int(acc_id), conn=c)
+            current_retry = int(row["retry_count"] or 0) if has_retry else 0
+            max_retries = int(row["max_retries"] or 0) if has_max_retry else 3
+            if has_max_retry and current_retry >= max_retries:
+                final_err = (
+                    f"[RETRY_BUDGET_EXHAUSTED] Startup recovery: job {jid} exceeded retry budget "
+                    f"({current_retry}/{max_retries})."
+                )
+                c.execute(
+                    """
+                    UPDATE flow_image_jobs
+                    SET status = 'failed', assigned_account_id = NULL, started_at = NULL,
+                        error_message = ?, completed_at = ?
+                    WHERE id = ? AND status = 'processing'
+                    """,
+                    (final_err, now_iso, jid),
+                )
+                clear_failed_accounts_for_job(jid)
+                advance_render_batch_on_job_terminal(c, jid, "failed", final_err)
+                failed_cnt += 1
+            else:
+                set_clauses = ["status = 'queued'"]
+                params: list[Any] = []
+                if has_assigned:
+                    set_clauses.append("assigned_account_id = NULL")
+                if "started_at" in cols:
+                    set_clauses.append("started_at = NULL")
+                if has_retry:
+                    set_clauses.append("retry_count = COALESCE(retry_count, 0) + 1")
+                if has_next_retry:
+                    backoff_s = compute_retry_backoff_seconds(current_retry)
+                    set_clauses.append("next_retry_at = ?")
+                    params.append((now_utc + timedelta(seconds=backoff_s)).isoformat())
+                params.append(jid)
+                c.execute(
+                    f"UPDATE flow_image_jobs SET {', '.join(set_clauses)} WHERE id = ? AND status = 'processing'",
+                    tuple(params),
+                )
+                requeued_cnt += 1
+        return acc_cnt, requeued_cnt, failed_cnt
+
+    acc_count, job_count, failed_count = run_sqlite_immediate_tx(conn, _tx)
     logger.info(
         f"Startup Recovery: {acc_count} akun 'busy' di-reset ke 'active', "
-        f"{job_count} job 'processing' dikembalikan ke 'queued'."
+        f"{job_count} job 'processing' dikembalikan ke 'queued', {failed_count} failed (retry exhausted)."
     )
 
 
@@ -495,63 +1001,275 @@ def cleanup_stale_busy_accounts(conn: sqlite3.Connection, stale_threshold_minute
         )
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def touch_job_heartbeat(
+    conn: sqlite3.Connection,
+    job_id: str,
+    *,
+    now: datetime | None = None,
+) -> bool:
+    """Refresh per-attempt heartbeat_at for an actively executing 'processing' job."""
+    now_iso = (now or datetime.now(timezone.utc)).isoformat()
+    cols = _get_table_columns(conn, "flow_image_jobs")
+    if "heartbeat_at" not in cols:
+        return False
+
+    def _hb_tx(tx_conn: sqlite3.Connection) -> bool:
+        cur = tx_conn.execute(
+            "UPDATE flow_image_jobs SET heartbeat_at = ? WHERE id = ? AND status = 'processing'",
+            (now_iso, str(job_id)),
+        )
+        return cur.rowcount > 0
+
+    try:
+        return bool(run_sqlite_immediate_tx(conn, _hb_tx))
+    except Exception:
+        return False
+
+
+def enforce_processing_job_deadlines(
+    conn: sqlite3.Connection,
+    deadline_seconds: int = JOB_OVERALL_DEADLINE_SECONDS,
+    *,
+    now: datetime | None = None,
+    heartbeat_stale_seconds: int = ATTEMPT_HEARTBEAT_STALE_SECONDS,
+) -> int:
+    """Transition orphaned 'processing' jobs past their active attempt deadline to terminal 'failed'.
+
+    Phase 30B (BUG-04):
+    - Never fails jobs actively executing in-process (jid in active_ids).
+    - Never fails jobs with a fresh DB heartbeat_at (protects cross-process active workers).
+    - Evaluates per-attempt attempt_deadline_at before legacy deadline_at / started_at.
+    - Uses atomic conditional UPDATE so 'completed' / 'cancelled' / active rows cannot be clobbered.
+    """
+    now_utc = now or datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+    hb_cutoff_dt = now_utc - timedelta(seconds=heartbeat_stale_seconds)
+    hb_cutoff_iso = hb_cutoff_dt.isoformat()
+
+    def _deadline_tx(tx_conn: sqlite3.Connection) -> int:
+        cols = _get_table_columns(tx_conn, "flow_image_jobs")
+        has_deadline_col = "deadline_at" in cols
+        has_attempt_deadline_col = "attempt_deadline_at" in cols
+        has_heartbeat_col = "heartbeat_at" in cols
+        has_assigned = "assigned_account_id" in cols
+        select_fields = ["id", "started_at"]
+        if has_deadline_col:
+            select_fields.append("deadline_at")
+        if has_attempt_deadline_col:
+            select_fields.append("attempt_deadline_at")
+        if has_heartbeat_col:
+            select_fields.append("heartbeat_at")
+        if has_assigned:
+            select_fields.append("assigned_account_id")
+
+        rows = tx_conn.execute(
+            f"SELECT {', '.join(select_fields)} FROM flow_image_jobs WHERE status = 'processing'"
+        ).fetchall()
+        active_ids = get_active_processing_job_ids()
+        expired = 0
+
+        for row in rows:
+            jid = str(row["id"])
+            if jid in active_ids:
+                continue
+
+            if has_heartbeat_col:
+                hb_dt = _parse_iso_utc(row["heartbeat_at"])
+                if hb_dt is not None and hb_dt > hb_cutoff_dt:
+                    continue
+
+            attempt_dl_dt = _parse_iso_utc(row["attempt_deadline_at"]) if has_attempt_deadline_col else None
+            deadline_dt = _parse_iso_utc(row["deadline_at"]) if has_deadline_col else None
+            started_dt = _parse_iso_utc(row["started_at"])
+            effective_dl_dt = attempt_dl_dt or deadline_dt
+
+            is_expired = False
+            if effective_dl_dt is not None:
+                is_expired = now_utc >= effective_dl_dt
+            elif started_dt is not None:
+                is_expired = (now_utc - started_dt).total_seconds() >= deadline_seconds
+
+            if not is_expired:
+                continue
+
+            err_msg = (
+                f"[JOB_DEADLINE_EXCEEDED] Job {jid} melebihi batas waktu server ({deadline_seconds}s) "
+                f"saat status processing."
+            )
+            if has_heartbeat_col:
+                cur = tx_conn.execute(
+                    """
+                    UPDATE flow_image_jobs
+                    SET status = 'failed',
+                        error_message = ?,
+                        completed_at = ?
+                    WHERE id = ?
+                      AND status = 'processing'
+                      AND (heartbeat_at IS NULL OR heartbeat_at <= ?)
+                    """,
+                    (err_msg, now_iso, jid, hb_cutoff_iso),
+                )
+            else:
+                cur = tx_conn.execute(
+                    """
+                    UPDATE flow_image_jobs
+                    SET status = 'failed',
+                        error_message = ?,
+                        completed_at = ?
+                    WHERE id = ? AND status = 'processing'
+                    """,
+                    (err_msg, now_iso, jid),
+                )
+            if cur.rowcount > 0:
+                expired += 1
+                clear_failed_accounts_for_job(jid)
+                advance_render_batch_on_job_terminal(tx_conn, jid, "failed", err_msg)
+                acc_id = row["assigned_account_id"] if has_assigned else None
+                if acc_id is not None and _table_exists(tx_conn, "flow_accounts"):
+                    tx_conn.execute(
+                        "UPDATE flow_accounts SET status = 'active', updated_at = ? WHERE id = ? AND status = 'busy'",
+                        (now_iso, int(acc_id)),
+                    )
+
+        return expired
+
+    timed_out = run_sqlite_immediate_tx(conn, _deadline_tx)
+    if timed_out > 0:
+        record_flow_metric("jobs_timed_out", timed_out)
+        record_flow_metric("jobs_failed", timed_out)
+        record_flow_metric("jobs_running", -timed_out)
+        logger.error(
+            f"[JobDeadline] {timed_out} job 'processing' melewati deadline {deadline_seconds}s -> failed (JOB_DEADLINE_EXCEEDED)."
+        )
+    return timed_out
+
+
 def requeue_stale_processing_jobs(
     conn: sqlite3.Connection,
-    stale_threshold_minutes: int = 10,
+    stale_threshold_minutes: float = STALE_PROCESSING_THRESHOLD_MINUTES,
+    *,
+    now: datetime | None = None,
 ) -> int:
-    """Atomically requeue stale 'processing' jobs not actively tracked by live worker threads."""
-    now_utc = datetime.now(timezone.utc)
+    """Atomically requeue stale 'processing' jobs not actively tracked, recording failed account & retry_count."""
+    now_utc = now or datetime.now(timezone.utc)
     cutoff_dt = now_utc - timedelta(minutes=stale_threshold_minutes)
     cutoff_iso = cutoff_dt.isoformat()
+    now_iso = now_utc.isoformat()
 
     def _requeue_tx(tx_conn: sqlite3.Connection) -> int:
         active_ids = get_active_processing_job_ids()
+        cols = _get_table_columns(tx_conn, "flow_image_jobs")
+        has_assigned = "assigned_account_id" in cols
+        has_retry = "retry_count" in cols
+        has_max_retry = "max_retries" in cols
+        has_next_retry = "next_retry_at" in cols
+
+        select_fields = ["id", "started_at"]
+        if has_assigned:
+            select_fields.append("assigned_account_id")
+        if has_retry:
+            select_fields.append("retry_count")
+        if has_max_retry:
+            select_fields.append("max_retries")
+
         cursor = tx_conn.cursor()
         cursor.execute(
-            """
-            SELECT id, started_at
+            f"""
+            SELECT {', '.join(select_fields)}
             FROM flow_image_jobs
             WHERE status = 'processing'
-              AND started_at IS NOT NULL
             """
         )
-        stale_ids: list[str] = []
+        stale_rows: list[sqlite3.Row] = []
         for row in cursor.fetchall():
             jid = str(row["id"])
             if jid in active_ids:
                 continue
             started_raw = row["started_at"]
             if not started_raw:
+                # Stranded processing row with missing started_at and no live worker thread.
+                stale_rows.append(row)
                 continue
-            try:
-                started_dt = datetime.fromisoformat(str(started_raw).replace("Z", "+00:00"))
-                if started_dt.tzinfo is None:
-                    started_dt = started_dt.replace(tzinfo=timezone.utc)
-                is_stale = started_dt <= cutoff_dt
-            except Exception:
-                is_stale = str(started_raw) <= cutoff_iso
+            started_dt = _parse_iso_utc(started_raw)
+            is_stale = (started_dt <= cutoff_dt) if started_dt is not None else (str(started_raw) <= cutoff_iso)
             if is_stale:
-                stale_ids.append(jid)
+                stale_rows.append(row)
 
-        if not stale_ids:
+        if not stale_rows:
             return 0
 
-        placeholders = ",".join("?" for _ in stale_ids)
-        cursor.execute(
-            f"""
-            UPDATE flow_image_jobs
-            SET status = 'queued',
-                assigned_account_id = NULL,
-                started_at = NULL
-            WHERE id IN ({placeholders})
-              AND status = 'processing'
-            """,
-            tuple(stale_ids),
-        )
-        return cursor.rowcount
+        requeued_cnt = 0
+        for row in stale_rows:
+            jid = str(row["id"])
+            acc_id = row["assigned_account_id"] if has_assigned else None
+            if acc_id is not None:
+                record_failed_account_for_job(jid, int(acc_id), conn=tx_conn)
+
+            current_retry = int(row["retry_count"] or 0) if has_retry else 0
+            max_retries = int(row["max_retries"] or 0) if has_max_retry else 3
+            if has_max_retry and current_retry >= max_retries:
+                final_err = (
+                    f"[RETRY_BUDGET_EXHAUSTED] Stale processing job {jid} gagal permanen setelah {current_retry} retry "
+                    f"(max_retries={max_retries})."
+                )
+                cursor.execute(
+                    """
+                    UPDATE flow_image_jobs
+                    SET status = 'failed',
+                        assigned_account_id = NULL,
+                        started_at = NULL,
+                        error_message = ?,
+                        completed_at = ?
+                    WHERE id = ? AND status = 'processing'
+                    """,
+                    (final_err, now_iso, jid),
+                )
+                clear_failed_accounts_for_job(jid)
+                advance_render_batch_on_job_terminal(tx_conn, jid, "failed", final_err)
+                if acc_id is not None and jid not in active_ids and _table_exists(tx_conn, "flow_accounts"):
+                    tx_conn.execute(
+                        "UPDATE flow_accounts SET status = 'active', updated_at = ? WHERE id = ? AND status = 'busy'",
+                        (now_iso, int(acc_id)),
+                    )
+                continue
+
+            set_clauses = [
+                "status = 'queued'",
+                "assigned_account_id = NULL",
+                "started_at = NULL",
+            ]
+            params: list[Any] = []
+            if has_retry:
+                set_clauses.append("retry_count = COALESCE(retry_count, 0) + 1")
+            if has_next_retry:
+                backoff_s = compute_retry_backoff_seconds(current_retry)
+                set_clauses.append("next_retry_at = ?")
+                params.append((now_utc + timedelta(seconds=backoff_s)).isoformat())
+            params.append(jid)
+
+            cursor.execute(
+                f"UPDATE flow_image_jobs SET {', '.join(set_clauses)} WHERE id = ? AND status = 'processing'",
+                tuple(params),
+            )
+            if cursor.rowcount > 0:
+                requeued_cnt += 1
+        return requeued_cnt
 
     requeued = run_sqlite_immediate_tx(conn, _requeue_tx)
     if requeued > 0:
+        record_flow_metric("lease_recoveries", requeued)
         logger.warning(
             f"Requeue Stale Processing: Mengembalikan {requeued} job 'processing' stale (> {stale_threshold_minutes}m) ke 'queued'."
         )
@@ -604,10 +1322,22 @@ def _finalize_unrecoverable_queued_job(
     logger.error(f"[FailoverExhausted] Job {job_id} tidak memiliki sisa akun aktif; ditandai failed ({tried_str}).")
 
 
+def _is_job_backoff_pending(job: sqlite3.Row, now_utc: datetime) -> bool:
+    """Return True if a queued job has next_retry_at strictly in the future."""
+    if "next_retry_at" not in job.keys():
+        return False
+    next_retry_dt = _parse_iso_utc(job["next_retry_at"])
+    return next_retry_dt is not None and next_retry_dt > now_utc
+
+
 def claim_next_job_and_lock_account(
     conn: sqlite3.Connection,
+    *,
+    now: datetime | None = None,
+    respect_backoff: bool = False,
 ) -> tuple[sqlite3.Row | None, sqlite3.Row | None, AccountProfileLock | None]:
     """Atomically claim the next queued job and acquire exclusive profile flock for an eligible active account."""
+    effective_now = now or datetime.now(timezone.utc)
     cursor = conn.cursor()
     cursor.execute(
         """
@@ -632,8 +1362,14 @@ def claim_next_job_and_lock_account(
         """
     )
     active_accounts = cursor.fetchall()
+    job_cols = _get_table_columns(conn, "flow_image_jobs")
+    has_deadline_col = "deadline_at" in job_cols
+    has_attempt_deadline_col = "attempt_deadline_at" in job_cols
+    has_heartbeat_col = "heartbeat_at" in job_cols
 
     for job in jobs:
+        if respect_backoff and _is_job_backoff_pending(job, effective_now):
+            continue
         job_id = str(job["id"])
         failed_accounts = get_failed_accounts_for_job(job_id, conn=conn)
         pref_id = job["preferred_account_id"] if "preferred_account_id" in job.keys() else None
@@ -663,14 +1399,29 @@ def claim_next_job_and_lock_account(
                     if not row or row["status"] != "active":
                         return "account_unavailable"
 
-                    now_iso = datetime.now(timezone.utc).isoformat()
+                    claim_dt = now or datetime.now(timezone.utc)
+                    now_iso = claim_dt.isoformat()
+                    deadline_iso = (claim_dt + timedelta(seconds=JOB_OVERALL_DEADLINE_SECONDS)).isoformat()
+                    set_parts = ["status = 'processing'", "assigned_account_id = ?", "started_at = ?"]
+                    set_params: list[Any] = [acc_id, now_iso]
+                    if has_deadline_col:
+                        # Phase 30B (BUG-04): Fresh deadline per attempt (never pinned to attempt #1).
+                        set_parts.append("deadline_at = ?")
+                        set_params.append(deadline_iso)
+                    if has_attempt_deadline_col:
+                        set_parts.append("attempt_deadline_at = ?")
+                        set_params.append(deadline_iso)
+                    if has_heartbeat_col:
+                        set_parts.append("heartbeat_at = ?")
+                        set_params.append(now_iso)
+                    set_params.append(job["id"])
                     tx_cur.execute(
-                        """
+                        f"""
                         UPDATE flow_image_jobs
-                        SET status = 'processing', assigned_account_id = ?, started_at = ?
+                        SET {', '.join(set_parts)}
                         WHERE id = ? AND status = 'queued'
                         """,
-                        (acc_id, now_iso, job["id"]),
+                        tuple(set_params),
                     )
                     if tx_cur.rowcount == 0:
                         return "job_already_claimed"
@@ -693,6 +1444,7 @@ def claim_next_job_and_lock_account(
                     lock.release()
                     break
 
+                record_flow_metric("jobs_running", 1)
                 logger.info(
                     f"[AtomicClaim] Job {job['id']} assigned to Akun #{acc_id} "
                     f"({acc['label']}) with exclusive profile lock."
@@ -711,11 +1463,20 @@ def claim_job_for_specific_account(
     conn: sqlite3.Connection,
     account_id: int,
     character_id: str | None = None,
+    *,
+    now: datetime | None = None,
+    respect_backoff: bool = False,
 ) -> sqlite3.Row | None:
     """Atomically claim the next queued job eligible for a currently held warm account.
     Enforces strict character isolation and excludes jobs that already failed on account_id.
     """
+    effective_now = now or datetime.now(timezone.utc)
+
     def _warm_claim_tx(tx_conn: sqlite3.Connection) -> sqlite3.Row | None:
+        job_cols = _get_table_columns(tx_conn, "flow_image_jobs")
+        has_deadline_col = "deadline_at" in job_cols
+        has_attempt_deadline_col = "attempt_deadline_at" in job_cols
+        has_heartbeat_col = "heartbeat_at" in job_cols
         cursor = tx_conn.cursor()
         if character_id:
             cursor.execute(
@@ -742,18 +1503,35 @@ def claim_job_for_specific_account(
             )
         jobs = cursor.fetchall()
         for job in jobs:
+            if respect_backoff and _is_job_backoff_pending(job, effective_now):
+                continue
             job_id = str(job["id"])
             if account_id in get_failed_accounts_for_job(job_id, conn=tx_conn):
                 continue
 
-            now_iso = datetime.now(timezone.utc).isoformat()
+            claim_dt = now or datetime.now(timezone.utc)
+            now_iso = claim_dt.isoformat()
+            deadline_iso = (claim_dt + timedelta(seconds=JOB_OVERALL_DEADLINE_SECONDS)).isoformat()
+            set_parts = ["status = 'processing'", "assigned_account_id = ?", "started_at = ?"]
+            set_params: list[Any] = [account_id, now_iso]
+            if has_deadline_col:
+                # Phase 30B (BUG-04): Fresh deadline per attempt (never pinned to attempt #1).
+                set_parts.append("deadline_at = ?")
+                set_params.append(deadline_iso)
+            if has_attempt_deadline_col:
+                set_parts.append("attempt_deadline_at = ?")
+                set_params.append(deadline_iso)
+            if has_heartbeat_col:
+                set_parts.append("heartbeat_at = ?")
+                set_params.append(now_iso)
+            set_params.append(job["id"])
             cursor.execute(
-                """
+                f"""
                 UPDATE flow_image_jobs
-                SET status = 'processing', assigned_account_id = ?, started_at = ?
+                SET {', '.join(set_parts)}
                 WHERE id = ? AND status = 'queued'
                 """,
-                (account_id, now_iso, job["id"]),
+                tuple(set_params),
             )
             if cursor.rowcount > 0:
                 cursor.execute(
@@ -802,11 +1580,19 @@ def claim_warm_subsequent_job(
     warm_batch_count: int,
     max_batch_size: int,
     character_id: str | None = None,
+    now: datetime | None = None,
+    respect_backoff: bool = False,
 ) -> sqlite3.Row | None:
     """Claim a subsequent warm-session job only when warm_batch_count < max_batch_size."""
     if warm_batch_count >= max_batch_size:
         return None
-    return claim_job_for_specific_account(conn, account_id, character_id=character_id)
+    return claim_job_for_specific_account(
+        conn,
+        account_id,
+        character_id=character_id,
+        now=now,
+        respect_backoff=respect_backoff,
+    )
 
 
 def has_queued_jobs_for_other_accounts(
@@ -929,13 +1715,100 @@ def _read_local_image_dimensions(image_url: str | None) -> tuple[int, int] | Non
         return None
 
 
-def save_flow_image_jpeg(raw_image: bytes, dest_path: Path, quality: int = 95) -> tuple[int, int]:
-    """Convert raw image bytes to RGB and save as high-quality JPEG (Q95, optimize=True)."""
+def validate_image_bytes(
+    raw_image: bytes,
+    *,
+    allowed_mimes: frozenset[str] = ALLOWED_IMAGE_MIME_TYPES,
+    min_width: int = MIN_ARTIFACT_DIMENSION,
+    min_height: int = MIN_ARTIFACT_DIMENSION,
+    max_width: int = MAX_ARTIFACT_DIMENSION,
+    max_height: int = MAX_ARTIFACT_DIMENSION,
+) -> dict[str, Any]:
+    """Validate image bytes against MIME allowlist, dimension bounds, and Pillow bitstream integrity."""
+    if not raw_image:
+        raise ValueError("Image artifact payload is empty")
+
     with Image.open(io.BytesIO(raw_image)) as opened:
-        rgb_img = opened.convert("RGB")
-        dims = rgb_img.size
-        rgb_img.save(dest_path, format="JPEG", quality=quality, optimize=True)
-    return dims
+        fmt = (opened.format or "").upper()
+        mime_type = _FORMAT_TO_MIME.get(fmt)
+        if fmt not in ALLOWED_IMAGE_FORMATS or mime_type not in allowed_mimes:
+            raise ValueError(f"Disallowed image format/MIME: format={fmt!r}, mime={mime_type!r}")
+        width, height = opened.size
+        if width < min_width or height < min_height or width > max_width or height > max_height:
+            raise ValueError(
+                f"Image dimensions {width}x{height} out of allowed bounds "
+                f"[{min_width}..{max_width}]x[{min_height}..{max_height}]"
+            )
+
+    with Image.open(io.BytesIO(raw_image)) as verifier:
+        verifier.verify()
+    with Image.open(io.BytesIO(raw_image)) as loader:
+        loader.load()
+
+    return {
+        "format": fmt,
+        "mime_type": mime_type,
+        "width": width,
+        "height": height,
+        "size_bytes": len(raw_image),
+    }
+
+
+def validate_image_artifact_file(
+    file_path: Path,
+    *,
+    expected_checksum: str | None = None,
+    allowed_mimes: frozenset[str] = ALLOWED_IMAGE_MIME_TYPES,
+    min_width: int = MIN_ARTIFACT_DIMENSION,
+    min_height: int = MIN_ARTIFACT_DIMENSION,
+) -> dict[str, Any]:
+    """Validate an image artifact on disk (MIME, dimensions, integrity, SHA-256 checksum)."""
+    if not file_path or not file_path.exists() or not file_path.is_file():
+        raise FileNotFoundError(f"Artifact file missing on disk: {file_path}")
+    raw_bytes = file_path.read_bytes()
+    meta = validate_image_bytes(
+        raw_bytes,
+        allowed_mimes=allowed_mimes,
+        min_width=min_width,
+        min_height=min_height,
+    )
+    checksum = hashlib.sha256(raw_bytes).hexdigest()
+    if expected_checksum and checksum != expected_checksum:
+        raise ValueError(f"Artifact checksum mismatch for {file_path.name}")
+    meta["checksum"] = checksum
+    meta["path"] = str(file_path)
+    return meta
+
+
+def save_flow_image_jpeg(raw_image: bytes, dest_path: Path, quality: int = 95) -> tuple[int, int]:
+    """Validate image bytes, write JPEG to a temp file, verify integrity, and atomically rename."""
+    validate_image_bytes(raw_image)
+    dest_path = Path(dest_path)
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{dest_path.stem}.",
+        suffix=".tmp.jpg",
+        dir=str(dest_path.parent),
+    )
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with Image.open(io.BytesIO(raw_image)) as opened:
+            rgb_img = opened.convert("RGB")
+            dims = rgb_img.size
+            with open(tmp_path, "wb") as out_f:
+                rgb_img.save(out_f, format="JPEG", quality=quality, optimize=True)
+                out_f.flush()
+                try:
+                    os.fsync(out_f.fileno())
+                except OSError:
+                    pass
+        validate_image_artifact_file(tmp_path, allowed_mimes=frozenset({"image/jpeg"}))
+        os.replace(tmp_path, dest_path)
+        return dims
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _maybe_mark_scene_completed_if_all_shots_rendered(conn: sqlite3.Connection, scene_id: str | None) -> None:
@@ -964,27 +1837,56 @@ def _maybe_mark_scene_completed_if_all_shots_rendered(conn: sqlite3.Connection, 
     conn.execute("UPDATE scenes SET status = 'COMPLETED' WHERE id = ?", (scene_id,))
 
 
-def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str):
+def _run_deferred_media_cleanups(
+    conn: sqlite3.Connection,
+    pending_cleanups: list[tuple[str | None, str | None, bool]],
+) -> None:
+    """Delete overwritten media files AFTER DB transaction commits so rollbacks never lose files."""
+    for old_url, new_url, delete_old_file in pending_cleanups:
+        try:
+            safe_delete_old_media_file_sqlite(
+                conn,
+                old_url,
+                new_url,
+                delete_old_file=delete_old_file,
+            )
+        except Exception as cleanup_exc:
+            logger.warning(f"[MediaCleanup] Post-commit cleanup warning: {cleanup_exc}")
+
+
+def auto_attach_job_result(
+    conn: sqlite3.Connection,
+    job_id: str,
+    image_url: str,
+    *,
+    defer_cleanup: list[tuple[str | None, str | None, bool]] | None = None,
+):
     """Atomically auto-attach completed Google Flow image result to character, state, or scene shot in SQLite."""
+    local_cleanups: list[tuple[str | None, str | None, bool]] = []
+    cleanup_sink = defer_cleanup if defer_cleanup is not None else local_cleanups
+
     def _attach_tx(tx_conn: sqlite3.Connection) -> None:
         # Introspect columns to support both full production schema and isolated test schemas
         cols = _get_table_columns(tx_conn, "flow_image_jobs")
-        has_scene_id = "scene_id" in cols
-        has_shot_id = "shot_id" in cols
-        has_batch_id = "batch_id" in cols
-        has_delete_old = "delete_old_file" in cols
-        select_clause = "character_id, asset_slot, target_type, state_id, prompt, reference_image_paths, aspect_ratio"
-        if has_scene_id:
-            select_clause += ", scene_id"
-        if has_shot_id:
-            select_clause += ", shot_id"
-        if has_batch_id:
-            select_clause += ", batch_id"
-        if has_delete_old:
-            select_clause += ", delete_old_file"
-
+        if not cols:
+            return
+        optional_cols = (
+            "character_id",
+            "asset_slot",
+            "target_type",
+            "state_id",
+            "prompt",
+            "reference_image_paths",
+            "aspect_ratio",
+            "project_id",
+            "scene_id",
+            "shot_id",
+            "batch_id",
+            "delete_old_file",
+        )
+        select_exprs = [col if col in cols else f"NULL AS {col}" for col in optional_cols]
         row = tx_conn.execute(
-            f"SELECT {select_clause} FROM flow_image_jobs WHERE id = ?",
+            f"SELECT {', '.join(select_exprs)} FROM flow_image_jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
 
@@ -1004,17 +1906,14 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
         ref_paths_raw = row[5]
         ref_paths = json.loads(ref_paths_raw) if (ref_paths_raw and isinstance(ref_paths_raw, str)) else (ref_paths_raw or [])
         aspect_ratio = row[6] or "16:9"
-        idx = 7
-        scene_id = str(row[idx]) if has_scene_id and len(row) > idx and row[idx] else None
-        if has_scene_id:
-            idx += 1
-        direct_shot_id = str(row[idx]) if has_shot_id and len(row) > idx and row[idx] else None
-        if has_shot_id:
-            idx += 1
-        batch_id = str(row[idx]) if has_batch_id and len(row) > idx and row[idx] else None
-        if has_batch_id:
-            idx += 1
-        delete_old_file = bool(row[idx]) if has_delete_old and len(row) > idx and row[idx] is not None else False
+        job_project_id = str(row[7]) if row[7] else None
+        scene_id = str(row[8]) if row[8] else None
+        direct_shot_id = str(row[9]) if row[9] else None
+        batch_id = str(row[10]) if row[10] else None
+        delete_old_file = bool(row[11]) if row[11] is not None else False
+
+        char_has_project_id = "project_id" in _get_table_columns(tx_conn, "characters")
+        scene_has_project_id = "project_id" in _get_table_columns(tx_conn, "scenes")
 
         if batch_id and not delete_old_file and _table_exists(tx_conn, "scene_render_batches"):
             b_row = tx_conn.execute(
@@ -1025,10 +1924,41 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 delete_old_file = bool(b_row[0])
 
         if target_type == "state" and state_id:
-            cur = tx_conn.execute(
-                "UPDATE character_states SET image_url = ? WHERE id = ?",
-                (image_url, state_id),
-            )
+            if job_project_id and char_has_project_id:
+                owner_row = tx_conn.execute(
+                    "SELECT cs.character_id, c.project_id FROM character_states cs "
+                    "JOIN characters c ON c.id = cs.character_id WHERE cs.id = ?",
+                    (state_id,),
+                ).fetchone()
+                if not owner_row:
+                    logger.warning(f"[AutoAttach] CharacterState {state_id} not found for job {job_id}")
+                    return
+                if str(owner_row[1]) != job_project_id:
+                    logger.warning(
+                        f"[AutoAttach] Cross-project attach refused for job {job_id}: "
+                        f"job.project_id={job_project_id}, state_owner.project_id={owner_row[1]}"
+                    )
+                    return
+                if char_id and str(owner_row[0]) != char_id:
+                    logger.warning(
+                        f"[AutoAttach] CharacterState {state_id} not owned by character {char_id} for job {job_id}; refusing cross-character attach"
+                    )
+                    return
+            if char_id:
+                cur = tx_conn.execute(
+                    "UPDATE character_states SET image_url = ? WHERE id = ? AND character_id = ?",
+                    (image_url, state_id, char_id),
+                )
+                if cur.rowcount == 0:
+                    logger.warning(
+                        f"[AutoAttach] CharacterState {state_id} not owned by character {char_id} for job {job_id}; refusing cross-character attach"
+                    )
+                    return
+            else:
+                cur = tx_conn.execute(
+                    "UPDATE character_states SET image_url = ? WHERE id = ?",
+                    (image_url, state_id),
+                )
             parent_char_id = char_id
             if not parent_char_id:
                 try:
@@ -1125,13 +2055,25 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
             }
             target_col = col_map.get(slot_key, "front_image_url")
 
-            char_row = tx_conn.execute(
-                "SELECT sheet_metadata, dna_seed FROM characters WHERE id = ?",
-                (char_id,),
-            ).fetchone()
+            if char_has_project_id:
+                char_row = tx_conn.execute(
+                    "SELECT sheet_metadata, dna_seed, project_id FROM characters WHERE id = ?",
+                    (char_id,),
+                ).fetchone()
+            else:
+                char_row = tx_conn.execute(
+                    "SELECT sheet_metadata, dna_seed FROM characters WHERE id = ?",
+                    (char_id,),
+                ).fetchone()
 
             if not char_row:
                 logger.warning(f"[AutoAttach] Character {char_id} not found for job {job_id}")
+                return
+            if job_project_id and char_has_project_id and char_row[2] and str(char_row[2]) != job_project_id:
+                logger.warning(
+                    f"[AutoAttach] Cross-project character attach refused for job {job_id}: "
+                    f"job.project_id={job_project_id}, char.project_id={char_row[2]}"
+                )
                 return
 
             existing_meta = {}
@@ -1226,6 +2168,23 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
             if shot_row:
                 s_id = str(shot_row[0])
                 shot_scene_id = str(shot_row[1]) if shot_row[1] else scene_id
+                if scene_id and shot_row[1] and str(shot_row[1]) != scene_id:
+                    logger.warning(
+                        f"[AutoAttach] Cross-scene shot attach refused for job {job_id}: "
+                        f"job.scene_id={scene_id}, shot.scene_id={shot_row[1]}"
+                    )
+                    return
+                if job_project_id and shot_scene_id and scene_has_project_id:
+                    sc_proj = tx_conn.execute(
+                        "SELECT project_id FROM scenes WHERE id = ?",
+                        (shot_scene_id,),
+                    ).fetchone()
+                    if not sc_proj or str(sc_proj[0]) != job_project_id:
+                        logger.warning(
+                            f"[AutoAttach] Cross-project shot attach refused for job {job_id}: "
+                            f"job.project_id={job_project_id}, scene.project_id={sc_proj[0] if sc_proj else None}"
+                        )
+                        return
                 raw_layers = shot_row[2]
                 existing_layers = {}
                 if raw_layers:
@@ -1247,16 +2206,22 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 )
                 if not batch_id:
                     _maybe_mark_scene_completed_if_all_shots_rendered(tx_conn, shot_scene_id)
-                safe_delete_old_media_file_sqlite(
-                    tx_conn,
-                    old_preview_url,
-                    image_url,
-                    delete_old_file=delete_old_file,
-                )
+                cleanup_sink.append((old_preview_url, image_url, delete_old_file))
                 logger.info(f"[AutoAttach] Attached {job_id} -> direct shot={s_id} (is_2k={is_2k_flag})")
                 return
 
         if scene_id:
+            if job_project_id and scene_has_project_id:
+                sc_proj = tx_conn.execute(
+                    "SELECT project_id FROM scenes WHERE id = ?",
+                    (scene_id,),
+                ).fetchone()
+                if not sc_proj or str(sc_proj[0]) != job_project_id:
+                    logger.warning(
+                        f"[AutoAttach] Cross-project scene attach refused for job {job_id}: "
+                        f"job.project_id={job_project_id}, scene.project_id={sc_proj[0] if sc_proj else None}"
+                    )
+                    return
             shot_row = tx_conn.execute(
                 "SELECT id, fg_bg_layers FROM shots WHERE scene_id = ? ORDER BY shot_number ASC LIMIT 1",
                 (scene_id,),
@@ -1289,12 +2254,7 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
                 if cur.rowcount > 0:
                     if not batch_id:
                         _maybe_mark_scene_completed_if_all_shots_rendered(tx_conn, scene_id)
-                    safe_delete_old_media_file_sqlite(
-                        tx_conn,
-                        old_preview_url,
-                        image_url,
-                        delete_old_file=delete_old_file,
-                    )
+                    cleanup_sink.append((old_preview_url, image_url, delete_old_file))
                     logger.info(f"[AutoAttach] Attached {job_id} -> scene={scene_id} shot={shot_id} (is_2k={is_2k_flag})")
                 else:
                     logger.warning(f"[AutoAttach] Zero rows updated for shot {shot_id} in scene {scene_id}")
@@ -1370,9 +2330,120 @@ def auto_attach_job_result(conn: sqlite3.Connection, job_id: str, image_url: str
     try:
         run_sqlite_immediate_tx(conn, _attach_tx)
     except Exception as exc:
-        if is_sqlite_locked_error(exc):
+        if is_sqlite_locked_error(exc) or conn.in_transaction:
             raise
         logger.error(f"[AutoAttach] Failed to auto-attach job {job_id}: {exc}", exc_info=True)
+        return
+
+    if defer_cleanup is None and local_cleanups and not conn.in_transaction:
+        _run_deferred_media_cleanups(conn, local_cleanups)
+
+
+def _persist_job_asset_record(
+    tx_conn: sqlite3.Connection,
+    job_id: str,
+    image_url: str,
+    validated_meta: dict[str, Any] | None,
+    now_utc: str,
+) -> None:
+    """Persist validated Flow output image into the CAS `assets` table without duplicates."""
+    if not validated_meta:
+        return
+    asset_cols = _get_table_columns(tx_conn, "assets")
+    if not asset_cols:
+        return
+    job_cols = _get_table_columns(tx_conn, "flow_image_jobs")
+    if "project_id" not in job_cols:
+        return
+    select_parts = ["project_id"]
+    for opt in ("shot_id", "scene_id", "character_id"):
+        select_parts.append(opt if opt in job_cols else f"NULL AS {opt}")
+    job_row = tx_conn.execute(
+        f"SELECT {', '.join(select_parts)} FROM flow_image_jobs WHERE id = ?",
+        (job_id,),
+    ).fetchone()
+    if not job_row or not job_row["project_id"]:
+        return
+
+    try:
+        project_uuid = str(uuid.UUID(str(job_row["project_id"])))
+    except (ValueError, TypeError):
+        return
+
+    # Only persist when the referenced project exists (avoids FK errors in isolated unit DBs).
+    if _get_table_columns(tx_conn, "projects"):
+        proj_exists = tx_conn.execute(
+            "SELECT 1 FROM projects WHERE id = ?",
+            (project_uuid,),
+        ).fetchone()
+        if not proj_exists:
+            return
+
+    shot_uuid: str | None = None
+    if job_row["shot_id"]:
+        try:
+            shot_uuid = str(uuid.UUID(str(job_row["shot_id"])))
+        except (ValueError, TypeError):
+            shot_uuid = None
+
+    checksum = str(validated_meta.get("checksum") or "").strip()
+    if not checksum:
+        raise ValueError(f"Missing SHA-256 checksum for Flow job {job_id}")
+
+    existing = tx_conn.execute(
+        "SELECT id, project_id, shot_id FROM assets WHERE sha256_checksum = ?",
+        (checksum,),
+    ).fetchone()
+    if existing:
+        existing_project = str(existing["project_id"]) if existing["project_id"] else None
+        if shot_uuid and not existing["shot_id"] and existing_project == project_uuid:
+            tx_conn.execute(
+                "UPDATE assets SET shot_id = ? WHERE id = ? AND project_id = ?",
+                (shot_uuid, existing["id"], project_uuid),
+            )
+        elif existing_project and existing_project != project_uuid:
+            logger.warning(
+                f"[AssetPersist] Duplicate SHA-256 checksum {checksum[:12]} already belongs to "
+                f"project={existing_project}; leaving existing row untouched for job {job_id} (project={project_uuid})."
+            )
+        return
+
+    if shot_uuid:
+        asset_type = "SHOT_PREVIEW"
+    elif job_row["scene_id"]:
+        asset_type = "SCENE_PREVIEW"
+    elif job_row["character_id"]:
+        asset_type = "CHARACTER_ASSET"
+    else:
+        asset_type = "FLOW_IMAGE"
+
+    storage_key = str(validated_meta.get("path") or image_url)[:255]
+    file_size = int(validated_meta.get("size_bytes") or 0)
+    mime_type = str(validated_meta.get("mime_type") or "image/jpeg")[:64]
+
+    try:
+        tx_conn.execute(
+            """
+            INSERT INTO assets (
+                id, project_id, shot_id, asset_type, storage_key,
+                sha256_checksum, file_size_bytes, mime_type, duration_seconds, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            """,
+            (
+                str(uuid.uuid4()),
+                project_uuid,
+                shot_uuid,
+                asset_type,
+                storage_key,
+                checksum,
+                file_size,
+                mime_type,
+                now_utc,
+            ),
+        )
+    except Exception:
+        record_flow_metric("asset_persistence_failures", 1)
+        raise
 
 
 def update_job_status(
@@ -1385,61 +2456,150 @@ def update_job_status(
     debug_screenshot_url: str | None = None,
     error_message: str | None = None,
     increment_retry: bool = False,
+    next_retry_at: str | None = None,
+    artifact_checksum: str | None = None,
+    require_validated_artifact: bool = False,
+    defer_cleanup: list[tuple[str | None, str | None, bool]] | None = None,
 ):
     now_utc = datetime.now(timezone.utc).isoformat()
+    local_cleanups: list[tuple[str | None, str | None, bool]] = []
+    cleanup_sink = defer_cleanup if defer_cleanup is not None else local_cleanups
 
-    def _update_tx(tx_conn: sqlite3.Connection) -> None:
+    validated_meta: dict[str, Any] | None = None
+    resolved_checksum = artifact_checksum
+    if status == "completed":
+        if not image_url or not str(image_url).strip():
+            raise ValueError(f"Cannot mark Flow job {job_id} completed without image_url")
+        disk_path = _resolve_image_disk_path(image_url)
+        if disk_path is not None:
+            validated_meta = validate_image_artifact_file(disk_path, expected_checksum=artifact_checksum)
+            resolved_checksum = validated_meta["checksum"]
+        elif require_validated_artifact:
+            raise FileNotFoundError(
+                f"Cannot mark Flow job {job_id} completed without validated artifact on disk ({image_url})"
+            )
+
+    def _update_tx(tx_conn: sqlite3.Connection) -> bool:
         cursor = tx_conn.cursor()
         cursor.execute("SELECT status FROM flow_image_jobs WHERE id = ?", (job_id,))
         curr = cursor.fetchone()
-        if curr and curr["status"] == "cancelled":
+        curr_status = str(curr["status"]) if curr else None
+        if curr_status == "cancelled":
             logger.info(f"Job {job_id} already marked 'cancelled'. Skipping status update to '{status}'.")
-            return
+            return False
+
+        cols = _get_table_columns(tx_conn, "flow_image_jobs")
 
         if status == "completed":
-            tx_conn.execute(
-                """
-                UPDATE flow_image_jobs
-                SET status = ?, output_filename = ?, image_url = ?, completed_at = ?
-                WHERE id = ? AND status != 'cancelled'
-                """,
-                (status, output_filename, image_url, now_utc, job_id),
+            if curr_status is not None and curr_status not in ("processing", "queued"):
+                logger.error(
+                    f"[StateGuard] Rejecting invalid transition '{curr_status}' -> 'completed' for job {job_id}."
+                )
+                return False
+            # Phase 30B (BUG-04): Always clear error_message on completion and require status='processing'.
+            set_clauses = [
+                "status = ?",
+                "output_filename = ?",
+                "image_url = ?",
+                "completed_at = ?",
+            ]
+            params: list[Any] = [status, output_filename, image_url, now_utc]
+            if "error_message" in cols:
+                set_clauses.append("error_message = NULL")
+            if "artifact_checksum" in cols and resolved_checksum:
+                set_clauses.append("artifact_checksum = ?")
+                params.append(resolved_checksum)
+            if "heartbeat_at" in cols:
+                set_clauses.append("heartbeat_at = NULL")
+            if "attempt_deadline_at" in cols:
+                set_clauses.append("attempt_deadline_at = NULL")
+            params.append(job_id)
+            cur = tx_conn.execute(
+                f"UPDATE flow_image_jobs SET {', '.join(set_clauses)} WHERE id = ? AND status IN ('processing', 'queued')",
+                tuple(params),
             )
-            auto_attach_job_result(tx_conn, job_id, image_url)
+            if cur.rowcount == 0:
+                logger.error(f"[StateGuard] Concurrent status change blocked completion for job {job_id}.")
+                return False
+            _persist_job_asset_record(tx_conn, job_id, image_url, validated_meta, now_utc)
+            auto_attach_job_result(tx_conn, job_id, image_url, defer_cleanup=cleanup_sink)
+            return True
         elif status == "failed":
-            tx_conn.execute(
-                """
-                UPDATE flow_image_jobs
-                SET status = ?, error_message = ?, debug_screenshot_url = ?, completed_at = ?
-                WHERE id = ? AND status != 'cancelled'
-                """,
-                (status, error_message, debug_screenshot_url, now_utc, job_id),
+            if curr_status in ("completed", "cancelled"):
+                logger.warning(
+                    f"[StateGuard] Rejecting invalid transition '{curr_status}' -> 'failed' for job {job_id}."
+                )
+                return False
+            set_clauses = [
+                "status = ?",
+                "error_message = ?",
+                "debug_screenshot_url = ?",
+                "completed_at = ?",
+            ]
+            params = [status, error_message, debug_screenshot_url, now_utc]
+            if "heartbeat_at" in cols:
+                set_clauses.append("heartbeat_at = NULL")
+            if "attempt_deadline_at" in cols:
+                set_clauses.append("attempt_deadline_at = NULL")
+            params.append(job_id)
+            cur = tx_conn.execute(
+                f"UPDATE flow_image_jobs SET {', '.join(set_clauses)} WHERE id = ? AND status NOT IN ('completed', 'cancelled')",
+                tuple(params),
             )
+            return cur.rowcount > 0
         elif status == "processing":
-            tx_conn.execute(
-                """
-                UPDATE flow_image_jobs
-                SET status = ?, assigned_account_id = ?, started_at = ?
-                WHERE id = ? AND status != 'cancelled'
-                """,
-                (status, assigned_account_id, now_utc, job_id),
+            if curr_status in ("completed", "cancelled", "failed"):
+                logger.warning(
+                    f"[StateGuard] Rejecting invalid transition '{curr_status}' -> 'processing' for job {job_id}."
+                )
+                return False
+            set_clauses = ["status = ?", "assigned_account_id = ?", "started_at = ?"]
+            params = [status, assigned_account_id, now_utc]
+            if "heartbeat_at" in cols:
+                set_clauses.append("heartbeat_at = ?")
+                params.append(now_utc)
+            params.append(job_id)
+            cur = tx_conn.execute(
+                f"UPDATE flow_image_jobs SET {', '.join(set_clauses)} WHERE id = ? AND status IN ('queued', 'processing')",
+                tuple(params),
             )
+            return cur.rowcount > 0
         elif status == "queued" and increment_retry:
-            tx_conn.execute(
-                """
-                UPDATE flow_image_jobs
-                SET status = 'queued',
-                    assigned_account_id = NULL,
-                    started_at = NULL,
-                    retry_count = retry_count + 1,
-                    error_message = ?,
-                    debug_screenshot_url = ?
-                WHERE id = ? AND status != 'cancelled'
-                """,
-                (error_message, debug_screenshot_url, job_id),
+            if curr_status in ("completed", "cancelled", "failed"):
+                logger.warning(
+                    f"[StateGuard] Rejecting invalid retry requeue '{curr_status}' -> 'queued' for job {job_id}."
+                )
+                return False
+            set_clauses = [
+                "status = 'queued'",
+                "assigned_account_id = NULL",
+                "started_at = NULL",
+                "retry_count = retry_count + 1",
+                "error_message = ?",
+                "debug_screenshot_url = ?",
+            ]
+            params = [error_message, debug_screenshot_url]
+            if "next_retry_at" in cols:
+                set_clauses.append("next_retry_at = ?")
+                params.append(next_retry_at)
+            if "deadline_at" in cols:
+                set_clauses.append("deadline_at = NULL")
+            if "attempt_deadline_at" in cols:
+                set_clauses.append("attempt_deadline_at = NULL")
+            if "heartbeat_at" in cols:
+                set_clauses.append("heartbeat_at = NULL")
+            params.append(job_id)
+            cur = tx_conn.execute(
+                f"UPDATE flow_image_jobs SET {', '.join(set_clauses)} WHERE id = ? AND status IN ('processing', 'queued')",
+                tuple(params),
             )
+            return cur.rowcount > 0
+        return False
 
-    run_sqlite_immediate_tx(conn, _update_tx)
+    updated = bool(run_sqlite_immediate_tx(conn, _update_tx))
+    if defer_cleanup is None and local_cleanups and not conn.in_transaction:
+        _run_deferred_media_cleanups(conn, local_cleanups)
+    return updated
 
 
 def record_account_success(conn: sqlite3.Connection, account_id: int):
@@ -1480,6 +2640,8 @@ def record_account_failure(
             fails = 1
 
         if fails >= 3:
+            # P0 Fix: Jika gagal 3x, pindahkan ke status cooldown atau need_relogin. 
+            # Jangan reset ke 'active' agar tidak berputar di pool.
             cooldown_until = (datetime.now(timezone.utc) + timedelta(minutes=cooldown_minutes)).isoformat()
             cursor.execute(
                 """
@@ -1489,9 +2651,11 @@ def record_account_failure(
                 """,
                 (cooldown_until, fails, error_msg, now_utc, now_utc, account_id),
             )
-            logger.warning(f"Akun #{account_id} mengalami {fails} kegagalan berturut-turut. Cooldown {cooldown_minutes}m.")
+            logger.warning(f"Akun #{account_id} gagal 3x berturut-turut. Status: 'cooldown'.")
         else:
-            # Explicitly reset status back to 'active' and advance last_used_at so failed account moves to back of LRU
+            # P0 Fix: Jika gagal < 3x, kembalikan akun ke 'active' dengan hitungan kegagalan increment
+            # sehingga akun kembali ke pool aktif (LRU) dan masih bisa dipilih untuk job lain.
+            # Hanya gagal >= 3x yang dipenalkan ke cooldown. Ini mencegah akun macet permanen di 'busy'.
             cursor.execute(
                 """
                 UPDATE flow_accounts
@@ -1500,7 +2664,7 @@ def record_account_failure(
                 """,
                 (fails, error_msg, now_utc, now_utc, account_id),
             )
-            logger.info(f"Akun #{account_id} kegagalan {fails}/3 dicatat. Status di-reset ke 'active' (LRU updated).")
+            logger.info(f"Akun #{account_id} gagal ke-{fails}. Status dikembalikan ke 'active' (retry tersisa).")
 
     run_sqlite_immediate_tx(conn, _fail_acc_tx)
 
@@ -1514,11 +2678,36 @@ def handle_job_failure_and_failover(
     is_permission_error: bool = False,
     is_proxy_offline: bool = False,
     is_rate_limit: bool = False,
+    is_prompt_rejected: bool = False,
+    is_cancelled: bool = False,
+    is_deadline_exceeded: bool = False,
     debug_screenshot_url: str | None = None,
     cooldown_minutes: int = 15,
+    now: datetime | None = None,
 ) -> str:
-    """Update account state and either requeue job for another active Flow account or mark final failed."""
+    """Update account state and either requeue job with backoff or mark terminal failed/cancelled."""
+    effective_now = now or datetime.now(timezone.utc)
+    now_iso = effective_now.isoformat()
+
     def _failover_tx(tx_conn: sqlite3.Connection) -> str:
+        cursor = tx_conn.cursor()
+        cursor.execute(
+            "SELECT status, retry_count, max_retries, preferred_account_id FROM flow_image_jobs WHERE id = ?",
+            (job_id,),
+        )
+        job_row = cursor.fetchone()
+        if is_cancelled or not job_row or job_row["status"] == "cancelled":
+            # Client-initiated cancellation must NEVER penalize or strike the account.
+            tx_conn.execute(
+                "UPDATE flow_accounts SET status = 'active', updated_at = ? WHERE id = ? AND status = 'busy'",
+                (now_iso, account_id),
+            )
+            clear_failed_accounts_for_job(job_id)
+            advance_render_batch_on_job_terminal(tx_conn, job_id, "cancelled", "Job cancelled")
+            record_flow_metric("jobs_running", -1)
+            logger.info(f"[ClientCancelled] Job {job_id} dibatalkan; Akun #{account_id} dibebaskan tanpa penalti.")
+            return "cancelled"
+
         if is_proxy_offline or "SOCKS5_PROXY_OFFLINE" in error_msg:
             mark_account_status(tx_conn, account_id, "active")
             update_job_status(tx_conn, job_id, "failed", error_message="SOCKS5_PROXY_OFFLINE")
@@ -1526,10 +2715,43 @@ def handle_job_failure_and_failover(
             advance_render_batch_on_job_terminal(tx_conn, job_id, "failed", "SOCKS5_PROXY_OFFLINE")
             return "failed"
 
+        if is_deadline_exceeded or "JOB_DEADLINE_EXCEEDED" in error_msg:
+            mark_account_status(tx_conn, account_id, "active")
+            final_err = error_msg if "JOB_DEADLINE_EXCEEDED" in error_msg else f"[JOB_DEADLINE_EXCEEDED] {error_msg}"
+            update_job_status(
+                tx_conn,
+                job_id,
+                "failed",
+                error_message=final_err,
+                debug_screenshot_url=debug_screenshot_url,
+            )
+            clear_failed_accounts_for_job(job_id)
+            advance_render_batch_on_job_terminal(tx_conn, job_id, "failed", final_err)
+            return "failed"
+
+        if is_prompt_rejected or "PROMPT_REJECTED" in error_msg or classify_deterministic_rejection(error_msg) or is_deterministic_snapshot_error(error_msg):
+            # Prompt-deterministic rejection: zero failover and zero account penalty.
+            mark_account_status(tx_conn, account_id, "active")
+            final_err = error_msg if "PROMPT_REJECTED" in error_msg else f"[PROMPT_REJECTED] {error_msg}"
+            update_job_status(
+                tx_conn,
+                job_id,
+                "failed",
+                error_message=final_err,
+                debug_screenshot_url=debug_screenshot_url,
+            )
+            clear_failed_accounts_for_job(job_id)
+            advance_render_batch_on_job_terminal(tx_conn, job_id, "failed", final_err)
+            logger.warning(
+                f"[PromptRejected] Job {job_id} -> failed tanpa failover (PROMPT_REJECTED); Akun #{account_id} tidak dipenalti."
+            )
+            return "failed"
+
         if is_permission_error:
             mark_account_status(tx_conn, account_id, "need_relogin", last_error=error_msg)
             logger.warning(f"[AuthExpired] Akun #{account_id} butuh relogin -> status diubah ke 'need_relogin'.")
         elif is_rate_limit:
+            record_flow_metric("account_cooldowns", 1)
             mark_account_status(
                 tx_conn,
                 account_id,
@@ -1546,19 +2768,29 @@ def handle_job_failure_and_failover(
         tried_accounts = record_failed_account_for_job(job_id, account_id, conn=tx_conn)
         failed_set = set(tried_accounts)
 
-        cursor = tx_conn.cursor()
-        cursor.execute(
-            "SELECT status, retry_count, max_retries, preferred_account_id FROM flow_image_jobs WHERE id = ?",
-            (job_id,),
-        )
-        job_row = cursor.fetchone()
-        if not job_row or job_row["status"] == "cancelled":
-            clear_failed_accounts_for_job(job_id)
-            advance_render_batch_on_job_terminal(tx_conn, job_id, "cancelled", "Job cancelled")
-            return "cancelled"
-
         current_retry = int(job_row["retry_count"] or 0)
+        max_retries = int(job_row["max_retries"] or 0)
         pref_id = job_row["preferred_account_id"]
+
+        if current_retry >= max_retries:
+            final_err = (
+                f"[RETRY_BUDGET_EXHAUSTED] Job {job_id} gagal permanen setelah {current_retry} retry "
+                f"(max_retries={max_retries}): {error_msg}"
+            )
+            update_job_status(
+                tx_conn,
+                job_id,
+                "failed",
+                error_message=final_err,
+                debug_screenshot_url=debug_screenshot_url,
+            )
+            clear_failed_accounts_for_job(job_id)
+            advance_render_batch_on_job_terminal(tx_conn, job_id, "failed", final_err)
+            logger.error(
+                f"[RetryBudgetExhausted] Job {job_id} -> failed "
+                f"(RETRY_BUDGET_EXHAUSTED; retry={current_retry}/{max_retries})."
+            )
+            return "failed"
 
         cursor.execute("SELECT id FROM flow_accounts WHERE status = 'active' ORDER BY id ASC")
         remaining_active_ids = [
@@ -1567,6 +2799,8 @@ def handle_job_failure_and_failover(
         ]
 
         if remaining_active_ids:
+            backoff_s = compute_retry_backoff_seconds(current_retry)
+            next_retry_iso = (effective_now + timedelta(seconds=backoff_s)).isoformat()
             update_job_status(
                 tx_conn,
                 job_id,
@@ -1574,10 +2808,16 @@ def handle_job_failure_and_failover(
                 debug_screenshot_url=debug_screenshot_url,
                 error_message=error_msg,
                 increment_retry=True,
+                next_retry_at=next_retry_iso,
             )
+            record_flow_metric("retry_attempts", 1)
+            record_flow_metric("account_failovers", 1)
+            record_flow_metric("jobs_running", -1)
+            if any(tok in error_msg.lower() for tok in ("timeout", "deadline", "90 detik")):
+                record_flow_metric("jobs_timed_out", 1)
             logger.warning(
                 f"[Failover] Job {job_id} gagal di Akun #{account_id} ({error_msg}) -> "
-                f"requeued ke antrean untuk akun Google Flow berikutnya "
+                f"requeued ke antrean dengan backoff {backoff_s:.2f}s "
                 f"(retry {current_retry + 1}; remaining_active={remaining_active_ids}; tried={tried_accounts})"
             )
             return "requeued"
@@ -1596,7 +2836,13 @@ def handle_job_failure_and_failover(
         logger.error(f"[FailoverExhausted] Job {job_id} gagal permanen setelah mencoba [{tried_str}]: {error_msg}")
         return "failed"
 
-    return run_sqlite_immediate_tx(conn, _failover_tx)
+    outcome = run_sqlite_immediate_tx(conn, _failover_tx)
+    if outcome == "failed":
+        record_flow_metric("jobs_failed", 1)
+        record_flow_metric("jobs_running", -1)
+        if any(tok in error_msg.lower() for tok in ("timeout", "deadline", "90 detik")):
+            record_flow_metric("jobs_timed_out", 1)
+    return outcome
 
 
 def _compute_batch_rollups_sqlite(conn: sqlite3.Connection, batch_id: str) -> dict[str, int]:
@@ -1755,13 +3001,19 @@ def refresh_live_reference_paths(conn: sqlite3.Connection, job: sqlite3.Row, *, 
             "SELECT * FROM shots WHERE scene_id = ? ORDER BY shot_number ASC, created_at ASC LIMIT 1", (scene_id,)
         ).fetchone() if _table_exists(conn, "shots") else None
         ignore_prev = bool(job["ignore_existing_preview"]) if "ignore_existing_preview" in keys else True
+        diag: dict[str, Any] = {}
         refs = resolve_batch_target_reference_paths_sync(
             conn, scene_row=scene_row, shot_row=shot_row, primary_shot_row=primary_shot_row,
             ignore_existing_preview=ignore_prev,
             is_primary_or_first_shot=shot_row is None or shot_id == str(primary_shot_row["id"]) if primary_shot_row else True,
+            out_diagnostics=diag,
         )
+        if diag.get("ambiguous_characters"):
+            logger.warning(f"[{job_id}] Ambiguous character match in live anchor refresh: {diag['ambiguous_characters']}")
+        if diag.get("stale_refs"):
+            logger.warning(f"[{job_id}] Stale refs skipped in live anchor refresh: {diag['stale_refs']}")
         if job_id:
-            details = [{"ref": p} for p in refs]
+            details = list(diag.get("reference_diagnostics") or [{"ref": p} for p in refs])
             _persist_anchor_status(conn, job_id, details)
         return refs
 
@@ -1795,31 +3047,124 @@ def refresh_live_reference_paths(conn: sqlite3.Connection, job: sqlite3.Row, *, 
                 details.append({"anchor": label, "ref": local})
         if job_id:
             _persist_anchor_status(conn, job_id, details)
-        return refs[:4]
+        return refs
 
     if scene_id or character_id:
         raise RuntimeError("anchor source table unavailable")
     return []
 
 
-def _persist_anchor_refresh_error(conn: sqlite3.Connection, job_id: str, exc: Exception) -> None:
-    """Persist visible degraded anchor state in the JSON status field when available."""
+def _should_preserve_immutable_anchor_status(conn: sqlite3.Connection, job_id: str, new_status: str) -> bool:
+    """Return True if writing new_status to anchor_status_json would mutate an immutable snapshot.
+
+    CB-BUG-01 fix: when prompt_snapshot exists, anchor_status_json is part of the
+    immutable compiled envelope (compiler writes the status string there) and must
+    NEVER be overwritten by worker runtime/refresh telemetry. Runtime upload
+    telemetry belongs exclusively in runtime_anchor_status_json. Legacy jobs
+    without a snapshot keep the previous behaviour (allow the write).
+    """
     cols = _get_table_columns(conn, "flow_image_jobs")
-    if "anchor_status_json" not in cols:
-        return
+    if "prompt_snapshot" not in cols:
+        return False
+    row = conn.execute(
+        "SELECT prompt_snapshot FROM flow_image_jobs WHERE id = ?",
+        (job_id,),
+    ).fetchone()
+    if not row:
+        return False
+    raw_snap = row["prompt_snapshot"] if isinstance(row, sqlite3.Row) else row[0]
+    if not raw_snap:
+        return False
+    try:
+        snap = json.loads(raw_snap) if isinstance(raw_snap, str) else raw_snap
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return True
+    if not isinstance(snap, dict):
+        return True
+    # Snapshot present (valid dict) => anchor_status_json is immutable. This covers
+    # both the compiler's status-string form ('"present"') and the object form.
+    return True
+
+
+def _persist_anchor_refresh_error(conn: sqlite3.Connection, job_id: str, exc: Exception) -> None:
+    """Persist visible degraded anchor state without mutating an immutable snapshot envelope."""
+    cols = _get_table_columns(conn, "flow_image_jobs")
     payload = json.dumps({"status": "anchor_degraded", "reasons": [f"refresh_error: {type(exc).__name__}: {exc}"]})
-    conn.execute("UPDATE flow_image_jobs SET anchor_status_json = ? WHERE id = ?", (payload, job_id))
+    if "runtime_anchor_status_json" in cols:
+        conn.execute("UPDATE flow_image_jobs SET runtime_anchor_status_json = ? WHERE id = ?", (payload, job_id))
+    if "anchor_status_json" in cols and not _should_preserve_immutable_anchor_status(conn, job_id, "anchor_degraded"):
+        conn.execute("UPDATE flow_image_jobs SET anchor_status_json = ? WHERE id = ?", (payload, job_id))
 
 
-def _persist_anchor_status(conn: sqlite3.Connection, job_id: str, references: list[dict[str, str]]) -> dict[str, Any]:
-    """Store ordered per-reference degradation/optimization details."""
-    status = {
-        "status": "anchor_degraded" if any(r.get("reason") for r in references) else "present",
+def _compute_anchor_telemetry(
+    references: list[dict[str, Any]],
+    *,
+    batches: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build (snapshot_compatible_status, rich_runtime_telemetry) from per-reference entries."""
+    expected_count = len(references)
+    uploaded_count = sum(1 for r in references if r.get("uploaded") is True or r.get("status") == "uploaded")
+    failed_count = sum(1 for r in references if r.get("status") == "failed")
+    skipped_count = sum(1 for r in references if r.get("status") == "skipped")
+    pending_count = sum(1 for r in references if r.get("status") == "pending")
+    has_degradation = any(
+        r.get("reason") or r.get("status") in ("failed", "skipped")
+        for r in references
+    )
+    overall_status = "anchor_degraded" if has_degradation else "present"
+    if expected_count == 0:
+        upload_status = "skipped"
+    elif pending_count > 0 and uploaded_count == 0 and failed_count == 0:
+        upload_status = "pending"
+    elif uploaded_count == expected_count and failed_count == 0 and skipped_count == 0:
+        upload_status = "all_uploaded"
+    elif uploaded_count > 0:
+        upload_status = "partial_upload"
+    elif failed_count > 0:
+        upload_status = "upload_failed"
+    else:
+        upload_status = "skipped"
+    snapshot_payload = {
+        "status": overall_status,
         "references": references,
     }
-    if "anchor_status_json" in _get_table_columns(conn, "flow_image_jobs"):
-        conn.execute("UPDATE flow_image_jobs SET anchor_status_json = ? WHERE id = ?", (json.dumps(status), job_id))
-    return status
+    runtime_payload = {
+        "status": overall_status,
+        "upload_status": upload_status,
+        "expected_count": expected_count,
+        "valid_count": expected_count - skipped_count,
+        "uploaded_count": uploaded_count,
+        "failed_count": failed_count,
+        "skipped_count": skipped_count,
+        "pending_count": pending_count,
+        "batches": list(batches) if batches is not None else [],
+        "references": references,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    return snapshot_payload, runtime_payload
+
+
+def _persist_anchor_status(
+    conn: sqlite3.Connection,
+    job_id: str,
+    references: list[dict[str, Any]],
+    *,
+    batches: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Store ordered per-reference telemetry in runtime_anchor_status_json without mutating immutable snapshots."""
+    snapshot_status, runtime_status = _compute_anchor_telemetry(references, batches=batches)
+    cols = _get_table_columns(conn, "flow_image_jobs")
+    if "runtime_anchor_status_json" in cols:
+        conn.execute(
+            "UPDATE flow_image_jobs SET runtime_anchor_status_json = ? WHERE id = ?",
+            (json.dumps(runtime_status), job_id),
+        )
+    if "anchor_status_json" in cols and not _should_preserve_immutable_anchor_status(conn, job_id, snapshot_status["status"]):
+        conn.execute(
+            "UPDATE flow_image_jobs SET anchor_status_json = ? WHERE id = ?",
+            (json.dumps(snapshot_status), job_id),
+        )
+    return snapshot_status
 
 
 def _persist_refreshed_reference_paths(conn: sqlite3.Connection, job_id: str, refs: list[str] | None) -> None:
@@ -2498,15 +3843,47 @@ def find_matching_locator(page: Page, selectors: list[str], timeout_ms: int = 30
         page.wait_for_timeout(150)
 
 
-def _is_perceptual_clone_of_refs(raw_bytes: bytes, candidate_paths: list[str]) -> bool:
-    """Detect exact OR re-encoded/resized clones of uploaded anchor images."""
-    if not raw_bytes or not candidate_paths:
+def _is_perceptual_clone_of_refs(
+    raw_bytes: bytes,
+    candidate_paths: list[str],
+    *,
+    candidate_src: str | None = None,
+    pre_submit_srcs: set[str] | None = None,
+    known_output_hashes: set[str] | None = None,
+) -> bool:
+    """Detect exact clones of references/outputs, and perceptual clones of pre-submit URLs.
+
+    Phase 30D (BUG-03):
+    - Exact byte match against any reference image is always rejected.
+    - Exact SHA-256 match against known_output_hashes is always rejected (duplicate output).
+    - Perceptual similarity (mean_diff < 4.5) against a reference only rejects when the
+      candidate URL was already present before submit (or no URL context was supplied),
+      never rejecting a genuinely new post-submit generation URL solely for visual similarity.
+    """
+    if not raw_bytes:
         return False
-    try:
-        with Image.open(io.BytesIO(raw_bytes)) as cand_im:
-            cand_thumb = cand_im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
-    except Exception:
+
+    if known_output_hashes:
+        cand_hash = hashlib.sha256(raw_bytes).hexdigest()
+        if cand_hash in known_output_hashes:
+            return True
+
+    if not candidate_paths:
         return False
+
+    is_new_post_submit_url = (
+        pre_submit_srcs is not None
+        and bool(candidate_src)
+        and candidate_src not in pre_submit_srcs
+    )
+
+    cand_thumb = None
+    if not is_new_post_submit_url:
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as cand_im:
+                cand_thumb = cand_im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+        except Exception:
+            return False
 
     for rp in candidate_paths:
         if not rp or not os.path.exists(rp) or os.path.getsize(rp) <= 1024:
@@ -2516,6 +3893,8 @@ def _is_perceptual_clone_of_refs(raw_bytes: bytes, candidate_paths: list[str]) -
                 ref_bytes = rf.read()
             if raw_bytes == ref_bytes:
                 return True
+            if is_new_post_submit_url or cand_thumb is None:
+                continue
             with Image.open(io.BytesIO(ref_bytes)) as ref_im:
                 ref_thumb = ref_im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
             diff = ImageChops.difference(cand_thumb, ref_thumb)
@@ -3017,7 +4396,12 @@ def _execution_prompt_from_job(job: Any) -> str:
     if "prompt_snapshot" not in keys or not job["prompt_snapshot"]:
         return prompt
     raw_snapshot = job["prompt_snapshot"]
-    snapshot = json.loads(raw_snapshot) if isinstance(raw_snapshot, str) else raw_snapshot
+    if not isinstance(prompt, str):
+        raise ValueError("Stored prompt differs from snapshot final_prompt")
+    try:
+        snapshot = json.loads(raw_snapshot) if isinstance(raw_snapshot, str) else raw_snapshot
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise ValueError(f"Prompt snapshot is invalid JSON: {exc}") from exc
     if not isinstance(snapshot, dict):
         raise ValueError("Prompt snapshot must be an object")
 
@@ -3056,10 +4440,10 @@ def _execution_prompt_from_job(job: Any) -> str:
                 row_value = job[row_key]
                 if row_value is None:
                     continue
-                if isinstance(row_value, str) and row_value[:1] in ("{", "["):
+                if isinstance(row_value, str):
                     try:
                         row_value = json.loads(row_value)
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, ValueError):
                         pass
                 expected_value = snapshot.get(snapshot_key)
                 if snapshot_key == "anchor_status" and isinstance(row_value, dict):
@@ -3076,6 +4460,71 @@ def _execution_prompt_from_job(job: Any) -> str:
     _check("anchor_status", "anchor_status_json", "prompt_anchor_status")
     _check("compiler_version", "compiler_version", "prompt_compiler_version")
     return prompt
+
+
+def compute_dom_attachment_verification(
+    before_state: dict[str, Any],
+    after_state: dict[str, Any],
+    expected_count: int,
+    *,
+    expected_filenames: list[str] | None = None,
+) -> dict[str, Any]:
+    """Phase 30C (BUG-02): Verify prompt-bar chip attachment strictly from chip DOM state.
+
+    Separates Library upload (img_delta in all_imgs) from prompt-bar chip attachment
+    (chip_count / chip_srcs). Never treats library-only image increases as attached chips,
+    and deduplicates chip_srcs so duplicate chips are not over-counted.
+    """
+    before_chips = int(before_state.get("chip_count") or 0)
+    after_chips = int(after_state.get("chip_count") or 0)
+    raw_chip_delta = max(0, after_chips - before_chips)
+
+    before_srcs = set(before_state.get("chip_srcs") or [])
+    after_srcs_list = [str(s) for s in (after_state.get("chip_srcs") or []) if s]
+    new_unique_srcs = set(after_srcs_list) - before_srcs
+
+    if after_srcs_list:
+        effective_chip_delta = min(raw_chip_delta, len(new_unique_srcs))
+        duplicate_detected = (raw_chip_delta > len(new_unique_srcs)) or (
+            len(after_srcs_list) > len(set(after_srcs_list))
+        )
+    else:
+        effective_chip_delta = raw_chip_delta
+        duplicate_detected = False
+
+    before_imgs = set(before_state.get("all_imgs") or [])
+    after_imgs = set(after_state.get("all_imgs") or [])
+    img_delta = len(after_imgs - before_imgs)
+
+    missing_filenames: list[str] = []
+    chip_labels = [
+        str(lbl).lower()
+        for lbl in (after_state.get("chip_labels") or [])
+        if lbl and (
+            "." in str(lbl)
+            or "_" in str(lbl)
+            or any(os.path.splitext(str(fn).lower())[0] in str(lbl).lower() for fn in (expected_filenames or []) if fn)
+        )
+    ]
+    if expected_filenames and chip_labels:
+        for fn in expected_filenames:
+            fn_low = str(fn).lower()
+            stem_low = os.path.splitext(fn_low)[0]
+            if not any(fn_low in lbl or (stem_low and stem_low in lbl) for lbl in chip_labels):
+                missing_filenames.append(str(fn))
+
+    accepted = min(max(0, int(expected_count)), effective_chip_delta)
+    return {
+        "accepted": accepted,
+        "chip_delta": effective_chip_delta,
+        "raw_chip_delta": raw_chip_delta,
+        "img_delta": img_delta,
+        "library_uploaded": img_delta > 0,
+        "prompt_attached": accepted > 0,
+        "fully_attached": expected_count > 0 and accepted >= expected_count and not missing_filenames,
+        "duplicate_detected": duplicate_detected,
+        "missing_filenames": missing_filenames,
+    }
 
 
 def execute_flow_generation(
@@ -3096,6 +4545,8 @@ def execute_flow_generation(
 
     job_id = str(job["id"])
     prompt = _execution_prompt_from_job(job)
+    if not prompt or not " ".join(prompt.split()):
+        raise DeterministicRejectionError("PROMPT_REJECTED: Prompt kosong tidak dapat dikirim ke Google Flow.")
     aspect_ratio = job["aspect_ratio"] or "16:9"
     ref_paths = (
         live_ref_paths
@@ -3147,6 +4598,7 @@ def execute_flow_generation(
             "ERR_SOCKS_CONNECTION_FAILED",
             "ERR_TUNNEL_CONNECTION_FAILED",
             "ERR_CONNECTION_RESET",
+            "ERR_CONNECTION_REFUSED",
             "ERR_NAME_NOT_RESOLVED",
         ]):
             raise ProxyOfflineError(f"SOCKS5_PROXY_OFFLINE: {ne}")
@@ -3176,10 +4628,24 @@ def execute_flow_generation(
         if rl_msg.lower() in body_text.lower():
             raise RateLimitError(f"Rate limit terdeteksi pada Akun #{account['id']}: {rl_msg}")
 
-    # Buka Project Canvas jika belum
+    # Buka Project Canvas jika belum (Home Page -> tab Project/Projects -> New project)
     if "/project/" not in page.url:
         dismiss_onboarding_dialogs(page)
-        new_proj_loc = find_matching_locator(page, selectors.get("new_project_button", []), timeout_ms=5000)
+        new_proj_loc = find_matching_locator(page, selectors.get("new_project_button", []), timeout_ms=3000)
+        if new_proj_loc is None:
+            proj_tab = find_matching_locator(page, selectors.get("projects_tab_button", [
+                "button[role='tab']:has-text('Projects')",
+                "button[role='tab']:has-text('Project')",
+                "button:has-text('Projects')",
+                "button:has-text('Project')",
+            ]), timeout_ms=3000)
+            if proj_tab is not None:
+                try:
+                    proj_tab.click(timeout=5000, force=True)
+                    page.wait_for_timeout(1500)
+                except Exception as e:
+                    logger.info(f"Tombol Projects tab click notice: {e}")
+            new_proj_loc = find_matching_locator(page, selectors.get("new_project_button", []), timeout_ms=4000)
         if new_proj_loc:
             try:
                 new_proj_loc.click(timeout=8000, force=True)
@@ -3301,131 +4767,871 @@ def execute_flow_generation(
         pass
 
     # 6. Upload Reference Images (Optimized JPEG 1024px quality 93)
+    # Supports both direct native multi-file chooser (current flow.google.com UI where
+    # button[aria-label='Upload'] opens chooser directly and disables after provider cap)
+    # and legacy menu-based Flow UI ("Upload media" -> "Add to prompt").
+    # Never silently truncates or claims uploaded=True before DOM verification.
     t_upload_start = time.perf_counter()
     valid_paths: list[str] = []
     optimized_paths: list[str] = []
     if ref_paths:
-        valid_paths = [
-            p for p in ref_paths
-            if os.path.exists(p) and os.path.getsize(p) > 2048 and "mock_" not in os.path.basename(p)
-        ][:4]
-        # Keep exact reference ordering and expose upload filtering/optimization names.
-        anchor_details = []
+        try:
+            upload_batch_size = max(1, int(os.environ.get("FLOW_UPLOAD_BATCH_SIZE", "4")))
+        except ValueError:
+            upload_batch_size = 4
+
+        anchor_details: list[dict[str, Any]] = []
+        valid_entries: list[tuple[int, str, str]] = []  # (anchor_details idx, src_path, opt_path)
         for path in ref_paths:
-            item = {"ref": str(path)}
+            item: dict[str, Any] = {"ref": str(path), "uploaded": False}
             if not os.path.isfile(path):
+                item["status"] = "skipped"
                 item["reason"] = "missing"
             elif os.path.getsize(path) < 2048:
+                item["status"] = "skipped"
                 item["reason"] = "size_filtered"
             elif "mock_" in os.path.basename(path):
+                item["status"] = "skipped"
                 item["reason"] = "size_filtered"
             else:
                 try:
-                    optimized = get_optimized_anchor_path(path)
-                    item["optimized"] = os.path.basename(optimized)
-                except Exception as exc:
-                    item["reason"] = f"optimization_error: {type(exc).__name__}"
+                    with Image.open(path) as _chk_img:
+                        _chk_img.verify()
+                except Exception:
+                    item["status"] = "skipped"
+                    item["reason"] = "corrupt"
+                else:
+                    try:
+                        optimized = get_optimized_anchor_path(path)
+                        item["optimized"] = os.path.basename(optimized)
+                        item["status"] = "pending"
+                        valid_entries.append((len(anchor_details), str(path), str(optimized)))
+                        valid_paths.append(str(path))
+                        optimized_paths.append(str(optimized))
+                    except Exception as exc:
+                        item["status"] = "skipped"
+                        item["reason"] = f"optimization_error: {type(exc).__name__}"
             anchor_details.append(item)
 
-        if len(valid_paths) != len(ref_paths):
+        skipped_items = [it for it in anchor_details if it.get("status") == "skipped"]
+        if skipped_items:
             logger.warning(
-                f"[{card_label}] Beberapa anchor tidak valid/ditemukan: expected={len(ref_paths)}, valid={len(valid_paths)} ({ref_paths})"
+                f"[{card_label}] Anchor validation skipped {len(skipped_items)}/{len(ref_paths)} "
+                f"(valid={len(valid_entries)}): "
+                f"{[(os.path.basename(it['ref']), it.get('reason')) for it in skipped_items]}"
             )
 
-        if valid_paths:
-            # Optimasi anchor image ke JPEG 1024px quality 93 (reduksi ~88% ukuran transfer)
-            optimized_paths = [get_optimized_anchor_path(p) for p in valid_paths]
-            optimized_by_source = {str(src): os.path.basename(dst) for src, dst in zip(valid_paths, optimized_paths)}
-            anchor_details = [
-                {"ref": item["ref"], **({"reason": item["reason"]} if item.get("reason") else {}),
-                 **({"optimized": optimized_by_source[item["ref"]]} if item["ref"] in optimized_by_source else {})}
-                for item in anchor_details
-            ]
+        batches_telemetry: list[dict[str, Any]] = []
+
+        def _read_upload_dom_state() -> dict[str, Any]:
+            try:
+                raw = page.evaluate("""() => {
+                    const excludeSel = '.cdk-overlay-pane, flow-image-tile, flow-tile-container, flow-grid-tile-container, [role="option"], [role="listbox"], .output-container, [data-testid*="generated-image"], .agent-panel, .library-container';
+                    const promptRoots = Array.from(
+                        document.querySelectorAll('flow-prompt-box, [data-testid*="prompt"], .prompt-box')
+                    ).filter(r => {
+                        const cs = getComputedStyle(r);
+                        const rect = r.getBoundingClientRect();
+                        return cs.display !== 'none' && cs.visibility !== 'hidden' && rect.width > 0 && rect.height > 0;
+                    });
+                    const scopeRoots = promptRoots.length > 0 ? promptRoots : [document];
+                    const chipEls = [];
+                    for (const root of scopeRoots) {
+                        chipEls.push(...Array.from(
+                            root.querySelectorAll(
+                                'img.chip-image, .media-chip img, .reference-chip img, .attachment-chip img, [data-testid*="chip"] img, img[class*="chip"]'
+                            )
+                        ));
+                    }
+                    const filteredChipEls = chipEls.filter(i => !i.closest(excludeSel));
+                    const seenEls = new Set();
+                    const chipImgs = [];
+                    const chipLabels = [];
+                    for (const el of filteredChipEls) {
+                        if (seenEls.has(el)) continue;
+                        seenEls.add(el);
+                        const src = el.currentSrc || el.src || '';
+                        if (src) chipImgs.push(src);
+                        const chipContainer = el.closest('.media-chip, .reference-chip, .attachment-chip, [data-testid*="chip"]');
+                        const lbl = (
+                            el.getAttribute('alt')
+                            || el.getAttribute('title')
+                            || el.getAttribute('data-filename')
+                            || (chipContainer ? (chipContainer.getAttribute('aria-label') || chipContainer.innerText || '') : '')
+                        ).trim();
+                        if (lbl) chipLabels.push(lbl);
+                    }
+                    const allImgs = Array.from(document.querySelectorAll('img'))
+                        .map(i => i.currentSrc || i.src || '')
+                        .filter(Boolean);
+                    const btn = document.querySelector("button[aria-label='Upload']");
+                    return {
+                        chip_count: chipImgs.length,
+                        chip_srcs: chipImgs,
+                        chip_labels: chipLabels,
+                        all_imgs: allImgs,
+                        upload_disabled: btn ? Boolean(btn.disabled || btn.getAttribute('aria-disabled') === 'true') : false,
+                    };
+                }""")
+                if isinstance(raw, dict):
+                    return {
+                        "chip_count": int(raw.get("chip_count") or 0),
+                        "chip_srcs": list(raw.get("chip_srcs") or []),
+                        "chip_labels": list(raw.get("chip_labels") or []),
+                        "all_imgs": set(raw.get("all_imgs") or []),
+                        "upload_disabled": bool(raw.get("upload_disabled")),
+                    }
+                if isinstance(raw, list):
+                    return {"chip_count": 0, "chip_srcs": [], "chip_labels": [], "all_imgs": set(raw), "upload_disabled": False}
+            except Exception:
+                pass
+            return {"chip_count": 0, "chip_srcs": [], "chip_labels": [], "all_imgs": set(), "upload_disabled": False}
+
+        def _flush_runtime_anchor_telemetry() -> None:
             try:
                 status_conn = get_db_connection()
                 try:
-                    _persist_anchor_status(status_conn, job_id, anchor_details)
+                    _persist_anchor_status(status_conn, job_id, anchor_details, batches=batches_telemetry)
                     status_conn.commit()
                 finally:
                     status_conn.close()
             except Exception as exc:
-                logger.warning(f"[{job_id}] Could not persist anchor details: {exc}")
-            anchor_summary = [
-                f"Image {idx + 1}={os.path.basename(orig)}->{os.path.basename(opt)}({os.path.getsize(opt) // 1024}KB)"
-                for idx, (orig, opt) in enumerate(zip(valid_paths, optimized_paths))
-            ]
+                logger.warning(f"[{job_id}] Could not persist runtime anchor telemetry: {exc}")
+
+        # Persist initial pending/skipped status (never claim uploaded=True before upload completes).
+        _flush_runtime_anchor_telemetry()
+
+        if valid_entries:
+            _panel_threshold_plan = int(os.environ.get("FLOW_PANEL_FROM_REF", "4"))
+            if len(valid_entries) > _panel_threshold_plan:
+                # Strategi B physical plan: first direct batch capped at threshold,
+                # then one panel batch per remaining reference.
+                total_batches = 1 + (len(valid_entries) - _panel_threshold_plan)
+            else:
+                total_batches = (len(valid_entries) + upload_batch_size - 1) // upload_batch_size
             logger.info(
-                f"[{card_label}] Mengunggah {len(optimized_paths)} anchor gambar (JPEG Q93 cache) ke Flow: {anchor_summary}"
+                f"[{card_label}] Mengunggah {len(valid_entries)} anchor gambar (JPEG Q93 cache) "
+                f"ke Flow dalam {total_batches} batch (batch_size={upload_batch_size}): "
+                f"{[f'Image {i + 1}={os.path.basename(src)}->{os.path.basename(opt)}({os.path.getsize(opt) // 1024}KB)' for i, (_, src, opt) in enumerate(valid_entries)]}"
             )
 
-            uploaded = False
-            try:
-                add_btn = find_matching_locator(page, selectors.get("add_media_button", [
+            provider_cap_reached = False
+
+            def _finalize_batch(batch_rec, batch_entries, batch_idx, accepted_count, batch_error, cap_reached=False):
+                """Always finalize exactly one batch record + per-ref statuses + DB flush.
+
+                CB-BUG-01: no break/continue may skip this. Every control path in the
+                batch loop ends by calling _finalize_batch exactly once. The caller
+                passes cap_reached explicitly: reading the loop variable
+                provider_cap_reached here would mislabel batch 1 once a later
+                batch flips it (closure late-binding trap).
+                """
+                batch_rec["accepted_count"] = accepted_count
+                if cap_reached:
+                    if accepted_count == len(batch_entries):
+                        batch_rec["status"] = "uploaded"
+                    elif accepted_count > 0:
+                        batch_rec["status"] = "partial_upload"
+                        batch_rec["error"] = "provider_max_ingredients_reached"
+                    else:
+                        batch_rec["status"] = "skipped"
+                        batch_rec["error"] = "provider_max_ingredients_reached"
+                elif accepted_count == len(batch_entries):
+                    batch_rec["status"] = "uploaded"
+                elif accepted_count > 0:
+                    batch_rec["status"] = "partial_upload"
+                    batch_rec["error"] = batch_error or "partial_dom_attachment"
+                else:
+                    batch_rec["status"] = "failed"
+                    batch_rec["error"] = batch_error or "upload_failed"
+                batches_telemetry.append(batch_rec)
+                for pos, (detail_idx, _, _) in enumerate(batch_entries):
+                    anchor_details[detail_idx]["batch_index"] = batch_idx + 1
+                    if pos < accepted_count:
+                        anchor_details[detail_idx]["status"] = "uploaded"
+                        anchor_details[detail_idx]["uploaded"] = True
+                        anchor_details[detail_idx].pop("reason", None)
+                    elif accepted_count > 0 and cap_reached:
+                        anchor_details[detail_idx]["status"] = "skipped"
+                        anchor_details[detail_idx]["uploaded"] = False
+                        anchor_details[detail_idx]["reason"] = "provider_max_ingredients_reached"
+                    elif batch_rec["status"] == "skipped":
+                        anchor_details[detail_idx]["status"] = "skipped"
+                        anchor_details[detail_idx]["uploaded"] = False
+                        anchor_details[detail_idx]["reason"] = "provider_max_ingredients_reached"
+                    else:
+                        anchor_details[detail_idx]["status"] = "failed"
+                        anchor_details[detail_idx]["uploaded"] = False
+                        anchor_details[detail_idx]["reason"] = batch_error or "upload_failed"
+                _flush_runtime_anchor_telemetry()
+                logger.info(
+                    f"[{card_label}] Upload batch {batch_idx + 1}/{total_batches} finalized: "
+                    f"status={batch_rec['status']} accepted={accepted_count}/{len(batch_entries)} "
+                    f"method={batch_rec.get('method')} error={batch_rec.get('error')} "
+                    f"dom_new={batch_rec.get('dom_new_img_count')}"
+                )
+
+            def _verify_dom_after_upload(before_state, batch_entries):
+                """Poll DOM up to 10s; return (accepted_count, after_state, chip_delta, img_delta).
+
+                Phase 30C (BUG-02): Only prompt-bar chips count toward accepted_count.
+                Library-only image uploads (img_delta > 0, chip_delta == 0) never count as attached.
+                """
+                expected_names = [os.path.basename(opt_p) for _, _, opt_p in batch_entries]
+                poll_deadline = time.monotonic() + 10.0
+                after_state = _read_upload_dom_state()
+                ver = compute_dom_attachment_verification(
+                    before_state, after_state, len(batch_entries), expected_filenames=expected_names
+                )
+                while time.monotonic() < poll_deadline:
+                    if ver["fully_attached"] and not ver["duplicate_detected"]:
+                        break
+                    if ver["chip_delta"] > 0 and after_state["upload_disabled"]:
+                        break
+                    page.wait_for_timeout(500)
+                    after_state = _read_upload_dom_state()
+                    ver = compute_dom_attachment_verification(
+                        before_state, after_state, len(batch_entries), expected_filenames=expected_names
+                    )
+                if ver["duplicate_detected"]:
+                    logger.warning(
+                        f"[{card_label}] Duplicate prompt chip detected: raw_delta={ver['raw_chip_delta']}, "
+                        f"unique_delta={ver['chip_delta']}"
+                    )
+                if ver["missing_filenames"]:
+                    logger.warning(
+                        f"[{card_label}] Prompt chip identity mismatch; missing={ver['missing_filenames']}"
+                    )
+                if ver["img_delta"] > 0 and ver["chip_delta"] == 0:
+                    logger.warning(
+                        f"[{card_label}] Library uploaded {ver['img_delta']} image(s), "
+                        f"but prompt chip count is still 0 (not attached to prompt)."
+                    )
+                return ver["accepted"], after_state, ver["chip_delta"], ver["img_delta"]
+
+            def _handle_consent_and_record(after_state, batch_rec, before_state, batch_entries):
+                page.wait_for_timeout(1500)
+                agree_btn = find_matching_locator(page, [
+                    "button:has-text('Saya setuju')",
+                    "button:has-text('Setuju')",
+                    "button:has-text('I agree')",
+                    "button:has-text('Agree')",
+                ], timeout_ms=2000)
+                if agree_btn:
+                    logger.info(f"[{card_label}] Modal persetujuan hak cipta gambar ('Saya setuju') terdeteksi, mengklik...")
+                    agree_btn.click(force=True)
+                    page.wait_for_timeout(1200)
+                accepted, after_state2, chip_delta, img_delta = _verify_dom_after_upload(before_state, batch_entries)
+                batch_rec["dom_chip_count_after"] = after_state2["chip_count"]
+                batch_rec["dom_new_img_count"] = chip_delta
+                batch_rec["prompt_chip_delta"] = chip_delta
+                batch_rec["library_img_delta"] = img_delta
+                batch_rec["attachment_verified"] = accepted == len(batch_entries)
+                batch_rec["upload_disabled_after"] = after_state2["upload_disabled"]
+                blacklisted_ref_srcs.update(after_state2["all_imgs"])
+                return accepted, after_state2, chip_delta
+
+            def _is_ingredient_panel_open() -> bool:
+                try:
+                    return bool(page.evaluate("""() => {
+                        const panes = Array.from(document.querySelectorAll('.cdk-overlay-pane'));
+                        return panes.some(p => {
+                            if (p.matches('.mat-mdc-tooltip-panel') || p.querySelector('[role="tooltip"]')) {
+                                return false;
+                            }
+                            const r = p.getBoundingClientRect();
+                            if (r.width <= 0 || r.height <= 0) return false;
+                            return Boolean(
+                                p.querySelector('input[placeholder*="Search" i], [role="listbox"], [role="option"]')
+                                || Array.from(p.querySelectorAll('button')).some(
+                                    b => /add to prompt|tambahkan ke perintah|upload media/i.test(b.innerText || '')
+                                )
+                            );
+                        });
+                    }"""))
+                except Exception:
+                    return False
+
+            def _ensure_ingredient_panel_open(timeout_ms: int = 8000) -> bool:
+                if _is_ingredient_panel_open():
+                    return True
+                panel_btn = find_matching_locator(page, selectors.get("ingredient_panel_button", [
+                    "button[aria-label='Add ingredients to the prompt box']",
+                    "button[aria-label*='Add ingredients to the prompt' i]",
+                    "button[aria-label*='Tambahkan bahan' i]",
+                    "button.add-menu-trigger",
+                    ".add-menu-trigger",
+                ]), timeout_ms=timeout_ms)
+                if panel_btn is None:
+                    return False
+                for _attempt in range(2):
+                    try:
+                        panel_btn.click(force=True)
+                    except Exception:
+                        return False
+                    _open_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < _open_deadline:
+                        if _is_ingredient_panel_open():
+                            return True
+                        page.wait_for_timeout(200)
+                    # Clear stale menu/tooltip overlay and retry once.
+                    try:
+                        page.keyboard.press("Escape")
+                        page.wait_for_timeout(300)
+                    except Exception:
+                        pass
+                return _is_ingredient_panel_open()
+
+            def _click_panel_tile_for_file(fname: str) -> tuple[bool, str]:
+                stem = os.path.splitext(fname)[0]
+                prefix = stem[:16] if len(stem) > 20 else ""
+                tile_selectors = [
+                    f".cdk-overlay-pane [role='option']:has-text('{fname}')",
+                    f".cdk-overlay-pane button:has-text('{fname}')",
+                    f".cdk-overlay-pane [title*='{fname}']",
+                    f".cdk-overlay-pane [aria-label*='{fname}']",
+                    f"[role='option']:has-text('{fname}')",
+                    f"button:has-text('{fname}')",
+                ]
+                if stem and stem != fname:
+                    tile_selectors.extend([
+                        f".cdk-overlay-pane [role='option']:has-text('{stem}')",
+                        f".cdk-overlay-pane button:has-text('{stem}')",
+                        f".cdk-overlay-pane [title*='{stem}']",
+                        f".cdk-overlay-pane [aria-label*='{stem}']",
+                    ])
+                if prefix:
+                    tile_selectors.extend([
+                        f".cdk-overlay-pane [role='option']:has-text('{prefix}')",
+                        f".cdk-overlay-pane button:has-text('{prefix}')",
+                    ])
+
+                def _try_find_and_click() -> tuple[bool, str]:
+                    for _tile_sel in tile_selectors:
+                        try:
+                            _tile = page.locator(_tile_sel).first
+                            if _tile.count() and _tile.is_visible():
+                                _tile.scroll_into_view_if_needed()
+                                _tile.click(force=True)
+                                return True, _tile_sel
+                        except Exception:
+                            continue
+                    return False, ""
+
+                for _ in range(6):
+                    clicked, used_sel = _try_find_and_click()
+                    if clicked:
+                        return True, used_sel
+                    page.wait_for_timeout(300)
+
+                # Virtualized / long library list fallback: filter via Search assets input.
+                search_inp = find_matching_locator(page, [
+                    ".cdk-overlay-pane input[placeholder*='Search' i]",
+                    ".cdk-overlay-pane input[type='search']",
+                    ".cdk-overlay-pane input",
+                ], timeout_ms=1500)
+                if search_inp is not None:
+                    for query in [q for q in (stem or fname, prefix) if q]:
+                        try:
+                            search_inp.fill("")
+                            search_inp.fill(query)
+                            page.wait_for_timeout(450)
+                            clicked, used_sel = _try_find_and_click()
+                            if clicked:
+                                return True, f"search+{used_sel}"
+                        except Exception:
+                            pass
+                return False, ""
+
+            def _panel_attach_one(opt_path, before_chip_count):
+                """Strategi B panel (Phase 31 hardened): upload satu file ke library
+                lalu attach dari panel ingredient tanpa men-toggle panel tertutup.
+                Return (library_ok, accepted_delta). Tidak pernah menghapus chip."""
+                fname = os.path.basename(opt_path)
+                before_dom = _read_upload_dom_state()
+                uploaded_to_lib = False
+
+                # 1A) Upload to library via dedicated Add media menu (never .add-menu-trigger).
+                trigger = find_matching_locator(page, selectors.get("add_media_button", [
+                    "button[aria-label='Add media menu']",
+                    "button[aria-label*='Add media menu' i]",
+                    "button[aria-label*='Tambahkan media' i]",
+                ]), timeout_ms=3000)
+                if trigger is not None:
+                    try:
+                        trigger.click(force=True)
+                        page.wait_for_timeout(600)
+                        item = find_matching_locator(page, [
+                            ".cdk-overlay-pane button:has-text('Upload')",
+                            ".cdk-overlay-pane [role='menuitem']:has-text('Upload')",
+                        ], timeout_ms=3000)
+                        if item is not None:
+                            try:
+                                with page.expect_file_chooser(timeout=8000) as fc_panel:
+                                    item.click(force=True)
+                                fc_panel.value.set_files([opt_path])
+                                uploaded_to_lib = True
+                            except Exception as _fc_exc:
+                                raise RuntimeError(f"{type(_fc_exc).__name__}: {_fc_exc}") from _fc_exc
+                    except RuntimeError:
+                        raise
+                    except Exception:
+                        pass
+
+                # 1B) Hybrid/Panel fallback: open Ingredient Panel and use its Upload media button.
+                if not uploaded_to_lib and _ensure_ingredient_panel_open(timeout_ms=4000):
+                    panel_upload_btn = find_matching_locator(page, [
+                        ".cdk-overlay-pane button:has-text('Upload media')",
+                        ".cdk-overlay-pane button:has-text('Upload')",
+                    ], timeout_ms=2500)
+                    if panel_upload_btn is not None:
+                        try:
+                            with page.expect_file_chooser(timeout=8000) as fc_panel2:
+                                panel_upload_btn.click(force=True)
+                            fc_panel2.value.set_files([opt_path])
+                            uploaded_to_lib = True
+                        except Exception as _fc_exc2:
+                            raise RuntimeError(f"{type(_fc_exc2).__name__}: {_fc_exc2}") from _fc_exc2
+
+                # 1C) Direct Upload button fallback if still enabled.
+                if not uploaded_to_lib:
+                    direct_btn = find_matching_locator(page, selectors.get("direct_upload_button", [
+                        "button[aria-label='Upload']",
+                    ]), timeout_ms=1500)
+                    if direct_btn is not None:
+                        try:
+                            if not direct_btn.is_disabled():
+                                with page.expect_file_chooser(timeout=8000) as fc_direct:
+                                    direct_btn.click(force=True)
+                                fc_direct.value.set_files([opt_path])
+                                uploaded_to_lib = True
+                        except Exception as _fc_exc3:
+                            raise RuntimeError(f"{type(_fc_exc3).__name__}: {_fc_exc3}") from _fc_exc3
+
+                if not uploaded_to_lib:
+                    logger.warning(f"[{card_label}] Panel upload gagal untuk {fname}: tidak ada tombol upload yang tersedia.")
+                    return False, 0
+
+                page.wait_for_timeout(1200)
+                # Consent dialog may appear after upload (same pattern as direct path).
+                try:
+                    agree_btn = find_matching_locator(page, [
+                        "button:has-text('Saya setuju')",
+                        "button:has-text('Setuju')",
+                        "button:has-text('I agree')",
+                        "button:has-text('Agree')",
+                    ], timeout_ms=1000)
+                    if agree_btn:
+                        agree_btn.click(force=True)
+                        page.wait_for_timeout(800)
+                except Exception:
+                    pass
+
+                # If direct upload already attached the chip, verify without toggling panel.
+                mid_dom = _read_upload_dom_state()
+                mid_ver = compute_dom_attachment_verification(
+                    before_dom, mid_dom, 1, expected_filenames=[fname]
+                )
+                if mid_ver["accepted"] >= 1 and not mid_ver["duplicate_detected"]:
+                    return True, 1
+
+                # 2) Ensure ingredient panel is open (without toggling it closed) and attach by filename tile.
+                if not _ensure_ingredient_panel_open(timeout_ms=6000):
+                    logger.warning(f"[{card_label}] Ingredient panel gagal dibuka untuk {fname}")
+                    return True, 0
+
+                tile_clicked, _tile_sel_used = _click_panel_tile_for_file(fname)
+                if not tile_clicked:
+                    try:
+                        _ov_txt = (
+                            page.evaluate(
+                                "() => Array.from(document.querySelectorAll('.cdk-overlay-pane'))"
+                                ".map(p => (p.innerText||'').replace(/\\s+/g,' ').trim().slice(0,400)).join(' | ')"
+                            )
+                            or ""
+                        )[:600]
+                    except Exception:
+                        _ov_txt = ""
+                    logger.warning(
+                        f"[{card_label}] Panel tile tidak ditemukan untuk {fname}; "
+                        f"overlay_text={_ov_txt!r}"
+                    )
+                    return True, 0
+
+                # Poll chip count & uniqueness: must increase by exactly one unique chip.
+                after = _read_upload_dom_state()
+                ver = compute_dom_attachment_verification(
+                    before_dom, after, 1, expected_filenames=[fname]
+                )
+                _poll_deadline = time.monotonic() + 10.0
+                while ver["chip_delta"] < 1 and time.monotonic() < _poll_deadline:
+                    page.wait_for_timeout(350)
+                    after = _read_upload_dom_state()
+                    ver = compute_dom_attachment_verification(
+                        before_dom, after, 1, expected_filenames=[fname]
+                    )
+                logger.info(
+                    f"[{card_label}] Panel attach {fname}: clicked={tile_clicked} via={_tile_sel_used} "
+                    f"chips {before_chip_count}->{after['chip_count']} unique_delta={ver['chip_delta']}"
+                )
+                # Tile click attaches directly (PoC B3). If panel is still open
+                # and no chip appeared, fall back to Add to prompt button.
+                if ver["chip_delta"] < 1:
+                    atp = find_matching_locator(page, selectors.get("add_to_prompt_button", [
+                        "button:has-text('Add to prompt')",
+                        "button:has-text('Tambahkan ke perintah')",
+                    ]), timeout_ms=2500)
+                    if atp:
+                        try:
+                            atp.click(force=True)
+                        except Exception:
+                            pass
+                        page.wait_for_timeout(1200)
+                        after = _read_upload_dom_state()
+                        ver = compute_dom_attachment_verification(
+                            before_dom, after, 1, expected_filenames=[fname]
+                        )
+                if ver["duplicate_detected"] or ver["missing_filenames"]:
+                    logger.warning(
+                        f"[{card_label}] Panel attach {fname} rejected: "
+                        f"duplicate={ver['duplicate_detected']} missing={ver['missing_filenames']}"
+                    )
+                    return True, 0
+                return True, min(1, ver["accepted"])
+
+            for batch_idx in range(total_batches):
+                # Strategi B panel for batches beyond the direct-chooser cap of 4:
+                # attach one reference at a time from the ingredient panel.
+                # Batches 1..threshold keep the legacy direct chooser path.
+                _panel_batch_size = 1
+                _panel_threshold = int(os.environ.get("FLOW_PANEL_FROM_REF", "4"))
+                if len(valid_entries) > _panel_threshold:
+                    if batch_idx == 0:
+                        batch_entries = valid_entries[:_panel_threshold]
+                        _panel_mode = False
+                    else:
+                        _p_start = _panel_threshold + (batch_idx - 1) * _panel_batch_size
+                        batch_entries = valid_entries[_p_start:_p_start + _panel_batch_size]
+                        _panel_mode = True
+                else:
+                    batch_entries = valid_entries[batch_idx * upload_batch_size:(batch_idx + 1) * upload_batch_size]
+                    _panel_mode = False
+                batch_opt_paths = [opt for _, _, opt in batch_entries]
+                batch_rec: dict[str, Any] = {
+                    "batch_index": batch_idx + 1,
+                    "total_batches": total_batches,
+                    "file_count": len(batch_entries),
+                    "refs": [src for _, src, _ in batch_entries],
+                    "accepted_count": 0,
+                    "status": "pending",
+                    "method": None,
+                    "dom_new_img_count": 0,
+                    "dom_chip_count_before": 0,
+                    "dom_chip_count_after": 0,
+                    "upload_disabled_after": False,
+                    "error": None,
+                }
+
+                if provider_cap_reached and not _panel_mode:
+                    _finalize_batch(batch_rec, batch_entries, batch_idx, 0, "provider_max_ingredients_reached", cap_reached=True)
+                    continue
+
+                accepted_count = 0
+                batch_error: str | None = None
+                before_state = _read_upload_dom_state()
+                batch_rec["dom_chip_count_before"] = before_state["chip_count"]
+
+                if _panel_mode:
+                    # Strategi B: one-by-one panel attach. Stop loudly on failure;
+                    # accepted_count reflects only chips actually attached.
+                    _panel_accepted = 0
+                    for _p_idx, _p_opt in enumerate(batch_opt_paths):
+                        _cur = _read_upload_dom_state()
+                        try:
+                            _lib_ok, _delta = _panel_attach_one(_p_opt, _cur["chip_count"])
+                        except Exception as _panel_exc:
+                            # Surface the underlying reason (e.g. simulated chooser
+                            # failure in tests) instead of swallowing it.
+                            _lib_ok, _delta = False, 0
+                            batch_error = f"panel_attach_error: {type(_panel_exc).__name__}: {_panel_exc}"
+                        batch_rec["library_upload_ok"] = bool(_lib_ok)
+                        batch_rec["panel_attach_delta"] = int(_delta)
+                        if _delta > 0:
+                            _panel_accepted += 1
+                        else:
+                            if batch_error is None:
+                                batch_error = "panel_attach_failed_no_chip_delta"
+                            break
+                    accepted_count = _panel_accepted
+                    batch_rec["method"] = "ingredient_panel" if accepted_count else None
+                    _after_panel = _read_upload_dom_state()
+                    batch_rec["dom_chip_count_after"] = _after_panel["chip_count"]
+                    batch_rec["dom_new_img_count"] = max(0, _after_panel["chip_count"] - before_state["chip_count"])
+                    batch_rec["upload_disabled_after"] = bool(_after_panel["upload_disabled"])
+                    blacklisted_ref_srcs.update(_after_panel["all_imgs"])
+                    _finalize_batch(batch_rec, batch_entries, batch_idx, accepted_count, batch_error, cap_reached=False)
+                    if batch_error is not None:
+                        # Panel failed loudly: finalize every remaining reference
+                        # as failed with the same reason. Nothing is dropped and
+                        # nothing is left in pending state.
+                        _fail_reason = batch_error
+                        _remain_start = _panel_threshold + batch_idx
+                        if batch_idx == 0:
+                            _remain_start = _panel_threshold
+                        else:
+                            _remain_start = _panel_threshold + batch_idx
+                        for _rem_idx in range(batch_idx + 1, total_batches):
+                            if _rem_idx == 0:
+                                _rem_entries = valid_entries[:_panel_threshold]
+                            else:
+                                _rs = _panel_threshold + (_rem_idx - 1)
+                                _rem_entries = valid_entries[_rs:_rs + 1]
+                            if not _rem_entries:
+                                continue
+                            _rem_rec: dict[str, Any] = {
+                                "batch_index": _rem_idx + 1,
+                                "total_batches": total_batches,
+                                "file_count": len(_rem_entries),
+                                "refs": [src for _, src, _ in _rem_entries],
+                                "accepted_count": 0,
+                                "status": "pending",
+                                "method": None,
+                                "dom_new_img_count": 0,
+                                "dom_chip_count_before": 0,
+                                "dom_chip_count_after": 0,
+                                "upload_disabled_after": False,
+                                "error": None,
+                            }
+                            _finalize_batch(_rem_rec, _rem_entries, _rem_idx, 0, _fail_reason, cap_reached=False)
+                        break
+                    continue
+
+                if before_state["upload_disabled"]:
+                    provider_cap_reached = True
+                    batch_rec["upload_disabled_after"] = True
+                    _finalize_batch(batch_rec, batch_entries, batch_idx, 0, "provider_max_ingredients_reached", cap_reached=True)
+                    continue
+
+                # --- Strategy 1 (proven legacy): click add-menu trigger, then click
+                # the "Upload media" menu item, which opens the native chooser. ---
+                menu_trigger = find_matching_locator(page, selectors.get("add_media_button", [
                     ".add-menu-trigger",
                     "button[aria-label*='Tambahkan bahan' i]",
                     "button:has-text('add')",
                 ]), timeout_ms=4000)
+                menu_trigger_disabled = False
+                if menu_trigger is not None:
+                    try:
+                        menu_trigger_disabled = bool(menu_trigger.is_disabled())
+                    except Exception:
+                        menu_trigger_disabled = False
+                if menu_trigger is not None and menu_trigger_disabled:
+                    provider_cap_reached = True
+                    batch_rec["upload_disabled_after"] = True
+                    _finalize_batch(batch_rec, batch_entries, batch_idx, 0, "provider_max_ingredients_reached", cap_reached=True)
+                    continue
 
-                if add_btn:
-                    add_btn.click()
-                    page.wait_for_timeout(600)
+                chooser_proven = False
+                set_files_ok = False
+                menu_clicked = False
+                if menu_trigger is not None:
+                    try:
+                        menu_trigger.click()
+                        menu_clicked = True
+                        page.wait_for_timeout(600)
+                    except Exception as click_exc:
+                        logger.info(f"[{card_label}] Upload batch {batch_idx + 1}: menu trigger click failed: {type(click_exc).__name__}: {click_exc}")
+                        menu_trigger = None
+
+                if menu_trigger is not None:
                     upload_btn = find_matching_locator(page, selectors.get("upload_media_menu_item", [
-                        "button:has-text('Upload media')",
-                        "[role='menuitem']:has-text('Upload media')",
-                        "button:has-text('Upload')",
+                        ".cdk-overlay-pane button:has-text('Upload media')",
+                        ".cdk-overlay-pane [role='menuitem']:has-text('Upload media')",
+                        ".cdk-overlay-pane button:has-text('Upload')",
+                        ".cdk-overlay-pane [role='menuitem']:has-text('Upload')",
                     ]), timeout_ms=4000)
+                    if upload_btn is not None:
+                        try:
+                            with page.expect_file_chooser(timeout=8000) as fc_info:
+                                upload_btn.click()
+                            chooser_proven = True
+                        except Exception as fc_exc:
+                            logger.info(
+                                f"[{card_label}] Upload batch {batch_idx + 1}: menu chooser NOT proven open: "
+                                f"{type(fc_exc).__name__}: {fc_exc}"
+                            )
+                            chooser_proven = False
+                        if chooser_proven:
+                            try:
+                                fc_info.value.set_files(batch_opt_paths)
+                                set_files_ok = True
+                                batch_rec["method"] = "menu_file_chooser"
+                            except Exception as sf_exc:
+                                batch_error = f"set_files_failed: {type(sf_exc).__name__}: {sf_exc}"
+                                logger.info(f"[{card_label}] Upload batch {batch_idx + 1}: set_files failed: {batch_error}")
+                    else:
+                        logger.info(f"[{card_label}] Upload batch {batch_idx + 1}: 'Upload media' menu item not found after trigger click")
 
-                    if upload_btn:
-                        with page.expect_file_chooser(timeout=8000) as fc_info:
-                            upload_btn.click()
-                        file_chooser = fc_info.value
-                        file_chooser.set_files(optimized_paths)
-                        page.wait_for_timeout(2000)
+                if chooser_proven and set_files_ok:
+                    page.wait_for_timeout(2000)
+                    accepted_count, after_state, chip_delta = _handle_consent_and_record(before_state, batch_rec, before_state, batch_entries)
+                    # Ensure all files uploaded via file chooser are explicitly clicked / added to prompt if chip_delta is less than batch size
+                    if chip_delta < len(batch_entries):
+                        for _, _, opt_p in batch_entries:
+                            fname = os.path.basename(opt_p)
+                            pre_tile_dom = _read_upload_dom_state()
+                            if _ensure_ingredient_panel_open(timeout_ms=6000):
+                                clicked_b1, _ = _click_panel_tile_for_file(fname)
+                                if clicked_b1:
+                                    page.wait_for_timeout(500)
+                                    post_tile_dom = _read_upload_dom_state()
+                                    tile_ver = compute_dom_attachment_verification(
+                                        pre_tile_dom, post_tile_dom, 1, expected_filenames=[fname]
+                                    )
+                                    if tile_ver["chip_delta"] < 1 and _is_ingredient_panel_open():
+                                        atp = find_matching_locator(page, selectors.get("add_to_prompt_button", [
+                                            "button:has-text('Add to prompt')",
+                                            "button:has-text('Tambahkan ke perintah')",
+                                        ]), timeout_ms=2000)
+                                        if atp:
+                                            try:
+                                                atp.click(force=True)
+                                            except Exception:
+                                                pass
+                                            page.wait_for_timeout(600)
+                        accepted_count, after_state, chip_delta, _ = _verify_dom_after_upload(before_state, batch_entries)
+                        batch_rec["dom_chip_count_after"] = after_state["chip_count"]
+                        batch_rec["dom_new_img_count"] = chip_delta
+                        batch_rec["prompt_chip_delta"] = chip_delta
+                        batch_rec["attachment_verified"] = accepted_count == len(batch_entries)
+                        if accepted_count == 0 and batch_error is None:
+                            batch_error = "panel_attach_failed_no_chip_delta"
+                    
+                    batch_rec["accepted_count"] = accepted_count
+                    batch_rec["method"] = "menu_file_chooser_chip_verified" if accepted_count > 0 else "menu_file_chooser"
+                else:
+                    # --- Strategy 2 (current Flow UI): direct Upload button opens
+                    # the native chooser directly. Prove chooser + set_files. ---
+                    direct_btn = find_matching_locator(page, selectors.get("direct_upload_button", [
+                        "button[aria-label='Upload']",
+                    ]), timeout_ms=4000)
+                    direct_disabled = False
+                    if direct_btn is not None:
+                        try:
+                            direct_disabled = bool(direct_btn.is_disabled())
+                        except Exception:
+                            direct_disabled = False
+                    if direct_btn is not None and direct_disabled:
+                        provider_cap_reached = True
+                        batch_rec["upload_disabled_after"] = True
+                        _finalize_batch(batch_rec, batch_entries, batch_idx, 0, "provider_max_ingredients_reached", cap_reached=True)
+                        continue
+                    if direct_btn is not None:
+                        direct_opened = False
+                        try:
+                            with page.expect_file_chooser(timeout=8000) as fc_info2:
+                                direct_btn.click(force=True)
+                            direct_opened = True
+                        except Exception as fc_exc:
+                            logger.info(
+                                f"[{card_label}] Upload batch {batch_idx + 1}: direct chooser NOT proven open: "
+                                f"{type(fc_exc).__name__}: {fc_exc}"
+                            )
+                            if batch_error is None:
+                                batch_error = f"direct_chooser_not_opened: {type(fc_exc).__name__}"
+                        if direct_opened:
+                            try:
+                                fc_info2.value.set_files(batch_opt_paths)
+                                batch_rec["method"] = "direct_file_chooser"
+                                accepted_count, after_state, chip_delta = _handle_consent_and_record(before_state, batch_rec, before_state, batch_entries)
+                                if after_state["upload_disabled"] or (0 < chip_delta < len(batch_entries)):
+                                    provider_cap_reached = True
+                                if accepted_count == 0 and batch_error is None:
+                                    batch_error = "no_dom_attachment_after_direct_file_chooser"
+                            except Exception as sf_exc:
+                                batch_error = f"direct_set_files_failed: {type(sf_exc).__name__}: {sf_exc}"
+                                logger.info(f"[{card_label}] Upload batch {batch_idx + 1}: direct set_files failed: {batch_error}")
+                    else:
+                        logger.info(f"[{card_label}] Upload batch {batch_idx + 1}: direct Upload button not found")
 
-                        # Modal persetujuan hak cipta gambar ("Saya setuju")
-                        agree_btn = find_matching_locator(page, [
-                            "button:has-text('Saya setuju')",
-                            "button:has-text('Setuju')",
-                            "button:has-text('I agree')",
-                            "button:has-text('Agree')",
-                        ], timeout_ms=3500)
-                        if agree_btn:
-                            logger.info(f"[{card_label}] Modal persetujuan hak cipta gambar ('Saya setuju') terdeteksi, mengklik...")
-                            agree_btn.click(force=True)
-                            page.wait_for_timeout(1200)
-
-                        # Klik 'Tambahkan ke perintah' (tunggu hingga upload multi-anchor selesai diproses UI)
-                        add_to_prompt = find_matching_locator(page, selectors.get("add_to_prompt_button", [
-                            "button:has-text('Tambahkan ke perintah')",
-                            "button:has-text('Add to prompt')",
-                        ]), timeout_ms=8000)
-                        if add_to_prompt:
-                            add_to_prompt.click()
-                            page.wait_for_timeout(1500 if len(optimized_paths) > 1 else 1000)
-                        uploaded = True
-
-                if not uploaded:
-                    ref_input_loc = find_matching_locator(page, selectors.get("reference_image_input", []), timeout_ms=4000)
+                if accepted_count == 0 and batch_error is None:
+                    # Last resort: hidden file input attached to the prompt box.
+                    # Only counts when DOM verification proves attachment.
+                    ref_input_loc = find_matching_locator(page, selectors.get("reference_image_input", [
+                        "input[type='file'][accept*='image']",
+                        "input[type='file']",
+                    ]), timeout_ms=3000)
                     if ref_input_loc:
-                        ref_input_loc.set_input_files(optimized_paths)
-                        page.wait_for_timeout(2000)
-                        uploaded = True
+                        try:
+                            ref_input_loc.set_input_files(batch_opt_paths)
+                            page.wait_for_timeout(2000)
+                            accepted_count, after_state, chip_delta, img_delta = _verify_dom_after_upload(before_state, batch_entries)
+                            batch_rec["dom_chip_count_after"] = after_state["chip_count"]
+                            batch_rec["dom_new_img_count"] = chip_delta
+                            batch_rec["prompt_chip_delta"] = chip_delta
+                            batch_rec["library_img_delta"] = img_delta
+                            batch_rec["attachment_verified"] = accepted_count == len(batch_entries)
+                            batch_rec["upload_disabled_after"] = after_state["upload_disabled"]
+                            if accepted_count > 0:
+                                batch_rec["method"] = "file_input_fallback"
+                            else:
+                                batch_error = "no_dom_attachment_after_file_input_fallback"
+                            if after_state["upload_disabled"]:
+                                provider_cap_reached = True
+                            blacklisted_ref_srcs.update(after_state["all_imgs"])
+                        except Exception as fi_exc:
+                            batch_error = f"file_input_failed: {type(fi_exc).__name__}: {fi_exc}"
+                    else:
+                        batch_error = "upload_controls_not_found"
 
-                # Karantina URL elemen media referensi yang baru terpasang di DOM
-                try:
-                    current_imgs = set(page.evaluate("""() => {
-                        return Array.from(document.querySelectorAll('img'))
-                            .map(i => i.currentSrc || i.src || '')
-                            .filter(Boolean);
-                    }"""))
-                    blacklisted_ref_srcs.update(current_imgs)
-                except Exception:
-                    pass
+                _finalize_batch(batch_rec, batch_entries, batch_idx, accepted_count, batch_error, cap_reached=provider_cap_reached)
+                if len(valid_entries) > int(os.environ.get("FLOW_PANEL_FROM_REF", "4")) and accepted_count == len(batch_entries) and batch_idx == 0:
+                    # Direct chooser cap (4) reached as planned; panel batches
+                    # continue via ingredient panel (PoC B3 proven).
+                    provider_cap_reached = False
+                    batch_rec["direct_cap_expected_for_panel_plan"] = True
 
-            except Exception as ue:
-                logger.warning(f"Upload reference exception: {ue}")
+                if accepted_count > 0 and batch_idx + 1 < total_batches:
+                    page.wait_for_timeout(800)
 
+            up_ok = sum(1 for it in anchor_details if it.get("uploaded") is True)
+            up_fail = sum(1 for it in anchor_details if it.get("status") == "failed")
+            up_skip = sum(1 for it in anchor_details if it.get("status") == "skipped")
+            logger.info(
+                f"[{card_label}] Upload telemetry finalized: expected={len(ref_paths)}, "
+                f"uploaded={up_ok}, failed={up_fail}, skipped={up_skip}, "
+                f"provider_cap_reached={provider_cap_reached}, batches={len(batches_telemetry)}"
+            )
     upload_ms = round((time.perf_counter() - t_upload_start) * 1000, 2)
+
+    # CB-BUG-01 / Phase 30C (BUG-02) guard: if references were expected but actual
+    # attached prompt-bar chips are fewer (or duplicate), abort BEFORE prompt entry/generation.
+    _expected_refs = len(ref_paths) if ref_paths else 0
+    if _expected_refs > 0:
+        _dom_state = _read_upload_dom_state()
+        _actual_chips = int(_dom_state.get("chip_count") or 0)
+        _chip_srcs = [s for s in (_dom_state.get("chip_srcs") or []) if s]
+        _unique_chips = len(set(_chip_srcs)) if _chip_srcs else _actual_chips
+        _expected_names = [os.path.basename(opt) for _, _, opt in valid_entries] if valid_entries else None
+        _final_ver = compute_dom_attachment_verification(
+            {"chip_count": 0, "chip_srcs": [], "all_imgs": set()},
+            _dom_state,
+            _expected_refs,
+            expected_filenames=_expected_names,
+        )
+        if (
+            _actual_chips < _expected_refs
+            or _unique_chips < _expected_refs
+            or _final_ver["duplicate_detected"]
+            or _final_ver["missing_filenames"]
+        ):
+            logger.error(
+                f"[{card_label}] CB-BUG-01: attached chips={_actual_chips} (unique={_unique_chips}) "
+                f"< expected={_expected_refs} (missing={_final_ver['missing_filenames']}); generation aborted (no submit)."
+            )
+            raise RuntimeError(
+                f"CB-BUG-01 attach incomplete: chips={_actual_chips}/{_expected_refs} (unique={_unique_chips})"
+            )
 
     # 7. Masukkan Prompt
     try:
@@ -3529,12 +5735,32 @@ def execute_flow_generation(
     # 10. Polling dan tangkap hasil gambar final (Timeout 90s)
     t_gen_start = time.perf_counter()
     start_wait = time.time()
+    last_heartbeat_ts = start_wait
     result_bytes: bytes | None = None
     accepted_cand_src: str | None = None
     accepted_dims: tuple[int, int] = (0, 0)
+    pre_submit_srcs = set(blacklisted_ref_srcs)
+    seen_output_hashes: set[str] = set()
+    saw_candidate_urls = False
+    saw_loading_only = False
+    last_download_error: str | None = None
 
     while time.time() - start_wait < 90:
         elapsed = time.time() - start_wait
+        if time.time() - last_heartbeat_ts >= 15.0:
+            last_heartbeat_ts = time.time()
+            try:
+                hb_conn = get_db_connection()
+                try:
+                    touch_job_heartbeat(hb_conn, job_id)
+                finally:
+                    hb_conn.close()
+            except Exception:
+                pass
+        if (time.perf_counter() - t_start) >= JOB_OVERALL_DEADLINE_SECONDS:
+            raise JobDeadlineExceededError(
+                f"[JOB_DEADLINE_EXCEEDED] Job {job_id} melebihi batas waktu {JOB_OVERALL_DEADLINE_SECONDS}s."
+            )
 
         # Cek apakah job dibatalkan oleh klien / timeout
         try:
@@ -3545,10 +5771,10 @@ def execute_flow_generation(
                 c_row = c_cur.fetchone()
                 if c_row and c_row["status"] == "cancelled":
                     logger.info(f"[{card_label}] Job {job_id} dibatalkan oleh klien/timeout. Menghentikan render...")
-                    raise RuntimeError(f"Job {job_id} dibatalkan oleh klien/timeout.")
+                    raise JobCancelledError(f"Job {job_id} dibatalkan oleh klien/timeout.")
             finally:
                 c_conn.close()
-        except RuntimeError:
+        except JobCancelledError:
             raise
         except Exception:
             pass
@@ -3557,6 +5783,29 @@ def execute_flow_generation(
         for rl_msg in selectors.get("rate_limit_indicators", []):
             if rl_msg.lower() in page_text.lower():
                 raise RateLimitError(f"Rate limit terdeteksi setelah generate: {rl_msg}")
+
+        # Check non-prompt alert/toast/error containers for deterministic prompt rejection
+        for rej_msg in selectors.get("prompt_rejection_indicators", []):
+            if rej_msg.lower() in page_text.lower():
+                raise DeterministicRejectionError(f"PROMPT_REJECTED: {rej_msg}")
+        try:
+            alert_text = page.evaluate("""() => {
+                const sels = ["[role='alert']", "mat-snack-bar-container", ".error-message", ".error-banner"];
+                const texts = [];
+                for (const sel of sels) {
+                    for (const el of document.querySelectorAll(sel)) {
+                        const t = (el.innerText || '').trim();
+                        if (t) texts.push(t);
+                    }
+                }
+                return texts.join(' | ');
+            }""")
+            if alert_text and classify_deterministic_rejection(alert_text):
+                raise DeterministicRejectionError(f"PROMPT_REJECTED: {alert_text}")
+        except DeterministicRejectionError:
+            raise
+        except Exception:
+            pass
 
         # Guard awal: 4.0s (diturunkan dari 8.0s untuk memangkas latency)
         if elapsed < 4.0:
@@ -3640,6 +5889,7 @@ def execute_flow_generation(
         candidates = eval_result.get("candidates", [])
 
         if is_loading:
+            saw_loading_only = True
             logger.info(f"Menunggu render selesai ({loading_reason}) [{elapsed:.1f}s/90s]...")
             page.wait_for_timeout(1500)
             continue
@@ -3648,6 +5898,7 @@ def execute_flow_generation(
             page.wait_for_timeout(1500)
             continue
 
+        saw_candidate_urls = True
         candidate_accepted = False
         for cand in candidates:
             cand_src = cand["src"]
@@ -3659,7 +5910,11 @@ def execute_flow_generation(
             raw_bytes = download_image_from_src(page, cand_src)
             download_ms = round((time.perf_counter() - t_dl_start) * 1000, 2)
 
-            if not raw_bytes or len(raw_bytes) <= 50_000:
+            if not raw_bytes:
+                last_download_error = f"download_empty_for_{cand_src[:64]}"
+                continue
+            if len(raw_bytes) <= 50_000:
+                last_download_error = f"download_too_small_{len(raw_bytes)}B"
                 continue
 
             try:
@@ -3667,18 +5922,27 @@ def execute_flow_generation(
                     pil_w, pil_h = pil_img.size
                 valid_pil = (pil_w >= 500 and pil_h >= 500) or (min(pil_w, pil_h) >= 400 and max(pil_w, pil_h) >= 700)
                 if not valid_pil:
+                    last_download_error = f"invalid_dimensions_{pil_w}x{pil_h}"
                     continue
 
-                # Cek clone eksak maupun perseptual terhadap semua anchor (original + JPEG cache)
+                # Cek clone eksak maupun perseptual (hanya pre-submit URLs untuk perceptual)
                 all_clone_candidates = list(dict.fromkeys([*(ref_paths or []), *(optimized_paths or [])]))
-                if _is_perceptual_clone_of_refs(raw_bytes, all_clone_candidates):
-                    logger.warning(f"[{card_label}] Kandidat <img> terdeteksi sebagai clone anchor referensi ({cand_src[:80]}...), mengabaikan dan melanjutkan polling...")
+                if _is_perceptual_clone_of_refs(
+                    raw_bytes,
+                    all_clone_candidates,
+                    candidate_src=cand_src,
+                    pre_submit_srcs=pre_submit_srcs,
+                    known_output_hashes=seen_output_hashes,
+                ):
+                    logger.warning(f"[{card_label}] Kandidat <img> terdeteksi sebagai clone anchor/duplikat ({cand_src[:80]}...), mengabaikan dan melanjutkan polling...")
                     blacklisted_ref_srcs.add(cand_src)
                     continue
 
-            except Exception:
+            except Exception as img_exc:
+                last_download_error = f"image_decode_error_{type(img_exc).__name__}"
                 continue
 
+            seen_output_hashes.add(hashlib.sha256(raw_bytes).hexdigest())
             file_size_kb = len(raw_bytes) / 1024.0
             logger.info(
                 f"[DIAGNOSTIK] Gambar base 1K berhasil ditangkap: "
@@ -3696,7 +5960,11 @@ def execute_flow_generation(
         page.wait_for_timeout(1500)
 
     if not result_bytes:
-        raise RuntimeError("Gagal menangkap gambar hasil dari Google Flow dalam 90 detik.")
+        if last_download_error and saw_candidate_urls:
+            raise RuntimeError(f"OUTPUT_DOWNLOAD_FAILED: {last_download_error}")
+        if saw_loading_only and not saw_candidate_urls:
+            raise RuntimeError("PROVIDER_GENERATION_TIMEOUT: Google Flow masih loading dalam 90 detik.")
+        raise RuntimeError("BROWSER_CAPTURE_FAILED: Tidak ada kandidat gambar valid yang tertangkap di DOM dalam 90 detik.")
 
     generate_wait_ms = round((time.perf_counter() - t_gen_start - (download_ms / 1000.0)) * 1000, 2)
 
@@ -3766,20 +6034,159 @@ def _complete_job_and_advance_tx(
     account_id: int,
     img_filename: str,
     image_url: str,
-) -> None:
-    """Atomically mark job completed, attach shot/character preview, credit account, and unlock/advance batch."""
-    def _tx(tx_conn: sqlite3.Connection) -> None:
-        update_job_status(
+    *,
+    artifact_checksum: str | None = None,
+) -> dict[str, Any]:
+    """Validate artifact on disk, atomically mark job completed, attach preview, credit account, and run post-commit cleanup."""
+    disk_path = _resolve_image_disk_path(image_url) or (MEDIA_DIR / Path(img_filename).name)
+    validated_meta = validate_image_artifact_file(disk_path, expected_checksum=artifact_checksum)
+    pending_cleanups: list[tuple[str | None, str | None, bool]] = []
+
+    def _tx(tx_conn: sqlite3.Connection) -> bool:
+        updated = update_job_status(
             tx_conn,
             job_id,
             "completed",
             output_filename=img_filename,
             image_url=image_url,
+            artifact_checksum=validated_meta["checksum"],
+            require_validated_artifact=True,
+            defer_cleanup=pending_cleanups,
         )
+        if not updated:
+            return False
         record_account_success(tx_conn, account_id)
         advance_render_batch_on_job_terminal(tx_conn, job_id, "completed")
+        return True
 
-    run_sqlite_immediate_tx(conn, _tx)
+    updated = bool(run_sqlite_immediate_tx(conn, _tx))
+    if updated:
+        record_flow_metric("jobs_completed", 1)
+    record_flow_metric("jobs_running", -1)
+    if pending_cleanups:
+        _run_deferred_media_cleanups(conn, pending_cleanups)
+    return validated_meta
+
+
+def _classify_attempt_error(exc: Exception, err_str: str) -> tuple[str, int | None, dict[str, bool]]:
+    """Classify worker exception into error_code, http_status, and failover flags."""
+    if isinstance(exc, JobCancelledError):
+        return "CANCELLED", 499, {"is_cancelled": True}
+    if isinstance(exc, ProxyOfflineError) or "SOCKS5_PROXY_OFFLINE" in err_str:
+        return "SOCKS5_PROXY_OFFLINE", 503, {"is_proxy_offline": True}
+    if isinstance(exc, JobDeadlineExceededError) or "JOB_DEADLINE_EXCEEDED" in err_str:
+        return "JOB_DEADLINE_EXCEEDED", 504, {"is_deadline_exceeded": True}
+    if is_deterministic_snapshot_error(err_str):
+        return "SNAPSHOT_MISMATCH", 400, {"is_prompt_rejected": True}
+    if isinstance(exc, DeterministicRejectionError) or "PROMPT_REJECTED" in err_str or classify_deterministic_rejection(err_str):
+        return "PROMPT_REJECTED", extract_http_status_from_error(err_str, default_status=400), {"is_prompt_rejected": True}
+    if isinstance(exc, PermissionError):
+        return "AUTH_EXPIRED", extract_http_status_from_error(err_str, default_status=401), {"is_permission_error": True}
+    if isinstance(exc, RateLimitError):
+        return "RATE_LIMITED", extract_http_status_from_error(err_str, default_status=429), {"is_rate_limit": True}
+    low = err_str.lower()
+    if any(tok in low for tok in ("disallowed image format", "image artifact payload is empty", "out of allowed bounds", "checksum mismatch", "cannot identify image", "artifact file missing")):
+        return "INVALID_IMAGE", 422, {}
+    if "provider_generation_timeout" in low:
+        return "PROVIDER_TIMEOUT", extract_http_status_from_error(err_str, default_status=504), {}
+    if "browser_capture_failed" in low:
+        return "BROWSER_CAPTURE_FAILED", extract_http_status_from_error(err_str, default_status=None), {}
+    if "output_download_failed" in low:
+        return "OUTPUT_DOWNLOAD_FAILED", extract_http_status_from_error(err_str, default_status=None), {}
+    if any(tok in low for tok in ("gagal menangkap gambar", "output download", "download failed", "gagal mengunduh")):
+        return "OUTPUT_DOWNLOAD_FAILED", extract_http_status_from_error(err_str, default_status=502), {}
+    if any(tok in low for tok in ("missing sha-256 checksum", "insert into assets", "asset persistence")):
+        return "ASSET_PERSISTENCE_FAILED", 500, {}
+    default_http = 504 if "timeout" in low or "90 detik" in low else 500
+    return "RENDER_ERROR", extract_http_status_from_error(err_str, default_status=default_http), {}
+
+
+def _emit_job_attempt_telemetry(
+    job: sqlite3.Row,
+    *,
+    egress_mode: str,
+    http_status: int | None,
+    provider_error_code: str | None,
+    provider_error_message: str | None,
+    duration_ms: float,
+    level: str = "info",
+) -> None:
+    keys = set(job.keys()) if hasattr(job, "keys") else set()
+    prompt = (job["prompt"] if "prompt" in keys else "") or ""
+    retry_cnt = int(job["retry_count"] or 0) if "retry_count" in keys else 0
+    event = build_flow_attempt_event(
+        trace_id=resolve_job_trace_id(job),
+        job_id=str(job["id"]),
+        scene_id=str(job["scene_id"]) if ("scene_id" in keys and job["scene_id"]) else None,
+        shot_id=str(job["shot_id"]) if ("shot_id" in keys and job["shot_id"]) else None,
+        attempt=retry_cnt + 1,
+        provider="google_flow",
+        prompt=prompt,
+        prompt_hash=resolve_job_prompt_hash(job, prompt),
+        source_fields_used=extract_source_fields_used(job),
+        egress_mode=egress_mode,
+        http_status=http_status,
+        provider_error_code=provider_error_code,
+        provider_error_message=provider_error_message,
+        duration_ms=duration_ms,
+    )
+    record_generation_duration_ms(duration_ms)
+    emit_flow_attempt_log(logger, event, level=level)
+
+
+def _sleep_respecting_test_mock(seconds: float) -> float:
+    """Sleep for seconds; returns virtual advance seconds if time.sleep is mocked to no-op."""
+    if seconds <= 0:
+        return 0.0
+    t0 = time.monotonic()
+    time.sleep(seconds)
+    elapsed = time.monotonic() - t0
+    if elapsed < min(0.05, seconds * 0.25):
+        return seconds
+    return 0.0
+
+
+def _compute_next_backoff_wait(conn: sqlite3.Connection, job_id: str, now_utc: datetime) -> float:
+    """Read persisted next_retry_at delta for a requeued job, or 0.0 if already eligible."""
+    if "next_retry_at" not in _get_table_columns(conn, "flow_image_jobs"):
+        return 0.0
+    row = conn.execute("SELECT next_retry_at FROM flow_image_jobs WHERE id = ?", (job_id,)).fetchone()
+    if not row:
+        return 0.0
+    dt = _parse_iso_utc(row["next_retry_at"])
+    if dt is None or dt <= now_utc:
+        return 0.0
+    return max(0.0, (dt - now_utc).total_seconds())
+
+
+def _save_and_complete_job_attempt(
+    job_id: str,
+    account_id: int,
+    raw_image: bytes,
+) -> tuple[str, dict[str, Any]]:
+    """Atomically write JPEG artifact, validate it, and commit completed DB state with unlink rollback."""
+    img_filename = f"{job_id}.jpg"
+    img_disk_path = MEDIA_DIR / img_filename
+    image_url = f"/media/images/{img_filename}"
+    save_flow_image_jpeg(raw_image, img_disk_path, quality=95)
+    artifact_meta = validate_image_artifact_file(img_disk_path)
+    conn = get_db_connection()
+    try:
+        _complete_job_and_advance_tx(
+            conn,
+            job_id,
+            account_id,
+            img_filename,
+            image_url,
+            artifact_checksum=artifact_meta["checksum"],
+        )
+    except Exception:
+        img_disk_path.unlink(missing_ok=True)
+        raise
+    finally:
+        conn.close()
+    clear_failed_accounts_for_job(job_id)
+    return image_url, artifact_meta
 
 
 def worker_thread_loop(worker_slot_id: int):
@@ -3787,6 +6194,10 @@ def worker_thread_loop(worker_slot_id: int):
     logger.info(f"=== Worker Slot #{worker_slot_id} aktif ===")
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+    virtual_now_offset_s = 0.0
+
+    def _effective_utc_now() -> datetime:
+        return datetime.now(timezone.utc) + timedelta(seconds=virtual_now_offset_s)
 
     with sync_playwright() as pw:
         warm_context: BrowserContext | None = None
@@ -3822,6 +6233,84 @@ def worker_thread_loop(worker_slot_id: int):
             warm_batch_count = 0
             warm_character_id = None
 
+        def _handle_attempt_exception(
+            exc: Exception,
+            *,
+            job: sqlite3.Row,
+            account_id: int,
+            egress_mode: str,
+            attempt_t0: float,
+            cooldown_minutes: int,
+            page: Page | None,
+            context: BrowserContext | None,
+            is_warm: bool,
+            profile_lock: AccountProfileLock | None,
+        ) -> None:
+            nonlocal virtual_now_offset_s
+            job_id = str(job["id"])
+            err_str = str(exc)
+            duration_ms = (time.perf_counter() - attempt_t0) * 1000.0
+            err_code, http_status, flags = _classify_attempt_error(exc, err_str)
+
+            debug_url = None
+            if not flags.get("is_cancelled") and not flags.get("is_prompt_rejected") and page is not None:
+                debug_fn = f"{job_id}_err.png"
+                debug_path = DEBUG_DIR / debug_fn
+                try:
+                    page.screenshot(path=str(debug_path), full_page=True)
+                    debug_url = f"/media/debug/{debug_fn}"
+                except Exception:
+                    debug_url = None
+
+            if is_warm:
+                close_warm_context(reset_status_to_active=bool(flags.get("is_cancelled") or flags.get("is_prompt_rejected")))
+            else:
+                if context:
+                    try:
+                        context.close()
+                    except Exception:
+                        pass
+
+            conn = get_db_connection()
+            try:
+                outcome = handle_job_failure_and_failover(
+                    conn,
+                    job_id,
+                    account_id,
+                    err_str,
+                    debug_screenshot_url=debug_url,
+                    cooldown_minutes=cooldown_minutes,
+                    now=_effective_utc_now(),
+                    **flags,
+                )
+                wait_s = _compute_next_backoff_wait(conn, job_id, _effective_utc_now()) if outcome == "requeued" else 0.0
+            finally:
+                conn.close()
+
+            if not is_warm and profile_lock is not None:
+                profile_lock.release()
+
+            final_err_code = "RETRY_BUDGET_EXHAUSTED" if outcome == "failed" and err_code == "RENDER_ERROR" and (
+                int(job["retry_count"] or 0) >= int(job["max_retries"] or 0)
+            ) else err_code
+            _emit_job_attempt_telemetry(
+                job,
+                egress_mode=egress_mode,
+                http_status=http_status,
+                provider_error_code=final_err_code,
+                provider_error_message=err_str,
+                duration_ms=duration_ms,
+                level="info" if outcome == "cancelled" else "warning",
+            )
+
+            if outcome == "requeued" and wait_s > 0:
+                slept_advance = _sleep_respecting_test_mock(min(wait_s, 2.0))
+                if slept_advance > 0:
+                    # If sleep is mocked in unit tests, advance past full backoff window so failover isn't stalled.
+                    virtual_now_offset_s += wait_s + 0.05
+            elif outcome != "cancelled":
+                virtual_now_offset_s += _sleep_respecting_test_mock(1.5 if flags.get("is_permission_error") else 2.0)
+
         while running:
             # 1. Resource Guard: Jika RAM < 1800MB dan slot > 0, throttle slot sekunder
             if worker_slot_id >= get_effective_concurrency():
@@ -3843,16 +6332,25 @@ def worker_thread_loop(worker_slot_id: int):
                 time.sleep(5.0)
                 continue
 
-            socks5_proxy = (settings.get("socks5_proxy") or DEFAULT_SOCKS5_URL).strip()
+            raw_socks5 = (settings.get("socks5_proxy") or "").strip()
+            # Phase15 direct-staging authorization: FLOW_EGRESS_MODE=direct in
+            # staging.env disables SOCKS for staging only (empty DB socks5_proxy).
+            # Production keeps the SOCKS pre-flight unchanged.
+            if os.environ.get("FLOW_EGRESS_MODE", "").strip().lower() == "direct" and not raw_socks5:
+                socks5_proxy = ""
+                egress_mode = "direct"
+                proxy_health = {"healthy": True, "status": "direct"}
+            else:
+                socks5_proxy = raw_socks5 or DEFAULT_SOCKS5_URL
+                egress_mode = resolve_egress_mode(socks5_proxy)
+                # SOCKS5 Pre-Flight Check (with 5s in-memory TTL cache)
+                proxy_health = get_cached_socks5_health(socks5_proxy, ttl_seconds=5.0)
+                if not proxy_health["healthy"]:
+                    time.sleep(3.5)
+                    continue
             max_batch_size = 4
             cooldown_minutes = int(settings.get("cooldown_minutes", 15))
             target_resolution = normalize_target_resolution(settings.get("target_resolution"))
-
-            # SOCKS5 Pre-Flight Check (with 5s in-memory TTL cache)
-            proxy_health = get_cached_socks5_health(socks5_proxy, ttl_seconds=5.0)
-            if not proxy_health["healthy"]:
-                time.sleep(3.5)
-                continue
 
             # 2. Case A: Worker sudah memiliki browser warm yang aktif
             if warm_context and warm_account and warm_lock:
@@ -3874,6 +6372,8 @@ def worker_thread_loop(worker_slot_id: int):
                         warm_batch_count=warm_batch_count,
                         max_batch_size=max_batch_size,
                         character_id=warm_character_id,
+                        now=_effective_utc_now(),
+                        respect_backoff=True,
                     )
                     other_queued = has_queued_jobs_for_other_accounts(conn, warm_account["id"], current_character_id=warm_character_id)
                 finally:
@@ -3906,31 +6406,32 @@ def worker_thread_loop(worker_slot_id: int):
                     try:
                         live_refs = refresh_live_reference_paths(conn, subsequent_job, job_id=job_id)
                         _persist_refreshed_reference_paths(conn, job_id, live_refs)
+                        conn.commit()
                     except Exception as exc:
                         logger.exception(f"[{job_id}] Live anchor refresh failed: {exc}")
                         _persist_anchor_refresh_error(conn, job_id, exc)
+                        conn.commit()
                         live_refs = []
                     finally:
                         conn.close()
+                    attempt_t0 = time.perf_counter()
                     with track_active_processing_job(job_id):
                         try:
                             raw_image = execute_flow_generation(
                                 warm_page, selectors, subsequent_job, warm_account,
                                 is_warm=True, live_ref_paths=live_refs,
                             )
-                            img_filename = f"{job_id}.jpg"
-                            img_disk_path = MEDIA_DIR / img_filename
-                            save_flow_image_jpeg(raw_image, img_disk_path, quality=95)
-                            image_url = f"/media/images/{img_filename}"
-
-                            conn = get_db_connection()
-                            try:
-                                _complete_job_and_advance_tx(
-                                    conn, job_id, warm_account["id"], img_filename, image_url
-                                )
-                            finally:
-                                conn.close()
-                            clear_failed_accounts_for_job(job_id)
+                            image_url, _ = _save_and_complete_job_attempt(
+                                job_id, warm_account["id"], raw_image
+                            )
+                            _emit_job_attempt_telemetry(
+                                subsequent_job,
+                                egress_mode=egress_mode,
+                                http_status=200,
+                                provider_error_code=None,
+                                provider_error_message=None,
+                                duration_ms=(time.perf_counter() - attempt_t0) * 1000.0,
+                            )
 
                             warm_batch_count += 1
                             last_activity_time = time.time()
@@ -3938,48 +6439,19 @@ def worker_thread_loop(worker_slot_id: int):
                             time.sleep(1.0)
                             continue
 
-                        except PermissionError as e:
-                            err_str = str(e)
-                            failed_acc_id = warm_account["id"]
-                            logger.error(
-                                f"[WorkerSlot-{worker_slot_id}] PermissionError (login expired) pada warm job {job_id} "
-                                f"Akun #{failed_acc_id}: {err_str}"
-                            )
-                            close_warm_context(reset_status_to_active=False)
-                            conn = get_db_connection()
-                            try:
-                                handle_job_failure_and_failover(
-                                    conn,
-                                    job_id,
-                                    failed_acc_id,
-                                    err_str,
-                                    is_permission_error=True,
-                                    cooldown_minutes=cooldown_minutes,
-                                )
-                            finally:
-                                conn.close()
-                            time.sleep(1.5)
-                            continue
-
                         except Exception as e:
-                            err_str = str(e)
-                            failed_acc_id = warm_account["id"]
-                            logger.error(f"[WorkerSlot-{worker_slot_id}] Error pada warm job {job_id}: {err_str}")
-                            close_warm_context(reset_status_to_active=False)
-                            conn = get_db_connection()
-                            try:
-                                handle_job_failure_and_failover(
-                                    conn,
-                                    job_id,
-                                    failed_acc_id,
-                                    err_str,
-                                    is_proxy_offline=isinstance(e, ProxyOfflineError) or ("SOCKS5_PROXY_OFFLINE" in err_str),
-                                    is_rate_limit=isinstance(e, RateLimitError),
-                                    cooldown_minutes=cooldown_minutes,
-                                )
-                            finally:
-                                conn.close()
-                            time.sleep(2.0)
+                            _handle_attempt_exception(
+                                e,
+                                job=subsequent_job,
+                                account_id=warm_account["id"],
+                                egress_mode=egress_mode,
+                                attempt_t0=attempt_t0,
+                                cooldown_minutes=cooldown_minutes,
+                                page=warm_page,
+                                context=warm_context,
+                                is_warm=True,
+                                profile_lock=warm_lock,
+                            )
                             continue
 
                 # Tidak ada job langsung untuk akun ini: cek idle timeout 75s atau antrean akun lain
@@ -3991,18 +6463,22 @@ def worker_thread_loop(worker_slot_id: int):
                     close_warm_context()
                     continue
 
-                time.sleep(1.0)
+                virtual_now_offset_s += _sleep_respecting_test_mock(1.0)
                 continue
 
             # 3. Case B: Worker tidak memiliki browser warm (klaim job baru + akun aktif)
             conn = get_db_connection()
             try:
-                job, account, profile_lock = claim_next_job_and_lock_account(conn)
+                job, account, profile_lock = claim_next_job_and_lock_account(
+                    conn,
+                    now=_effective_utc_now(),
+                    respect_backoff=True,
+                )
             finally:
                 conn.close()
 
             if not job or not account or not profile_lock:
-                time.sleep(2.0)
+                virtual_now_offset_s += _sleep_respecting_test_mock(2.0)
                 continue
 
             account_id = account["id"]
@@ -4018,7 +6494,13 @@ def worker_thread_loop(worker_slot_id: int):
                 profile_lock.release()
                 break
 
-            profile_dir = account["profile_dir"]
+            profile_dir = str(
+                validate_account_profile_isolation(
+                    account["profile_dir"],
+                    flow_env=FLOW_ENV,
+                    profiles_root=PROFILES_ROOT,
+                )
+            )
             os.makedirs(profile_dir, exist_ok=True)
 
             logger.info(
@@ -4042,11 +6524,12 @@ def worker_thread_loop(worker_slot_id: int):
                 if socks5_proxy:
                     chrome_args.append(f"--proxy-server={socks5_proxy}")
 
-                os.environ["DISPLAY"] = ":99"
+                os.environ["DISPLAY"] = WORKER_DISPLAY
                 selectors = load_selectors()
                 selectors["target_resolution"] = target_resolution
                 context = None
                 page = None
+                attempt_t0 = time.perf_counter()
 
                 try:
                     context = pw.chromium.launch_persistent_context(
@@ -4064,9 +6547,11 @@ def worker_thread_loop(worker_slot_id: int):
                     try:
                         live_refs = refresh_live_reference_paths(conn, job, job_id=job_id)
                         _persist_refreshed_reference_paths(conn, job_id, live_refs)
+                        conn.commit()
                     except Exception as exc:
                         logger.exception(f"[{job_id}] Live anchor refresh failed: {exc}")
                         _persist_anchor_refresh_error(conn, job_id, exc)
+                        conn.commit()
                         live_refs = []
                     finally:
                         conn.close()
@@ -4074,19 +6559,17 @@ def worker_thread_loop(worker_slot_id: int):
                         page, selectors, job, account, is_warm=False, live_ref_paths=live_refs
                     )
 
-                    img_filename = f"{job_id}.jpg"
-                    img_disk_path = MEDIA_DIR / img_filename
-                    save_flow_image_jpeg(raw_image, img_disk_path, quality=95)
-                    image_url = f"/media/images/{img_filename}"
-
-                    conn = get_db_connection()
-                    try:
-                        _complete_job_and_advance_tx(
-                            conn, job_id, account_id, img_filename, image_url
-                        )
-                    finally:
-                        conn.close()
-                    clear_failed_accounts_for_job(job_id)
+                    image_url, _ = _save_and_complete_job_attempt(
+                        job_id, account_id, raw_image
+                    )
+                    _emit_job_attempt_telemetry(
+                        job,
+                        egress_mode=egress_mode,
+                        http_status=200,
+                        provider_error_code=None,
+                        provider_error_message=None,
+                        duration_ms=(time.perf_counter() - attempt_t0) * 1000.0,
+                    )
 
                     # Simpan context sebagai warm session
                     warm_context = context
@@ -4100,95 +6583,25 @@ def worker_thread_loop(worker_slot_id: int):
                         f"[WorkerSlot-{worker_slot_id}] Job {job_id} SUKSES! Browser tetap warm untuk job berikutnya (char={warm_character_id})."
                     )
 
-                except PermissionError as e:
-                    err_str = str(e)
-                    logger.error(
-                        f"[WorkerSlot-{worker_slot_id}] PermissionError (login expired) pada Job {job_id} "
-                        f"Akun #{account_id}: {err_str}"
-                    )
-                    debug_fn = f"{job_id}_err.png"
-                    debug_path = DEBUG_DIR / debug_fn
-                    try:
-                        if page:
-                            page.screenshot(path=str(debug_path), full_page=True)
-                            debug_url = f"/media/debug/{debug_fn}"
-                        else:
-                            debug_url = None
-                    except Exception:
-                        debug_url = None
-
-                    if context:
-                        try:
-                            context.close()
-                        except Exception:
-                            pass
-
-                    conn = get_db_connection()
-                    try:
-                        handle_job_failure_and_failover(
-                            conn,
-                            job_id,
-                            account_id,
-                            err_str,
-                            is_permission_error=True,
-                            debug_screenshot_url=debug_url,
-                            cooldown_minutes=cooldown_minutes,
-                        )
-                    finally:
-                        conn.close()
-
-                    profile_lock.release()
-                    warm_context = None
-                    warm_page = None
-                    warm_account = None
-                    warm_lock = None
-                    warm_batch_count = 0
-                    warm_character_id = None
-                    time.sleep(1.5)
-
                 except Exception as e:
-                    err_str = str(e)
-                    logger.error(f"[WorkerSlot-{worker_slot_id}] Gagal memproses Job {job_id} pada Akun #{account_id}: {err_str}")
-                    debug_fn = f"{job_id}_err.png"
-                    debug_path = DEBUG_DIR / debug_fn
-                    try:
-                        if page:
-                            page.screenshot(path=str(debug_path), full_page=True)
-                            debug_url = f"/media/debug/{debug_fn}"
-                        else:
-                            debug_url = None
-                    except Exception:
-                        debug_url = None
-
-                    if context:
-                        try:
-                            context.close()
-                        except Exception:
-                            pass
-
-                    conn = get_db_connection()
-                    try:
-                        handle_job_failure_and_failover(
-                            conn,
-                            job_id,
-                            account_id,
-                            err_str,
-                            is_proxy_offline=isinstance(e, ProxyOfflineError) or ("SOCKS5_PROXY_OFFLINE" in err_str),
-                            is_rate_limit=isinstance(e, RateLimitError),
-                            debug_screenshot_url=debug_url,
-                            cooldown_minutes=cooldown_minutes,
-                        )
-                    finally:
-                        conn.close()
-
-                    profile_lock.release()
+                    _handle_attempt_exception(
+                        e,
+                        job=job,
+                        account_id=account_id,
+                        egress_mode=egress_mode,
+                        attempt_t0=attempt_t0,
+                        cooldown_minutes=cooldown_minutes,
+                        page=page,
+                        context=context,
+                        is_warm=False,
+                        profile_lock=profile_lock,
+                    )
                     warm_context = None
                     warm_page = None
                     warm_account = None
                     warm_lock = None
                     warm_batch_count = 0
                     warm_character_id = None
-                    time.sleep(3.0)
 
         # On shutdown
         close_warm_context()
@@ -4196,9 +6609,30 @@ def worker_thread_loop(worker_slot_id: int):
 
 
 def main():
-    logger.info("=== Flow Image Worker Pool dimulai ===")
+    runtime_cfg = resolve_worker_runtime_config()
+    validate_staging_isolation(runtime_cfg)
+    _apply_runtime_config(runtime_cfg)
+    if FLOW_ENV == "staging":
+        _enforce_sys_path_isolation(app_root=_WORKER_APP_ROOT, flow_env=FLOW_ENV)
+        origins = validate_module_import_isolation(expected_root=_WORKER_APP_ROOT, flow_env=FLOW_ENV)
+        storage_paths = validate_storage_settings_isolation(flow_env=FLOW_ENV)
+        logger.info(
+            f"[StagingIsolation] Verified {len(origins)} backend.* module origins under {_WORKER_APP_ROOT}; "
+            f"storage={storage_paths}"
+        )
+
+    logger.info(
+        f"=== Flow Image Worker Pool dimulai (env={FLOW_ENV}, db={DB_PATH}, "
+        f"media={MEDIA_DIR}, lock={LOCK_FILE_PATH}, display={WORKER_DISPLAY}) ==="
+    )
+    if FLOW_ENV == "staging" and not DB_PATH.exists():
+        raise FileNotFoundError(
+            f"Staging isolation error: FLOW_DB_PATH does not exist ({DB_PATH}); refusing to create empty staging DB"
+        )
     MEDIA_DIR.mkdir(parents=True, exist_ok=True)
     DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+    LOCK_FILE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    PROFILE_LOCK_DIR.mkdir(parents=True, exist_ok=True)
 
     # Single Master Service Guarantee
     lock_file = open(LOCK_FILE_PATH, "w")
@@ -4211,7 +6645,16 @@ def main():
     try:
         startup_conn = get_db_connection()
         try:
+            if FLOW_ENV == "staging" and _table_exists(startup_conn, "flow_accounts"):
+                for row in startup_conn.execute("SELECT id, profile_dir FROM flow_accounts").fetchall():
+                    if row["profile_dir"]:
+                        validate_account_profile_isolation(
+                            row["profile_dir"],
+                            flow_env=FLOW_ENV,
+                            profiles_root=PROFILES_ROOT,
+                        )
             ensure_worker_sqlite_schema(startup_conn)
+            backfill_prompt_snapshot_alignment(startup_conn)
             recover_all_busy_accounts_on_startup(startup_conn)
             reconcile_running_render_batches(startup_conn)
         finally:
@@ -4235,7 +6678,8 @@ def main():
                 reset_daily_counts_if_needed(conn)
                 auto_recover_cooldown_accounts(conn)
                 cleanup_stale_busy_accounts(conn, stale_threshold_minutes=6)
-                requeue_stale_processing_jobs(conn, stale_threshold_minutes=10)
+                enforce_processing_job_deadlines(conn, deadline_seconds=JOB_OVERALL_DEADLINE_SECONDS)
+                requeue_stale_processing_jobs(conn, stale_threshold_minutes=STALE_PROCESSING_THRESHOLD_MINUTES)
                 reconcile_running_render_batches(conn)
             finally:
                 conn.close()

@@ -997,28 +997,71 @@ def build_scene_character_description(base_prompt: str | None) -> str:
     return sanitize_character_base_prompt(base_prompt or "")
 
 
+_NAME_STOPWORDS: frozenset[str] = frozenset({
+    "the", "and", "for", "with", "from", "von", "van", "der", "den", "del",
+    "sir", "madam", "lord", "lady", "king", "queen", "prince", "princess",
+    "captain", "general", "high", "master", "doctor", "prof", "scout",
+    "inquisitor", "agent", "commander", "officer", "detective", "inspector",
+    "father", "mother", "brother", "sister", "elder", "chief", "duke", "baron",
+})
+
+
 def _name_tokens(name: str) -> list[str]:
-    return [tok for tok in _SCENE_NAME_TOKEN_RE.findall((name or "").lower()) if len(tok) >= 3]
+    return [
+        tok for tok in _SCENE_NAME_TOKEN_RE.findall((name or "").lower())
+        if len(tok) >= 3 and tok not in _NAME_STOPWORDS
+    ]
+
+
+def _first_name_token(name: str) -> str | None:
+    """Return the character's primary given name token (skipping titles/stopwords)."""
+    tokens = _name_tokens(name)
+    return tokens[0] if tokens else None
+
+
+def _full_name_in_text(name: str, text_low: str) -> bool:
+    full = " ".join((name or "").strip().lower().split())
+    if not full or not text_low:
+        return False
+    return bool(re.search(rf"(?<!\w){re.escape(full)}(?!\w)", text_low))
+
+
+def _token_in_text(token: str, text_low: str) -> bool:
+    if not token or not text_low:
+        return False
+    return bool(re.search(rf"\b{re.escape(token)}\b", text_low))
 
 
 def _name_in_text(name: str, text_low: str) -> bool:
-    if not name or not text_low:
-        return False
-    full = name.strip().lower()
-    if full and full in text_low:
+    if _full_name_in_text(name, text_low):
         return True
-    return any(re.search(rf"\b{re.escape(tok)}\b", text_low) for tok in _name_tokens(name))
+    return any(_token_in_text(tok, text_low) for tok in _name_tokens(name))
 
 
-def _dialogue_speaker_candidates(dialogues) -> set[str]:
+def _dialogue_speaker_candidates(dialogues, scene_metadata: dict[str, Any] | None = None) -> set[str]:
     speakers: set[str] = set()
     for raw in dialogues or []:
         if not raw:
             continue
-        for line in str(raw).splitlines():
-            m = re.match(r"^\s*([A-ZÀ-Þ][A-ZÀ-Þ .\'\-]{1,40}?)\s*(?:\(|:|—|–)", line)
+        # Handle both newline-separated and " / "-separated dialogue lines.
+        chunks = re.split(r"[\r\n]+|\s+/\s+", str(raw))
+        for line in chunks:
+            m = re.match(r"^\s*([A-ZÀ-Þ][A-Za-zÀ-Þà-þ .\'\-]{1,48}?)\s*(?:\(|:|—|–)", line)
             if m:
-                speakers.add(m.group(1).strip().lower())
+                cand = " ".join(m.group(1).strip().lower().split())
+                if cand and len(cand.split()) <= 5:
+                    speakers.add(cand)
+    if isinstance(scene_metadata, dict):
+        sp = scene_metadata.get("speaking_character")
+        if sp and isinstance(sp, str):
+            norm_sp = " ".join(sp.strip().lower().split())
+            if norm_sp:
+                speakers.add(norm_sp)
+        for item in scene_metadata.get("dialogue_lines") or []:
+            if isinstance(item, dict) and isinstance(item.get("speaker"), str):
+                norm_sp = " ".join(item["speaker"].strip().lower().split())
+                if norm_sp:
+                    speakers.add(norm_sp)
     return speakers
 
 
@@ -1065,77 +1108,192 @@ def resolve_scene_cast(
     shot_layers: dict[str, Any] | None = None,
     scene_id: str | None = None,
     preferred_state_code: str | None = None,
+    scene_metadata: dict[str, Any] | None = None,
+    allow_first_char_fallback: bool = False,
 ) -> dict[str, Any]:
     """Resolve which characters appear in a scene/shot and with which state.
 
-    Signal priority per character: shot cast hint, scene-bound state,
-    dialogue speaker, slugline name, narrative goal name. When no signal
-    matches, a pure establishing/environment scene (no dialogue and an
-    environment keyword, still no name match) resolves to an empty cast
-    instead of injecting the first character. Any other unmatched scene
-    falls back to the first-created character but is always flagged via
-    ``fallback_first_char`` so callers can surface it explicitly.
+    Resolution priority:
+    1. Explicit validated ``shot_layers["cast_bindings"]`` (ordered by secondary
+       full-name/dialogue evidence so the active speaking character leads).
+    2. Exact database relationship (``character_states.scene_id == scene_id``).
+    3. Exact full-name match in dialogue/metadata speaker, slugline, or narrative goal.
+    4. Unambiguous first-name match (stopwords excluded). If multiple characters
+       share the same first name with no P1-P3 disambiguation, do NOT guess;
+       report them in ``ambiguous_characters``.
+
+    Never silently injects ``characters[0]`` unless a legacy caller explicitly
+    sets ``allow_first_char_fallback=True``.
     """
+    characters = list(characters or [])
     states_by_char = states_by_char or {}
     shot_layers = shot_layers or {}
+    scene_meta = scene_metadata if isinstance(scene_metadata, dict) else {}
     goal_low = (narrative_goal or "").lower()
     slug_low = (slugline or "").lower()
-    speakers = _dialogue_speaker_candidates(dialogues)
+    speakers = _dialogue_speaker_candidates(dialogues, scene_metadata=scene_meta)
+
     hinted_ids: set[str] = set()
-    for binding in shot_layers.get("cast_bindings") or []:
+    hinted_order: dict[str, int] = {}
+    for b_idx, binding in enumerate(shot_layers.get("cast_bindings") or []):
         if isinstance(binding, dict) and binding.get("character_id"):
-            hinted_ids.add(str(binding["character_id"]))
+            cid_s = str(binding["character_id"])
+            if cid_s not in hinted_order:
+                hinted_order[cid_s] = b_idx
+            hinted_ids.add(cid_s)
     shot_state_code = shot_layers.get("state_code") or None
 
-    def best_source(char: dict[str, Any]) -> str | None:
+    # Precompute first-name multiplicity across project characters for ambiguity detection.
+    first_name_groups: dict[str, list[dict[str, Any]]] = {}
+    for char in characters:
+        fn = _first_name_token(str(char.get("name") or ""))
+        if fn:
+            first_name_groups.setdefault(fn, []).append(char)
+
+    def _secondary_evidence_rank(char: dict[str, Any]) -> int:
+        """Lower is stronger evidence (used to order characters within the same tier)."""
         cid = str(char.get("id") or "")
+        name = str(char.get("name") or "")
+        name_low = " ".join(name.strip().lower().split())
+        if name_low and name_low in speakers:
+            return 0
+        if speakers and any(_full_name_in_text(name, sp) for sp in speakers):
+            return 1
+        if scene_id and any(str(s.get("scene_id") or "") == str(scene_id) for s in states_by_char.get(cid, [])):
+            return 2
+        if _full_name_in_text(name, slug_low):
+            return 3
+        if _full_name_in_text(name, goal_low):
+            return 4
+        if _name_in_text(name, goal_low) or _name_in_text(name, slug_low):
+            return 5
+        return 6
+
+    def _strong_signal(char: dict[str, Any]) -> tuple[str, int] | None:
+        cid = str(char.get("id") or "")
+        name = str(char.get("name") or "")
+        name_low = " ".join(name.strip().lower().split())
         if cid and cid in hinted_ids:
-            return "shot_cast_hint"
+            return ("shot_cast_hint", 0)
         if scene_id and any(
             str(s.get("scene_id") or "") == str(scene_id)
             for s in states_by_char.get(cid, [])
         ):
-            return "scene_state"
-        name = str(char.get("name") or "")
-        name_low = name.strip().lower()
+            return ("scene_state", 1)
         if name_low and name_low in speakers:
-            return "dialogue_speaker"
-        if speakers and any(_name_in_text(name, sp) for sp in speakers):
-            return "dialogue_speaker"
-        if _name_in_text(name, slug_low):
-            return "slugline"
-        if _name_in_text(name, goal_low):
-            return "narrative_goal"
+            return ("dialogue_speaker", 2)
+        if speakers and any(_full_name_in_text(name, sp) for sp in speakers):
+            return ("dialogue_speaker", 2)
+        if _full_name_in_text(name, slug_low):
+            return ("slugline", 3)
+        if _full_name_in_text(name, goal_low):
+            return ("narrative_goal", 4)
         return None
 
-    priority = {
-        "shot_cast_hint": 0,
-        "scene_state": 1,
-        "dialogue_speaker": 2,
-        "slugline": 3,
-        "narrative_goal": 4,
+    matched: list[tuple[int, int, int, dict[str, Any], str]] = []
+    matched_ids: set[str] = set()
+    for idx, char in enumerate(characters):
+        sig = _strong_signal(char)
+        if sig is not None:
+            source, prio = sig
+            sec_rank = _secondary_evidence_rank(char) if prio == 0 else 0
+            matched.append((prio, sec_rank, idx, char, source))
+            matched_ids.add(str(char.get("id") or ""))
+
+    # Priority 4: First-name (and non-stopword distinct token) matching with ambiguity guard.
+    ambiguous_characters: list[dict[str, Any]] = []
+    matched_first_names = {
+        _first_name_token(str(item[3].get("name") or ""))
+        for item in matched
+        if _first_name_token(str(item[3].get("name") or ""))
     }
-    matched: list[tuple[int, int, dict[str, Any], str]] = []
-    for idx, char in enumerate(characters or []):
-        source = best_source(char)
-        if source is not None:
-            matched.append((priority[source], idx, char, source))
-    matched.sort(key=lambda item: (item[0], item[1]))
+    text_sources = [
+        ("dialogue_speaker", 5, sp) for sp in sorted(speakers)
+    ] + [
+        ("slugline", 6, slug_low),
+        ("narrative_goal", 7, goal_low),
+    ]
+    seen_ambiguous_tokens: set[str] = set()
+    for source, prio, text_val in text_sources:
+        if not text_val:
+            continue
+        for fn, group in first_name_groups.items():
+            if not _token_in_text(fn, text_val):
+                continue
+            if fn in matched_first_names:
+                # Already disambiguated by a higher-priority signal (P1-P3).
+                continue
+            if len(group) == 1:
+                ch = group[0]
+                cid = str(ch.get("id") or "")
+                if cid not in matched_ids:
+                    orig_idx = characters.index(ch)
+                    matched.append((prio, 0, orig_idx, ch, source))
+                    matched_ids.add(cid)
+                    matched_first_names.add(fn)
+            elif fn not in seen_ambiguous_tokens:
+                seen_ambiguous_tokens.add(fn)
+                ambiguous_characters.append({
+                    "token": fn,
+                    "source": source,
+                    "reason": "ambiguous_first_name",
+                    "candidates": [
+                        {"character_id": str(c.get("id") or ""), "name": c.get("name")}
+                        for c in group
+                    ],
+                })
+
+    # Secondary check: surname/distinctive unique token match in speakers/slugline/goal
+    # (only if character wasn't already matched or marked ambiguous via first name).
+    ambiguous_cids = {
+        c["character_id"]
+        for entry in ambiguous_characters
+        for c in entry["candidates"]
+    }
+    for idx, char in enumerate(characters):
+        cid = str(char.get("id") or "")
+        if cid in matched_ids or cid in ambiguous_cids:
+            continue
+        tokens = _name_tokens(str(char.get("name") or ""))
+        fn = tokens[0] if tokens else None
+        for source, prio, text_val in text_sources:
+            if not text_val:
+                continue
+            # Match distinctive non-first-name tokens only if unique across project characters
+            matched_tok = None
+            for tok in tokens[1:]:
+                if not _token_in_text(tok, text_val):
+                    continue
+                owners = [c for c in characters if tok in _name_tokens(str(c.get("name") or ""))]
+                if len(owners) == 1:
+                    matched_tok = tok
+                    break
+            if matched_tok:
+                matched.append((prio + 1, 0, idx, char, source))
+                matched_ids.add(cid)
+                if fn:
+                    matched_first_names.add(fn)
+                break
+
+    matched.sort(key=lambda item: (item[0], item[1], item[2]))
 
     fallback_first_char = False
     establishing = False
+    unmatched = False
     if not matched and characters:
-        has_dialogue = any(str(d or "").strip() for d in (dialogues or []))
+        has_dialogue = any(str(d or "").strip() for d in (dialogues or [])) or bool(speakers)
         combined = f"{slug_low} {goal_low}"
-        if not has_dialogue and any(kw in combined for kw in ESTABLISHING_KEYWORDS):
+        if not has_dialogue and not ambiguous_characters and any(kw in combined for kw in ESTABLISHING_KEYWORDS):
             establishing = True
-        else:
+        elif allow_first_char_fallback and not ambiguous_characters:
             first = characters[0]
-            matched = [(99, 0, first, "fallback_first_char")]
+            matched = [(99, 0, 0, first, "fallback_first_char")]
             fallback_first_char = True
+        else:
+            unmatched = True
 
     cast: list[dict[str, Any]] = []
-    for _prio, _idx, char, source in matched:
+    for _prio, _sec, _idx, char, source in matched:
         cid = str(char.get("id") or "")
         state, state_source = _select_state_for_character(
             list(states_by_char.get(cid, [])),
@@ -1157,4 +1315,6 @@ def resolve_scene_cast(
         "lead": cast[0] if cast else None,
         "fallback_first_char": fallback_first_char,
         "establishing": establishing,
+        "unmatched": unmatched,
+        "ambiguous_characters": ambiguous_characters,
     }

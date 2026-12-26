@@ -23,6 +23,7 @@ from backend.app.domain.flow_image_prompt_compiler import (
     COMPILER_VERSION,
     compile_flow_image_prompt,
     flow_job_provenance_fields,
+    resolve_flow_seed,
 )
 from backend.app.services.flow_observability import (
     build_flow_attempt_event,
@@ -58,6 +59,7 @@ class FlowJobCreateRequest(BaseModel):
     scene_id: uuid.UUID | None = Field(default=None, description="Scene ID konteks")
     shot_id: uuid.UUID | None = Field(default=None, description="Shot ID konteks spesifik")
     preferred_account_id: int | None = Field(default=None, ge=1, le=12, description="Nomor akun spesifik (1-12)")
+    seed: int | None = Field(default=None, ge=0, le=2147483647, description="Seed deterministik opsional")
 
 
 class FlowAccountPatchRequest(BaseModel):
@@ -187,11 +189,13 @@ async def create_flow_job(
     scene_scope_text = " ".join(
         part for part in (scene_data.get("slugline", ""), scene_data.get("narrative_goal", "")) if part
     )
+    effective_seed = resolve_flow_seed(request.seed)
     compiled = compile_flow_image_prompt(
         raw_prompt=request.prompt,
         scope_mode="shot_scope" if shot else "scene_scope",
         scene=scene_data,
         shot=shot_data,
+        seed=effective_seed,
         aspect_ratio=request.aspect_ratio,
         anchors=references,
         project={"project_id": str(request.project_id)},
@@ -344,6 +348,9 @@ async def get_flow_job(
         "max_retries": job.max_retries,
         "trace_id": job.trace_id or job.prompt_trace_id,
         "artifact_checksum": job.artifact_checksum,
+        "reference_image_paths": job.reference_image_paths,
+        "anchor_status_json": job.anchor_status_json,
+        "runtime_anchor_status_json": job.runtime_anchor_status_json,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,
@@ -618,6 +625,7 @@ async def test_account_generate(
     compiled = compile_flow_image_prompt(
         raw_prompt=test_prompt,
         scope_mode="single_block",
+        seed=resolve_flow_seed(),
         aspect_ratio="16:9",
         project_id=str(project_id) if project_id else None,
         trace_id=uuid.uuid4().hex[:32],

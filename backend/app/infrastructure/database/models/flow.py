@@ -139,6 +139,7 @@ class FlowImageJobModel(Base):
     source_map_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     anchor_refs_json: Mapped[list | None] = mapped_column(JSON, nullable=True)
     anchor_status_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    runtime_anchor_status_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
     seed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     negative_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
     trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True)

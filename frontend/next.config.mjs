@@ -20,6 +20,10 @@ const nextConfig = {
         destination: `${apiOrigin}/api/v1/:path*`,
       },
       {
+        source: '/api/flow/:path*',
+        destination: `${apiOrigin}/api/flow/:path*`,
+      },
+      {
         source: '/media/images/:path*',
         destination: `${apiOrigin}/media/images/:path*`,
       },

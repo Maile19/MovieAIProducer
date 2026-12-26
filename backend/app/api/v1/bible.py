@@ -70,6 +70,7 @@ from backend.app.services.character_bank_sync import sync_character_to_bank_asyn
 from backend.app.domain.flow_image_prompt_compiler import (
     compile_flow_image_prompt,
     flow_job_provenance_fields,
+    resolve_flow_seed,
 )
 from backend.app.services.flow_observability import record_flow_metric
 from backend.app.core.proxy_health import DEFAULT_SOCKS5_URL, check_socks5_health, get_cached_socks5_health
@@ -4877,7 +4878,7 @@ async def generate_character_asset(
     valid_ref_paths = [
         p for p in [_url_to_local_path(u) for u in ref_urls]
         if p and os.path.exists(p) and os.path.getsize(p) > 2048
-    ][:4]
+    ]
 
     resolved_render = resolve_effective_render_provider(
         project_id=str(char.project_id),
@@ -4969,7 +4970,7 @@ async def generate_character_asset(
             raw_prompt=flow_prompt,
             negative_prompt=negative_prompt,
             scope_mode="single_block",
-            seed=dna_seed,
+            seed=resolve_flow_seed(dna_seed),
             aspect_ratio=card_aspect,
             anchors=valid_ref_paths,
             project={"project_id": str(char.project_id)},

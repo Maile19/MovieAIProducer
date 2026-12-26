@@ -162,11 +162,24 @@ def test_resolver_establishing_scene_injects_no_character():
 
 def test_resolver_unmatched_scene_flags_fallback_first_char():
     chars = [_char("1", "Captain Aria"), _char("2", "Dr. Bima")]
+    # Phase 14 default: never silently inject chars[0] when scene character is unidentified.
+    res_default = resolve_scene_cast(
+        characters=chars,
+        narrative_goal="Sebuah benda misterius berkilau di antara reruntuhan",
+        slugline="INT. RERUNTUHAN - NIGHT",
+        scene_id="scene-1",
+    )
+    assert res_default["cast"] == []
+    assert res_default["unmatched"] is True
+    assert res_default["fallback_first_char"] is False
+
+    # Explicit legacy opt-in still preserves backwards-compatible flagging.
     res = resolve_scene_cast(
         characters=chars,
         narrative_goal="Sebuah benda misterius berkilau di antara reruntuhan",
         slugline="INT. RERUNTUHAN - NIGHT",
         scene_id="scene-1",
+        allow_first_char_fallback=True,
     )
     assert res["fallback_first_char"] is True
     assert res["cast"][0]["character"]["name"] == "Captain Aria"
@@ -184,9 +197,11 @@ def test_resolver_no_characters_returns_empty_cast():
 # ---------------------------------------------------------------------------
 
 def test_cast_reference_paths_prioritize_face_anchor_per_character(tmp_path: Path):
+    from PIL import Image
+
     def _f(name: str) -> str:
         fp = tmp_path / name
-        fp.write_bytes(b"\x89PNG")
+        Image.new("RGB", (16, 16), (10, 20, 30)).save(fp, format="PNG")
         return str(fp)
 
     bg = _f("bg.png")
@@ -208,8 +223,10 @@ def test_cast_reference_paths_prioritize_face_anchor_per_character(tmp_path: Pat
 
 
 def test_cast_reference_paths_empty_cast_background_only(tmp_path: Path):
+    from PIL import Image
+
     bg = tmp_path / "bg.png"
-    bg.write_bytes(b"\x89PNG")
+    Image.new("RGB", (16, 16), (10, 20, 30)).save(bg, format="PNG")
     assert build_cast_reference_paths(str(bg), []) == [str(bg)]
 
 
@@ -438,9 +455,10 @@ def test_scene_preview_unmatched_flags_fallback_first_char(
         )
     assert resp.status_code == 200, resp.text
     match = resp.json()["data"]["character_match"]
-    assert match["fallback_first_char"] is True
-    assert match["cast"][0]["name"] == "Captain Aria"
-    assert match["cast"][0]["match_source"] == "fallback_first_char"
+    assert match["fallback_first_char"] is False
+    assert match["unmatched"] is True
+    assert match["cast"] == []
+    assert match["resolved_character_ids"] == []
 
 
 def test_google_queued_scene_prompt_carries_seed_token_and_match(

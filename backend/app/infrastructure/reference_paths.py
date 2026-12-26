@@ -19,6 +19,11 @@ def resolve_url_to_local_path(url: Optional[str]) -> Optional[str]:
         return None
 
     settings = get_settings()
+    is_staging = (
+        (os.environ.get("FLOW_ENV") or "").strip().lower() == "staging"
+        or (os.environ.get("APP_ENV") or "").strip().lower() == "staging"
+        or str(getattr(settings, "app_env", "") or "").strip().lower() == "staging"
+    )
 
     # 1. Previews storage
     for prefix in ("/api/v1/assets/previews/", "/assets/previews/"):
@@ -27,9 +32,10 @@ def resolve_url_to_local_path(url: Optional[str]) -> Optional[str]:
             p = settings.effective_preview_storage_path / fn
             if p.exists() and p.is_file():
                 return str(p.resolve())
-            rel_p = Path("./data/assets/previews") / fn
-            if rel_p.exists() and rel_p.is_file():
-                return str(rel_p.resolve())
+            if not is_staging:
+                rel_p = Path("./data/assets/previews") / fn
+                if rel_p.exists() and rel_p.is_file():
+                    return str(rel_p.resolve())
 
     # 2. Temporary previews storage
     for prefix in (
@@ -43,15 +49,20 @@ def resolve_url_to_local_path(url: Optional[str]) -> Optional[str]:
             p = settings.effective_preview_storage_path.parent / "temp_previews" / fn
             if p.exists() and p.is_file():
                 return str(p.resolve())
-            rel_p = Path("./data/assets/temp_previews") / fn
-            if rel_p.exists() and rel_p.is_file():
-                return str(rel_p.resolve())
+            if not is_staging:
+                rel_p = Path("./data/assets/temp_previews") / fn
+                if rel_p.exists() and rel_p.is_file():
+                    return str(rel_p.resolve())
 
     # 3. Google Flow worker media images storage (/media/images/<filename>)
     if clean.startswith("/media/images/"):
         fn = Path(clean[len("/media/images/"):]).name
         if fn:
-            media_dir = Path(os.environ.get("FLOW_MEDIA_DIR", "/var/www/producer-media/images"))
+            raw_media_dir = (os.environ.get("FLOW_MEDIA_DIR") or "").strip()
+            if is_staging and not raw_media_dir:
+                logger.warning("staging_missing_flow_media_dir", url=clean)
+                return None
+            media_dir = Path(raw_media_dir or "/var/www/producer-media/images")
             p = media_dir / fn
             if p.exists() and p.is_file():
                 return str(p.resolve())
@@ -67,22 +78,39 @@ def resolve_url_to_local_path(url: Optional[str]) -> Optional[str]:
     return None
 
 
-def validate_reference_image_paths(
+from PIL import Image, UnidentifiedImageError
+
+
+def _is_readable_image(path: str) -> tuple[bool, str | None]:
+    """Check that a local file is a valid, readable image format."""
+    try:
+        if not os.path.exists(path) or not os.path.isfile(path):
+            return False, "missing"
+        if os.path.getsize(path) <= 0:
+            return False, "size_filtered"
+        with Image.open(path) as img:
+            img.verify()
+        return True, None
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
+        return False, "corrupt"
+
+
+def validate_reference_image_paths_with_diagnostics(
     background_path: Optional[str] = None,
     char_face_path: Optional[str] = None,
     char_front_path: Optional[str] = None,
     additional_paths: Optional[List[str]] = None,
-) -> List[str]:
-    """Validates existence of reference images in strict canonical order:
-    [background_path, char_face_path, char_front_path, ...additional_paths].
-    
-    Any file that does not exist or has 0 bytes is cleanly omitted to prevent worker crashes.
-    """
+    *,
+    verify_readable: bool = True,
+) -> tuple[List[str], List[dict[str, str]]]:
+    """Validate reference images in strict canonical order, returning (valid_paths, diagnostics)."""
     candidates: list[Optional[str]] = [background_path, char_face_path, char_front_path]
     if additional_paths:
         candidates.extend(additional_paths)
 
     validated: List[str] = []
+    diagnostics: List[dict[str, str]] = []
+    seen_paths: set[str] = set()
     for cand in candidates:
         if not cand or not isinstance(cand, str):
             continue
@@ -91,12 +119,49 @@ def validate_reference_image_paths(
             continue
 
         local_path = resolve_url_to_local_path(cand_str)
-        if local_path and os.path.exists(local_path) and os.path.isfile(local_path) and os.path.getsize(local_path) > 0:
-            validated.append(local_path)
-        else:
+        if not local_path or not os.path.exists(local_path) or not os.path.isfile(local_path):
+            diagnostics.append({"ref": cand_str, "reason": "missing"})
             logger.debug("omitted_invalid_or_missing_reference_image", candidate=cand_str)
+            continue
+        if os.path.getsize(local_path) <= 0:
+            diagnostics.append({"ref": local_path, "reason": "size_filtered"})
+            logger.debug("omitted_invalid_or_missing_reference_image", candidate=cand_str)
+            continue
+        if verify_readable:
+            ok, reason = _is_readable_image(local_path)
+            if not ok:
+                diagnostics.append({"ref": local_path, "reason": reason or "corrupt"})
+                logger.warning("omitted_corrupt_reference_image", candidate=local_path, reason=reason)
+                continue
+        if local_path in seen_paths:
+            continue
+        seen_paths.add(local_path)
+        validated.append(local_path)
+        diagnostics.append({"ref": local_path})
 
+    return validated, diagnostics
+
+
+def validate_reference_image_paths(
+    background_path: Optional[str] = None,
+    char_face_path: Optional[str] = None,
+    char_front_path: Optional[str] = None,
+    additional_paths: Optional[List[str]] = None,
+) -> List[str]:
+    """Validates existence and image readability in strict canonical order:
+    [background_path, char_face_path, char_front_path, ...additional_paths].
+
+    Any file that does not exist, has 0 bytes, or is corrupt is omitted cleanly.
+    """
+    validated, _ = validate_reference_image_paths_with_diagnostics(
+        background_path=background_path,
+        char_face_path=char_face_path,
+        char_front_path=char_front_path,
+        additional_paths=additional_paths,
+        verify_readable=True,
+    )
     return validated
+
 
 def build_cast_reference_paths(
     background_path: str | None,
@@ -118,4 +183,23 @@ def build_cast_reference_paths(
         char_face_path=first_face,
         char_front_path=None,
         additional_paths=additional,
+    )
+
+
+def build_cast_reference_paths_with_diagnostics(
+    background_path: str | None,
+    cast_refs: list[dict[str, Any]] | None,
+) -> tuple[list[str], list[dict[str, str]]]:
+    """Same canonical ordering as build_cast_reference_paths, plus per-ref diagnostics."""
+    cast_refs = cast_refs or []
+    faces = [(c.get("closeup") or c.get("char_face_path")) for c in cast_refs]
+    fronts = [(c.get("front") or c.get("char_front_path")) for c in cast_refs]
+    additional = [p for p in faces[1:] if p] + [p for p in fronts if p]
+    first_face = faces[0] if faces else None
+    return validate_reference_image_paths_with_diagnostics(
+        background_path=background_path,
+        char_face_path=first_face,
+        char_front_path=None,
+        additional_paths=additional,
+        verify_readable=True,
     )

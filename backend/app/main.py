@@ -329,6 +329,13 @@ def _ensure_sqlite_schema_sync(connection) -> None:
                     "ADD COLUMN artifact_checksum VARCHAR(64)"
                 )
             )
+        if "runtime_anchor_status_json" not in flow_job_cols:
+            connection.execute(
+                text(
+                    "ALTER TABLE flow_image_jobs "
+                    "ADD COLUMN runtime_anchor_status_json JSON"
+                )
+            )
 
     if "scene_render_batches" in tables:
         batch_cols = {col["name"] for col in inspector.get_columns("scene_render_batches")}

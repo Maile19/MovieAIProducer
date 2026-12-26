@@ -585,33 +585,95 @@ export default function StudioPage() {
         setIsLoadingPreview(true);
         setPreviewError(null);
         setPreviewNotice(null);
-        setPreviewProgress({ status: "processing", label: "Generating via Muse Image…", elapsedSec: 0 });
+        setPreviewProgress({ status: "processing", label: "Memeriksa konfigurasi provider…", elapsedSec: 0 });
         startProgressTimer();
 
-        let museError = "";
+        let shouldTryMuse = false;
+        let museSkipReason: string | null = null;
         try {
-          const outcome = await runAttempt("muse_image");
-          if (!isCurrent()) return;
-          await applySuccess(outcome.url, outcome.provider, false);
-          return;
-        } catch (err: any) {
-          if (!isCurrent()) return;
-          museError = cleanError(err);
-          patchProgress({ status: "fallback", label: "Muse Image gagal, mencoba Google Flow…" });
+          const [renderCfgRes, providersRes] = await Promise.allSettled([
+            fetch(`/api/v1/projects/${projectId}/render-provider`, {
+              credentials: "include",
+              headers: { Accept: "application/json" },
+            }).then((r) => (r.ok ? r.json() : null)),
+            fetch("/api/v1/previews/providers", {
+              credentials: "include",
+              headers: { Accept: "application/json" },
+            }).then((r) => (r.ok ? r.json() : null)),
+          ]);
+          const renderCfg = renderCfgRes.status === "fulfilled" ? renderCfgRes.value : null;
+          const providersPayload = providersRes.status === "fulfilled" ? providersRes.value : null;
+          const rawActive = renderCfg?.configured ? String(renderCfg.activeProviderId || "").trim().toLowerCase() : "";
+          const normActive =
+            rawActive === "google-flow" || rawActive === "google_flow"
+              ? "google_flow"
+              : rawActive === "muse_image" || rawActive === "meta-muse" || rawActive === "meta_muse"
+                ? "muse_image"
+                : null;
+          const projectMuseKey = Boolean(
+            renderCfg?.configs?.muse_image?.apiKey || renderCfg?.configs?.["meta-muse"]?.apiKey
+          );
+          const providerList: any[] = Array.isArray(providersPayload?.data?.providers)
+            ? providersPayload.data.providers
+            : [];
+          const globalMuseConfigured = Boolean(
+            providerList.find((p) => p?.id === "muse_image")?.configured
+          );
+          const museConfigured = projectMuseKey || globalMuseConfigured;
+
+          if (normActive === "google_flow") {
+            shouldTryMuse = false;
+          } else if (museConfigured) {
+            shouldTryMuse = true;
+          } else if (normActive === "muse_image") {
+            shouldTryMuse = false;
+            museSkipReason = "Muse Image belum dikonfigurasi (API key kosong), langsung menggunakan Google Flow.";
+          } else {
+            shouldTryMuse = false;
+          }
+        } catch {
+          shouldTryMuse = false;
+        }
+        if (!isCurrent()) return;
+
+        let museError = "";
+        if (shouldTryMuse) {
+          patchProgress({ status: "processing", label: "Generating via Muse Image…" });
+          try {
+            const outcome = await runAttempt("muse_image");
+            if (!isCurrent()) return;
+            await applySuccess(outcome.url, outcome.provider, false);
+            return;
+          } catch (err: any) {
+            if (!isCurrent()) return;
+            museError = cleanError(err);
+            patchProgress({ status: "fallback", label: "Muse Image gagal, mencoba Google Flow…" });
+          }
+        } else if (museSkipReason) {
+          setPreviewNotice(museSkipReason);
         }
 
         try {
           const outcome = await runAttempt("google_flow");
           if (!isCurrent()) return;
-          await applySuccess(outcome.url, "google_flow", true);
+          await applySuccess(outcome.url, "google_flow", Boolean(museError));
+          if (museSkipReason) {
+            setPreviewNotice(museSkipReason);
+          }
         } catch (err: any) {
           if (isCurrent()) {
             if (isSocks5OfflineError(err)) {
               setPreviewError(
-                `SOCKS5_PROXY_OFFLINE — ${cleanError(err)} | Muse Image: ${museError}`
+                museError
+                  ? `SOCKS5_PROXY_OFFLINE — ${cleanError(err)} | Muse Image: ${museError}`
+                  : `SOCKS5_PROXY_OFFLINE — ${cleanError(err)}`
               );
             } else {
-              setPreviewError(`Muse Image gagal: ${museError} | Google Flow gagal: ${cleanError(err)}`);
+              setPreviewError(
+                museError
+                  ? `Muse Image gagal: ${museError} | Google Flow gagal: ${cleanError(err)}`
+                  : `Google Flow gagal: ${cleanError(err)}`
+              );
             }
           }
         }

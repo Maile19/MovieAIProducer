@@ -67,6 +67,12 @@
     "daily limit reached",
     "capacity reached"
   ],
+  "projects_tab_button": [
+    "button[role='tab']:has-text('Projects')",
+    "button[role='tab']:has-text('Project')",
+    "button:has-text('Projects')",
+    "button:has-text('Project')"
+  ],
   "new_project_button": [
     ".new-project-button",
     "button.new-project-button",
@@ -121,15 +127,22 @@
     "div[role='radio']:has-text('Image')"
   ],
   "add_media_button": [
-    ".add-menu-trigger",
+    "button[aria-label='Add media menu']",
+    "button[aria-label*='Add media menu' i]",
+    "button[aria-label*='Tambahkan media' i]"
+  ],
+  "ingredient_panel_button": [
+    "button[aria-label='Add ingredients to the prompt box']",
+    "button[aria-label*='Add ingredients to the prompt' i]",
     "button[aria-label*='Tambahkan bahan' i]",
-    "button[aria-label*='Add' i]",
-    "button:has-text('add')"
+    "button.add-menu-trigger",
+    ".add-menu-trigger"
   ],
   "upload_media_menu_item": [
-    "button:has-text('Upload media')",
-    "[role='menuitem']:has-text('Upload media')",
-    "button:has-text('Upload')"
+    ".cdk-overlay-pane button:has-text('Upload media')",
+    ".cdk-overlay-pane [role='menuitem']:has-text('Upload media')",
+    ".cdk-overlay-pane button:has-text('Upload')",
+    ".cdk-overlay-pane [role='menuitem']:has-text('Upload')"
   ],
   "add_to_prompt_button": [
     "button:has-text('Tambahkan ke perintah')",
@@ -231,11 +244,7 @@
   },
   "reference_image_input": [
     "input[type='file'][accept*='image']",
-    "input[type='file']",
-    "button[aria-label*='Upload reference']",
-    "button:has-text('Upload')",
-    "button:has-text('Add image')",
-    "div[role='button']:has-text('Upload')"
+    "input[type='file']"
   ],
   "generate_button": [
     ".generate-icon-button",
@@ -295,5 +304,8 @@
       ".cdk-overlay-pane button[role='menuitem']:has-text('4K')",
       ".cdk-overlay-pane [role='menuitem']:has-text('4K')"
     ]
-  }
+  },
+  "direct_upload_button": [
+    "button[aria-label='Upload']"
+  ]
 }

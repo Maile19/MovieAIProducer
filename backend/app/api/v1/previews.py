@@ -19,7 +19,11 @@ from backend.app.core.config import get_settings
 from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.screenwriter import PolyaScreenwriterEngine, sanitize_negative_prompts_for_style
 from backend.app.domain.transpiler import LivePromptTranspiler
-from backend.app.domain.flow_image_prompt_compiler import compile_flow_image_prompt, flow_job_provenance_fields
+from backend.app.domain.flow_image_prompt_compiler import (
+    compile_flow_image_prompt,
+    flow_job_provenance_fields,
+    resolve_flow_seed,
+)
 from backend.app.services.flow_observability import record_flow_metric
 from backend.app.infrastructure.database.models.auth import UserModel
 from backend.app.infrastructure.database.models.character import CharacterModel, CharacterStateModel
@@ -112,9 +116,13 @@ def _cast_member_payload(entry: dict[str, Any]) -> dict[str, Any]:
 
 
 def _character_match_payload(resolved: dict[str, Any]) -> dict[str, Any]:
+    cast = resolved.get("cast") or []
     return {
         "fallback_first_char": bool(resolved.get("fallback_first_char")),
         "establishing": bool(resolved.get("establishing")),
+        "unmatched": bool(resolved.get("unmatched")),
+        "resolved_character_ids": [str(e["character"].get("id") or "") for e in cast],
+        "ambiguous_characters": list(resolved.get("ambiguous_characters") or []),
         "cast": [
             {
                 "character_id": str(e["character"].get("id") or ""),
@@ -123,7 +131,7 @@ def _character_match_payload(resolved: dict[str, Any]) -> dict[str, Any]:
                 "state_code": (e.get("state") or {}).get("state_code"),
                 "state_source": e.get("state_source"),
             }
-            for e in (resolved.get("cast") or [])
+            for e in cast
         ],
     }
 
@@ -152,6 +160,7 @@ async def _resolve_cast_for_scene(
             "closeup_image_url": c.closeup_image_url,
             "front_image_url": c.front_image_url,
             "dna_seed": c.dna_seed,
+            "sheet_metadata": c.sheet_metadata if isinstance(c.sheet_metadata, dict) else {},
         }
         for c in chars
     ]
@@ -188,6 +197,7 @@ async def _resolve_cast_for_scene(
         shot_layers=shot_layers or {},
         scene_id=str(scene.id),
         preferred_state_code=f"#State 0{t_num}",
+        scene_metadata=scene.scene_metadata if isinstance(scene.scene_metadata, dict) else None,
     )
     cast_entries = resolved["cast"]
     lead_entry = cast_entries[0] if cast_entries else None
@@ -210,7 +220,14 @@ async def _resolve_cast_for_scene(
         "cast_refs": [
             {
                 "closeup": e["character"].get("closeup_image_url"),
-                "front": e["character"].get("front_image_url"),
+                "front": (
+                    None
+                    if (
+                        bool((e["character"].get("sheet_metadata") or {}).get("downstream_anchor_stale"))
+                        and bool(((e["character"].get("sheet_metadata") or {}).get("front") or {}).get("anchor_stale", True))
+                    )
+                    else e["character"].get("front_image_url")
+                ),
             }
             for e in cast_entries
         ],
@@ -290,6 +307,7 @@ async def list_preview_providers(
     """List available image generation providers under the strict scope."""
     settings = get_settings()
     muse_base = settings.effective_muse_image_base_url
+    muse_configured = bool(settings.effective_muse_image_api_key)
     return {
         "data": {
             "default_provider": settings.image_provider,
@@ -305,10 +323,10 @@ async def list_preview_providers(
                 {
                     "id": "muse_image",
                     "name": "Muse Image",
-                    "status": "online" if muse_base else "unconfigured",
+                    "status": "online" if (muse_base and muse_configured) else "unconfigured",
                     "default_model": settings.meta_default_model or "muse-image-1.0",
                     "endpoint": f"{muse_base}/images/generations" if muse_base else None,
-                    "configured": bool(settings.effective_muse_image_api_key),
+                    "configured": muse_configured,
                     "requires_api_key": True,
                     "features": ["text_to_image", "reference_image_edit"],
                 },
@@ -473,7 +491,7 @@ async def generate_scene_preview(
 
     width, height = _resolve_resolution(payload.aspect_ratio)
     steps = payload.steps or settings.sd35_default_steps
-    effective_seed = payload.seed if payload.seed not in (None, 0) else cast_seed
+    effective_seed = resolve_flow_seed(payload.seed, cast_seed)
 
     # Validate reference image paths strictly in canonical order for Scene: [background_path, char_face_path, char_front_path]
     primary_layers = (
@@ -491,8 +509,6 @@ async def generate_scene_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
-        if effective_seed is not None and "--seed:" not in prompt:
-            prompt = f"{prompt}\n--seed: {effective_seed}"
         flow_compiled = compile_flow_image_prompt(
             raw_prompt=prompt or "",
             negative_prompt=effective_negative,
@@ -909,7 +925,7 @@ async def generate_project_concept_preview(
             raw_prompt=prompt or "",
             negative_prompt=effective_negative,
             scope_mode="single_block",
-            seed=payload.seed,
+            seed=resolve_flow_seed(payload.seed),
             aspect_ratio=payload.aspect_ratio or "16:9",
             project={"project_id": str(project.id)},
             project_id=str(project.id),
@@ -1224,7 +1240,7 @@ async def generate_shot_preview(
 
     width, height = _resolve_resolution(payload.aspect_ratio)
     steps = payload.steps or settings.sd35_default_steps
-    effective_seed = payload.seed if payload.seed not in (None, 0) else cast_seed
+    effective_seed = resolve_flow_seed(payload.seed, cast_seed)
 
     # Validate reference image paths strictly in canonical order for Shot: [background_path, char_face_path, char_front_path]
     shot_layers = dict(shot.fg_bg_layers or {}) if isinstance(shot.fg_bg_layers, dict) else {}
@@ -1251,8 +1267,6 @@ async def generate_shot_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
-        if effective_seed is not None and "--seed:" not in prompt:
-            prompt = f"{prompt}\n--seed: {effective_seed}"
         flow_compiled = compile_flow_image_prompt(raw_prompt=prompt or "", negative_prompt=effective_negative,
             scope_mode="single_block", scene={"slugline": slugline or "", "narrative_goal": narrative_goal or ""},
             shot={"shot_number": shot.shot_number, "camera_code": shot.camera_code, "lens_code": shot.lens_code,
