@@ -219,6 +219,7 @@ export default function SceneDetailDrawer({
   const [characterMatchNotice, setCharacterMatchNotice] = useState<string | null>(null);
   const [isGeneratingPreview, setIsGeneratingPreview] = useState(false);
   const [previewError, setPreviewError] = useState<string | null>(null);
+  const [failedPreviewUrl, setFailedPreviewUrl] = useState<string | null>(null);
   const [previewPromptOverride, setPreviewPromptOverride] = useState("");
   const [showPromptOverride, setShowPromptOverride] = useState(false);
 
@@ -2235,12 +2236,24 @@ export default function SceneDetailDrawer({
           {previewUrl ? (
             <div className="space-y-2">
               <div className="relative rounded-lg overflow-hidden border border-border bg-canvas aspect-video group">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={previewUrl}
-                  alt={`Preview Scene ${scene.scene_number}`}
-                  className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-                />
+                {failedPreviewUrl === previewUrl ? (
+                  <div className="w-full h-full flex flex-col items-center justify-center gap-1.5 p-4 text-center bg-rose-500/5">
+                    <AlertTriangle className="w-5 h-5 text-rose-400" />
+                    <span className="text-xs font-mono text-rose-300">
+                      Preview gagal dimuat (403/404) — silakan regenerasi atau cek izin media.
+                    </span>
+                  </div>
+                ) : (
+                  <>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={previewUrl}
+                      alt={`Preview Scene ${scene.scene_number}`}
+                      className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      onError={() => setFailedPreviewUrl(previewUrl)}
+                    />
+                  </>
+                )}
                 <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity flex items-end justify-between p-3">
                   <div className="flex items-center gap-1.5 truncate max-w-[70%]">
                     <span className="text-[10px] text-white/90 font-mono">

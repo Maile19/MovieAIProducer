@@ -1804,6 +1804,7 @@ def save_flow_image_jpeg(raw_image: bytes, dest_path: Path, quality: int = 95) -
                 except OSError:
                     pass
         validate_image_artifact_file(tmp_path, allowed_mimes=frozenset({"image/jpeg"}))
+        os.chmod(tmp_path, 0o644)
         os.replace(tmp_path, dest_path)
         return dims
     except Exception:
@@ -3258,11 +3259,16 @@ def _sync_parallel_batch_progress_tx(
     eff_error = last_error if last_error is not None else (batch_row["last_error"] if preserve_existing_error else None)
 
     if remaining_jobs == 0:
-        final_status = "failed" if (completed_shots == 0 and failed_shots > 0) else "completed"
-        completed_at_val = now_iso if final_status == "completed" else None
-        if final_status == "completed" and failed_shots == 0:
+        if completed_shots == 0 and failed_shots > 0:
+            final_status = "failed"
+        elif failed_shots > 0 and completed_shots > 0:
+            final_status = "partial_success"
+        else:
+            final_status = "completed"
+        completed_at_val = now_iso if final_status in ("completed", "partial_success") else None
+        if final_status == "completed":
             eff_error = None
-        elif final_status == "completed" and failed_shots > 0 and not eff_error:
+        elif final_status == "partial_success" and not eff_error:
             eff_error = f"{failed_shots} shot gagal; {completed_scenes}/{batch_row['total_scenes']} scene selesai."
 
         set_parts = [

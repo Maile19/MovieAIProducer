@@ -941,6 +941,22 @@ export default function ScenesStoryboardPage() {
               </div>
             )}
 
+            {/* Partial Success Banner */}
+            {batchStatus?.status === "partial_success" && batchStatus.has_batch && (
+              <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-start gap-2 text-xs text-amber-300 font-mono">
+                <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <p>
+                    Render All Scenes selesai sebagian: {batchStatus.completed_scenes}/{batchStatus.total_scenes}{" "}
+                    scenes &bull; {batchStatus.completed_shots}/{batchStatus.total_shots} shots berhasil,{" "}
+                    {batchStatus.failed_shots ?? Math.max(0, batchStatus.total_shots - batchStatus.completed_shots)}{" "}
+                    gagal.
+                  </p>
+                  {batchStatus.last_error && <p className="text-[11px] text-amber-200/80">{batchStatus.last_error}</p>}
+                </div>
+              </div>
+            )}
+
             {/* Failed / Cancelled / Action Error Banner */}
             {(batchActionError ||
               ((batchStatus?.status === "failed" || batchStatus?.status === "cancelled") &&

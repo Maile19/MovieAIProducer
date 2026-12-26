@@ -797,7 +797,14 @@ async def process_muse_batch_async(batch_id: uuid.UUID) -> None:
 
             final = await session.get(SceneRenderBatchModel, batch_id)
             if final is not None and final.status == "running":
-                final.status = "completed" if int(final.completed_shots or 0) > 0 else "failed"
+                done_cnt = int(final.completed_shots or 0)
+                fail_cnt = int(final.failed_shots or 0)
+                if done_cnt == 0 and fail_cnt > 0:
+                    final.status = "failed"
+                elif fail_cnt > 0 and done_cnt > 0:
+                    final.status = "partial_success"
+                else:
+                    final.status = "completed"
                 final.completed_at = datetime.now(timezone.utc)
                 final.updated_at = datetime.now(timezone.utc)
                 await session.commit()

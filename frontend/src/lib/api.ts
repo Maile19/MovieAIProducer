@@ -906,7 +906,7 @@ export interface SceneRenderBatchStatus {
   has_batch: boolean;
   id?: string;
   project_id?: string;
-  status: "idle" | "running" | "completed" | "failed" | "cancelled";
+  status: "idle" | "running" | "completed" | "partial_success" | "failed" | "cancelled";
   provider: string;
   overwrite: boolean;
   delete_old_files: boolean;

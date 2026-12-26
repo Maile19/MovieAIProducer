@@ -115,6 +115,7 @@ export default function SceneCard({
   const [polling, setPolling] = useState(false);
   const [rendering, setRendering] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [failedPreviewUrl, setFailedPreviewUrl] = useState<string | null>(null);
 
   const actNum = Math.max(
     1,
@@ -298,17 +299,29 @@ export default function SceneCard({
 
       {scene.preview_url && (
         <div className="relative w-full aspect-video rounded-lg overflow-hidden border border-border my-2 bg-canvas group/img">
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={scene.preview_url}
-            alt={`Scene ${scene.scene_number} Preview`}
-            className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-            loading="lazy"
-          />
-          {scene.preview_provider && (
-            <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[8px] font-mono text-amber-400 font-bold uppercase backdrop-blur-xs border border-white/10">
-              {scene.preview_provider === "google_flow" ? "FLOW" : scene.preview_provider}
-            </span>
+          {failedPreviewUrl === scene.preview_url ? (
+            <div className="w-full h-full flex flex-col items-center justify-center gap-1 p-2 text-center bg-rose-500/5 border border-rose-500/20">
+              <AlertTriangle className="w-4 h-4 text-rose-400" />
+              <span className="text-[10px] font-mono text-rose-300">
+                Preview gagal dimuat (403/404)
+              </span>
+            </div>
+          ) : (
+            <>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src={scene.preview_url}
+                alt={`Scene ${scene.scene_number} Preview`}
+                className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                loading="lazy"
+                onError={() => setFailedPreviewUrl(scene.preview_url || null)}
+              />
+              {scene.preview_provider && (
+                <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[8px] font-mono text-amber-400 font-bold uppercase backdrop-blur-xs border border-white/10">
+                  {scene.preview_provider === "google_flow" ? "FLOW" : scene.preview_provider}
+                </span>
+              )}
+            </>
           )}
         </div>
       )}

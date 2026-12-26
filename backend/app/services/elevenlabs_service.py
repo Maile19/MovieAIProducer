@@ -166,6 +166,7 @@ async def generate_elevenlabs_audio(
                 try:
                     tmp_path.write_bytes(response.content)
                     meta = extract_audio_metadata(tmp_path)
+                    os.chmod(tmp_path, 0o644)
                     os.replace(tmp_path, output_path)
                 except Exception:
                     tmp_path.unlink(missing_ok=True)

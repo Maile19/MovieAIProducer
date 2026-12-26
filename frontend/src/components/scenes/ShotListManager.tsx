@@ -276,6 +276,7 @@ export default function ShotListManager({
   const [isAddingShot, setIsAddingShot] = useState(false);
   const [sectionError, setSectionError] = useState<string | null>(null);
   const [expandedNotesShots, setExpandedNotesShots] = useState<Record<string, boolean>>({});
+  const [failedThumbUrls, setFailedThumbUrls] = useState<Record<string, boolean>>({});
 
   // New shot form
   const [newCamCode, setNewCamCode] = useState("#Cam 01");
@@ -1006,21 +1007,35 @@ export default function ShotListManager({
 
                     {shotPreviewUrl && (
                       <div className="relative w-14 h-8 rounded-md border border-border overflow-hidden shrink-0 group/thumb bg-panel">
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img
-                          src={shotPreviewUrl}
-                          alt={`Shot ${shotNumber}`}
-                          className="w-full h-full object-cover"
-                        />
-                        <a
-                          href={shotPreviewUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          title="Open full resolution keyframe"
-                          className="absolute inset-0 bg-black/60 opacity-0 group-hover/thumb:opacity-100 flex items-center justify-center text-amber-400 transition-opacity"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
+                        {failedThumbUrls[shotPreviewUrl] ? (
+                          <div
+                            title="Preview gagal dimuat (403/404)"
+                            className="w-full h-full flex items-center justify-center bg-rose-500/10 text-rose-400"
+                          >
+                            <AlertTriangle className="w-3.5 h-3.5" />
+                          </div>
+                        ) : (
+                          <>
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={shotPreviewUrl}
+                              alt={`Shot ${shotNumber}`}
+                              className="w-full h-full object-cover"
+                              onError={() =>
+                                setFailedThumbUrls((prev) => ({ ...prev, [shotPreviewUrl]: true }))
+                              }
+                            />
+                            <a
+                              href={shotPreviewUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              title="Open full resolution keyframe"
+                              className="absolute inset-0 bg-black/60 opacity-0 group-hover/thumb:opacity-100 flex items-center justify-center text-amber-400 transition-opacity"
+                            >
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          </>
+                        )}
                       </div>
                     )}
 
