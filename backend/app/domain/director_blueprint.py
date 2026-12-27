@@ -52,6 +52,104 @@ _ALL_LIGHTS = [l["code"] for l in LIGHTING_MATRIX]
 _ALL_ACTS = [a["code"] for a in ACTING_MATRIX]
 _ALL_SPEEDS = [s["code"] for s in SPEED_MATRIX]
 
+_VALID_AXIS_DIRECTIONS = frozenset({"L_TO_R", "R_TO_L", "CENTER"})
+_VALID_MOTION_BUDGETS = frozenset({"STATIC", "SUBTLE", "MODERATE", "KINETIC"})
+_KINETIC_CAM_CODES = frozenset(
+    {"#Cam 18", "#Cam 19", "#Cam 20", "#Cam 21", "#Cam 22", "#Cam 23", "#Cam 24", "#Cam 25", "#Cam 28", "#Cam 30"}
+)
+_STATIC_CAM_CODES = frozenset({"#Cam 17", "#Cam 29", "#Cam 34"})
+_AXIS_DIALOGUE_CAM_CODES = frozenset({"#Cam 11", "#Cam 31"})
+_ACTION_BEAT_RE = re.compile(
+    r"\b(chase|pursue|pursuit|sprint|run|escape|gunship|gunships|explosion|explosions|"
+    r"combat|fight|ambush|crash|dodge|battle|flee|raid)\b",
+    re.IGNORECASE,
+)
+_DIALOGUE_BEAT_RE = re.compile(
+    r"\b(whisper|confess|argue|conversation|dialogue|interrogate|plead|negotiate|reveal)\b",
+    re.IGNORECASE,
+)
+
+
+def normalize_camera_choreography(raw: Any) -> dict[str, Any] | None:
+    """Validate/normalize optional ``camera_choreography`` inside ``fg_bg_layers``."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError("camera_choreography must be a dict or None")
+
+    out: dict[str, Any] = {}
+    if "motivation" in raw and raw["motivation"] is not None:
+        out["motivation"] = str(raw["motivation"]).strip()
+    if "axis_direction" in raw and raw["axis_direction"] is not None:
+        axis = str(raw["axis_direction"]).strip().upper()
+        if axis:
+            if axis not in _VALID_AXIS_DIRECTIONS:
+                raise ValueError(
+                    f"Invalid axis_direction {axis!r}; expected one of {sorted(_VALID_AXIS_DIRECTIONS)}"
+                )
+            out["axis_direction"] = axis
+    if "start_framing" in raw and raw["start_framing"] is not None:
+        out["start_framing"] = str(raw["start_framing"]).strip()
+    if "end_framing" in raw and raw["end_framing"] is not None:
+        out["end_framing"] = str(raw["end_framing"]).strip()
+    if "motion_budget" in raw and raw["motion_budget"] is not None:
+        budget = str(raw["motion_budget"]).strip().upper()
+        if budget:
+            if budget not in _VALID_MOTION_BUDGETS:
+                raise ValueError(
+                    f"Invalid motion_budget {budget!r}; expected one of {sorted(_VALID_MOTION_BUDGETS)}"
+                )
+            out["motion_budget"] = budget
+    return out or None
+
+
+def attach_camera_choreography(
+    fg_bg_layers: dict[str, Any] | None,
+    raw_choreography: Any,
+) -> dict[str, Any]:
+    """Attach normalized ``camera_choreography`` to ``fg_bg_layers`` without dropping existing keys."""
+    layers = dict(fg_bg_layers or {})
+    norm = normalize_camera_choreography(raw_choreography)
+    if norm is not None:
+        layers["camera_choreography"] = norm
+    return layers
+
+
+def _select_beat_aware_camera_and_speed(
+    sc: dict[str, Any],
+    idx: int,
+    allowed_cams: list[str],
+    allowed_speeds: list[str],
+    recent_cams: list[str],
+) -> tuple[str, str]:
+    """Select beat-motivated camera_code and speed_code instead of blind modulo cycling."""
+    text = f"{sc.get('slugline') or ''} {sc.get('narrative_goal') or ''}"
+    has_dialogue = bool(str(sc.get("dialogue") or "").strip())
+    is_action = bool(_ACTION_BEAT_RE.search(text))
+    is_dialogue = (not is_action) and (bool(_DIALOGUE_BEAT_RE.search(text)) or has_dialogue)
+
+    if is_action:
+        cam_prefs = ["#Cam 18", "#Cam 24", "#Cam 21", "#Cam 25", "#Cam 19"]
+        spd_prefs = ["#Speed 04", "#Speed 03"]
+    elif is_dialogue:
+        cam_prefs = ["#Cam 11", "#Cam 03", "#Cam 04", "#Cam 31", "#Cam 02"]
+        spd_prefs = ["#Speed 02", "#Speed 01", "#Speed 03"]
+    else:
+        cam_prefs = ["#Cam 33", "#Cam 07", "#Cam 04", "#Cam 19"]
+        spd_prefs = ["#Speed 02", "#Speed 03"]
+
+    cam_pool = [c for c in cam_prefs if c in allowed_cams] or allowed_cams
+    chosen_cam = cam_pool[idx % len(cam_pool)]
+    if len(recent_cams) >= 2 and recent_cams[-1] == chosen_cam and recent_cams[-2] == chosen_cam:
+        for alt in cam_pool:
+            if alt != chosen_cam:
+                chosen_cam = alt
+                break
+
+    spd_pool = [s for s in spd_prefs if s in allowed_speeds] or allowed_speeds
+    chosen_speed = spd_pool[idx % len(spd_pool)]
+    return chosen_cam, chosen_speed
+
 _DIRECTOR_BATCH_SYSTEM_PROMPT = """You are Polya AI Director — Chief Cinematographer & Shot Architect for DaVinci Obsidian AI Studio.
 Your mandate is to translate Screenwriter scenes into shot-by-shot 7-Layer DaVinci Obsidian Matrix plans.
 Rules:
@@ -144,6 +242,7 @@ class ForensicBlueprintLinter:
             or _ALL_SPEEDS
         )
         forbidden_cams = set(dir_cfg.forbidden_cams)
+        recent_cams: list[str] = []
 
         for sc in scenes:
             s_num = int(sc["scene_number"])
@@ -158,6 +257,7 @@ class ForensicBlueprintLinter:
                 critical_errors.append(
                     f"Scene {s_num}: shot duration sum ({total_dur}s) != scene duration_target ({dur_target}s)."
                 )
+            prev_axis_in_scene: str | None = None
 
             scene_spoken_words = 0
             has_bridge = False
@@ -331,6 +431,47 @@ class ForensicBlueprintLinter:
                         f"Scene {s_num}: spoken dialogue present without J_CUT/L_CUT/MATCH_CUT bridge."
                     )
 
+            # Phase 3 choreography checks (contradictory camera/speed, monotony, 180° axis)
+            for idx, sh in enumerate(shots, start=1):
+                raw_cam = str(sh.get("camera_code") or "").strip()
+                raw_spd = str(sh.get("speed_code") or "").strip()
+                if raw_cam in _KINETIC_CAM_CODES and raw_spd == "#Speed 01":
+                    soft_warnings.append(
+                        f"Scene {s_num} Shot {idx}: contradictory camera/speed pair ({raw_cam} with {raw_spd} Static)."
+                    )
+                elif raw_cam in _STATIC_CAM_CODES and raw_spd == "#Speed 04":
+                    soft_warnings.append(
+                        f"Scene {s_num} Shot {idx}: contradictory camera/speed pair ({raw_cam} with {raw_spd} High-Octane Action)."
+                    )
+
+                if raw_cam:
+                    recent_cams.append(raw_cam)
+                    if (
+                        len(recent_cams) >= 3
+                        and recent_cams[-1] == recent_cams[-2] == recent_cams[-3]
+                    ):
+                        soft_warnings.append(
+                            f"Scene {s_num} Shot {idx}: camera monotony ({raw_cam} repeated 3+ consecutive shots)."
+                        )
+
+                raw_choreo = sh.get("camera_choreography")
+                if raw_choreo is None and isinstance(sh.get("fg_bg_layers"), dict):
+                    raw_choreo = sh["fg_bg_layers"].get("camera_choreography")
+                if isinstance(raw_choreo, dict):
+                    cur_axis = str(raw_choreo.get("axis_direction") or "").strip().upper()
+                    if cur_axis in ("L_TO_R", "R_TO_L"):
+                        if (
+                            raw_cam in _AXIS_DIALOGUE_CAM_CODES
+                            and prev_axis_in_scene in ("L_TO_R", "R_TO_L")
+                            and cur_axis != prev_axis_in_scene
+                        ):
+                            soft_warnings.append(
+                                f"Scene {s_num} Shot {idx}: 180-degree axis flip ({prev_axis_in_scene} -> {cur_axis}) on {raw_cam}."
+                            )
+                        prev_axis_in_scene = cur_axis
+                    elif cur_axis == "CENTER":
+                        prev_axis_in_scene = None
+
         return critical_errors, soft_warnings
 
 
@@ -489,6 +630,7 @@ class PolyaDirectorBlueprintEngine:
         ]
 
         repaired: dict[int, list[dict[str, Any]]] = {}
+        recent_repair_cams: list[str] = []
         for sc in scenes:
             s_num = int(sc["scene_number"])
             shot_durs = cls._expected_shots_for_scene(
@@ -515,12 +657,24 @@ class PolyaDirectorBlueprintEngine:
                                 pass
                     return allowed[fallback_idx % len(allowed)]
 
-                cam_code = _pick("cam", "camera_code", allowed_cams, s_num + idx)
+                beat_cam, beat_speed = _select_beat_aware_camera_and_speed(
+                    sc, idx, allowed_cams, allowed_speeds, recent_repair_cams
+                )
+                cam_code = (
+                    _pick("cam", "camera_code", allowed_cams, s_num + idx)
+                    if (cand.get("camera_code") or rag_mc.get("camera_code"))
+                    else beat_cam
+                )
+                recent_repair_cams.append(cam_code)
                 lens_code = _pick("lens", "lens_code", allowed_lenses, s_num + idx)
                 comp_code = _pick("comp", "comp_code", allowed_comps, idx)
                 light_code = _pick("light", "light_code", allowed_lights, act_number + idx)
                 act_code = _pick("act", "act_code", allowed_acts, s_num + idx)
-                speed_code = _pick("speed", "speed_code", allowed_speeds, idx)
+                speed_code = (
+                    _pick("speed", "speed_code", allowed_speeds, idx)
+                    if (cand.get("speed_code") or rag_mc.get("speed_code"))
+                    else beat_speed
+                )
 
                 # Legacy kids cold-open cinematography_matrix alignment if legacy seed is used
                 if legacy_raw_touch and s_num in (1, 2, 3):
@@ -578,6 +732,16 @@ class PolyaDirectorBlueprintEngine:
                     )
                 if cand.get("visual_motif_cue") or sc.get("visual_motif_cue"):
                     layers["visual_motif_cue"] = str(cand.get("visual_motif_cue") or sc.get("visual_motif_cue"))
+                raw_choreo = cand.get("camera_choreography") or (
+                    cand.get("fg_bg_layers", {}).get("camera_choreography")
+                    if isinstance(cand.get("fg_bg_layers"), dict)
+                    else None
+                )
+                if raw_choreo is not None:
+                    try:
+                        layers = attach_camera_choreography(layers, raw_choreo)
+                    except ValueError:
+                        pass
 
                 repair_is_oner = _source_is_oner(sc) or _source_is_oner(cand)
                 repaired_segments = repair_shot_time_segments(
@@ -840,6 +1004,16 @@ class PolyaDirectorBlueprintEngine:
                             )
                         if sh.get("visual_motif_cue") or sc.get("visual_motif_cue"):
                             layers["visual_motif_cue"] = str(sh.get("visual_motif_cue") or sc.get("visual_motif_cue"))
+                        raw_choreo2 = sh.get("camera_choreography") or (
+                            sh.get("fg_bg_layers", {}).get("camera_choreography")
+                            if isinstance(sh.get("fg_bg_layers"), dict)
+                            else None
+                        )
+                        if raw_choreo2 is not None:
+                            try:
+                                layers = attach_camera_choreography(layers, raw_choreo2)
+                            except ValueError:
+                                pass
                         shot_duration = min(10.0, float(sh.get("duration_seconds") or 5.0))
                         shot_is_oner = _source_is_oner(sc) or _source_is_oner(sh)
                         shot_segments = repair_shot_time_segments(
