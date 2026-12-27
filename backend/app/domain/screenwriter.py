@@ -2217,6 +2217,43 @@ def _phase_attempt_timeout_cap(phase: str) -> float:
     return _PHASE_ATTEMPT_TIMEOUT_CAPS.get(phase, 0.0) or float("inf")
 
 
+def compute_scene_scaled_batch_timeout(
+    scene_count: int | None = None,
+    *,
+    base_seconds: float | None = None,
+    per_scene_seconds: float | None = None,
+    min_seconds: float | None = None,
+    max_seconds: float | None = None,
+) -> float:
+    """Compute treatment/batch deadline scaled by scene count and clamped to [min, max]."""
+    settings = get_settings()
+
+    def _resolve(override: float | None, env_name: str, attr_name: str, fallback: float) -> float:
+        if override is not None:
+            return float(override)
+        raw_env = os.environ.get(env_name)
+        if raw_env:
+            try:
+                return float(raw_env)
+            except ValueError:
+                pass
+        try:
+            return float(getattr(settings, attr_name, fallback))
+        except (TypeError, ValueError):
+            return fallback
+
+    base_s = _resolve(base_seconds, "LLM_TREATMENT_TIMEOUT_BASE_SECONDS", "llm_treatment_timeout_base_seconds", 120.0)
+    per_scene_s = _resolve(per_scene_seconds, "LLM_TREATMENT_TIMEOUT_PER_SCENE_SECONDS", "llm_treatment_timeout_per_scene_seconds", 10.0)
+    min_s = _resolve(min_seconds, "LLM_TREATMENT_TIMEOUT_MIN_SECONDS", "llm_treatment_timeout_min_seconds", 180.0)
+    max_s = _resolve(max_seconds, "LLM_TREATMENT_TIMEOUT_MAX_SECONDS", "llm_treatment_timeout_max_seconds", 900.0)
+    if max_s < min_s:
+        max_s = min_s
+    if scene_count is None or int(scene_count) <= 0:
+        return max_s
+    raw_total = base_s + per_scene_s * int(scene_count)
+    return max(min_s, min(max_s, raw_total))
+
+
 class PolyaScreenwriterEngine:
     """Domain service executing Polya AI Screenwriter LLM requests with resilient parsing."""
 
@@ -2974,6 +3011,7 @@ class PolyaScreenwriterEngine:
         _deadline: float | None = None,
         batch_timeout: float | None = None,
         response_format: dict[str, Any] | None = None,
+        scene_count: int | None = None,
     ) -> dict[str, Any]:
         """Execute chat completion request with JSON syntax enforcement.
 
@@ -3031,6 +3069,20 @@ class PolyaScreenwriterEngine:
             deadline = self._batch_deadline()
         elif deadline is None and batch_timeout is not None:
             deadline = self._batch_deadline(batch_timeout)
+
+        _prompt_chars = sum(len(str(m.get("content") or "")) for m in (messages or []))
+        _prompt_tokens_est = max(1, _prompt_chars // 4) if _prompt_chars > 0 else 0
+        _computed_deadline_s = (
+            round(max(0.0, deadline - time.monotonic()), 2)
+            if deadline is not None
+            else None
+        )
+        self.last_call_provenance["prompt_chars"] = _prompt_chars
+        self.last_call_provenance["prompt_tokens_est"] = _prompt_tokens_est
+        if scene_count is not None:
+            self.last_call_provenance["scene_count"] = int(scene_count)
+        if _computed_deadline_s is not None:
+            self.last_call_provenance["computed_deadline_s"] = _computed_deadline_s
 
         candidates = self._fallback_candidates(routed_model)
         # Explicit card routing is authoritative for client/auth errors:
@@ -3098,7 +3150,14 @@ class PolyaScreenwriterEngine:
                 else:
                     request_timeout = float(self.timeout)
                 if deadline is not None:
-                    request_timeout = min(request_timeout, max(0.001, deadline - time.monotonic()))
+                    remaining_budget = max(0.001, self._effective_deadline(deadline) - time.monotonic())
+                    request_timeout = min(request_timeout, remaining_budget)
+                    has_retry_budget = (attempt < attempts_per_candidate) or (
+                        candidate_idx < len(candidates) - 1
+                    )
+                    if has_retry_budget and remaining_budget > 45.0 and request_timeout >= remaining_budget * 0.85:
+                        request_timeout = min(request_timeout, max(30.0, remaining_budget * 0.65))
+                _attempt_started = time.monotonic()
                 try:
                     if phase == "scene":
                         _stream_task = asyncio.ensure_future(
@@ -3176,10 +3235,12 @@ class PolyaScreenwriterEngine:
                                 )
                             resp = post_task.result()
                     self.last_call_provenance["http_status"] = int(resp.status_code)
+                    _elapsed_s = round(time.monotonic() - _attempt_started, 2)
                     logger.info(
-                        "llm_attempt request_id=%s phase=%s provider_name=%s base_url=%s model_requested=%s model_resolved=%s model_actual=%s attempt=%s http_status=%s fallback_used=%s",
+                        "llm_attempt request_id=%s phase=%s provider_name=%s base_url=%s model_requested=%s model_resolved=%s model_actual=%s attempt=%s http_status=%s fallback_used=%s scene_count=%s prompt_chars=%s prompt_tokens_est=%s computed_deadline_s=%s request_timeout_s=%.1f elapsed_s=%.2f",
                         _request_id, phase, self.provider_name, _safe_llm_base_url(url),
                         self.model, routed_model, active_model, attempt, int(resp.status_code), candidate_idx > 0,
+                        scene_count, _prompt_chars, _prompt_tokens_est, _computed_deadline_s, request_timeout, _elapsed_s,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -3189,9 +3250,11 @@ class PolyaScreenwriterEngine:
                     raise
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     last_exc = exc
+                    _elapsed_s = round(time.monotonic() - _attempt_started, 2)
                     logger.warning(
-                        "Polya AI completion transport error phase=%s model=%s (attempt %s/%s): %r",
-                        phase, active_model, attempt, attempts_per_candidate, exc,
+                        "Polya AI completion transport error request_id=%s phase=%s model=%s (attempt %s/%s) scene_count=%s prompt_chars=%s prompt_tokens_est=%s computed_deadline_s=%s request_timeout_s=%.1f elapsed_s=%.2f: %r",
+                        _request_id, phase, active_model, attempt, attempts_per_candidate,
+                        scene_count, _prompt_chars, _prompt_tokens_est, _computed_deadline_s, request_timeout, _elapsed_s, exc,
                     )
                     # Any transport failure rotates to the next combo when
                     # fallbacks remain: retrying a failed/hanging combo
@@ -5613,6 +5676,19 @@ Return a strictly valid JSON object matching this schema:
         qc_evaluation: dict[str, Any] = {}
         parsed: dict[str, Any] = {}
         _contract_feedback = ""
+        _explicit_t_timeout = kwargs.get("batch_timeout_seconds", kwargs.get("timeout_seconds"))
+        if _explicit_t_timeout is not None:
+            _treatment_batch_timeout = float(_explicit_t_timeout)
+        elif self.batch_timeout is not None and self.batch_timeout <= 0:
+            _treatment_batch_timeout = 0.0
+        else:
+            _scaled_t_timeout = compute_scene_scaled_batch_timeout(total_scenes)
+            _treatment_batch_timeout = (
+                min(float(self.batch_timeout), _scaled_t_timeout)
+                if (self.batch_timeout and self.batch_timeout > 0)
+                else _scaled_t_timeout
+            )
+        _treatment_deadline = self._batch_deadline(_treatment_batch_timeout)
         for attempt in range(2):
             attempt_prompt = prompt
             if _blueprint_qc_gate(qc_evaluation):
@@ -5626,11 +5702,21 @@ Return a strictly valid JSON object matching this schema:
             self._genlog(
                 "treatment",
                 f"Memulai panggilan LLM treatment utama (attempt {attempt + 1}/2, "
-                f"model {self._phase_model('treatment')}, {total_scenes} scene)…",
+                f"model {self._phase_model('treatment')}, {total_scenes} scene, "
+                f"deadline={_treatment_batch_timeout:.0f}s)…",
                 level="warn" if attempt else "info",
             )
+            _prev_batch_timeout = self.batch_timeout
+            if _treatment_batch_timeout and _treatment_batch_timeout > 0:
+                self.batch_timeout = _treatment_batch_timeout
             try:
-                parsed = await self._call_llm(messages, retry_on_parse_error=True, phase="treatment")
+                parsed = await self._call_llm(
+                    messages,
+                    retry_on_parse_error=True,
+                    phase="treatment",
+                    _deadline=_treatment_deadline,
+                    scene_count=total_scenes,
+                )
             except (asyncio.CancelledError, TimeoutError):
                 raise
             except Exception as exc:
@@ -5644,6 +5730,8 @@ Return a strictly valid JSON object matching this schema:
                     f"Polya AI Screenwriter: Master Story Treatment generation failed due to LLM error: {exc}. "
                     f"Strict LLM Mode prevented mock data fallback."
                 ) from exc
+            finally:
+                self.batch_timeout = _prev_batch_timeout
 
             # Content contract (syntax already passed in _call_llm): acts
             # must be a list of exactly num_acts objects, each with non-empty

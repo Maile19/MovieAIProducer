@@ -204,6 +204,12 @@ class Settings(BaseSettings):
     # this batch deadline (per-attempt llm_timeout_seconds still applies).
     # Tests may override with a small value via settings or env.
     llm_batch_timeout_seconds: float = 900.0
+    # Scene-scaled treatment batch deadline: base + per_scene * total_scenes,
+    # clamped to [min, max]. Env: LLM_TREATMENT_TIMEOUT_{BASE,PER_SCENE,MIN,MAX}_SECONDS.
+    llm_treatment_timeout_base_seconds: float = 120.0
+    llm_treatment_timeout_per_scene_seconds: float = 10.0
+    llm_treatment_timeout_min_seconds: float = 180.0
+    llm_treatment_timeout_max_seconds: float = 900.0
     # Shared scene generation chunk size across act and range generation.
     # Small chunks (default 3) prevent direct-reasoning truncation
     # (finish_reason=length) and keep directed retries bounded inside
