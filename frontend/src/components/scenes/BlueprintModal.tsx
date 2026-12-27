@@ -2372,6 +2372,9 @@ export default function BlueprintModal({
                         onChange={(e) => {
                           const checked = e.target.checked;
                           setClearExisting(checked);
+                          if (checked) {
+                            treatmentLockedRef.current = false;
+                          }
                           if (batchProgress.doneCount === 0) {
                             resetBatchProgress(
                               checked ? 1 : existingScenesCount + 1
@@ -2416,6 +2419,7 @@ export default function BlueprintModal({
                         disabled={isGenerating}
                         onClick={() => {
                           setClearExisting(true);
+                          treatmentLockedRef.current = false;
                           if (batchProgress.doneCount === 0) {
                             resetBatchProgress(1, selectedScenes);
                           }

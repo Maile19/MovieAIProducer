@@ -1011,15 +1011,43 @@ async def clone_bank_character_to_project_async(
                         "status": "completed",
                     }
 
+            _st_label, _rem_lbl = scrub_foreign_lore_text(
+                st_snap.get("state_label") or st_code,
+                existing_names,
+                active_premise=_target_premise,
+                extra_allowed_terms=_extra_terms,
+            )
+            _st_wardrobe, _rem_wd = scrub_foreign_lore_text(
+                st_snap.get("wardrobe") or "",
+                existing_names,
+                active_premise=_target_premise,
+                extra_allowed_terms=_extra_terms,
+            )
+            _st_wear, _rem_wr = scrub_foreign_lore_text(
+                st_snap.get("injuries_and_wear") or "",
+                existing_names,
+                active_premise=_target_premise,
+                extra_allowed_terms=_extra_terms,
+            )
+            _st_expr, _rem_ex = scrub_foreign_lore_text(
+                st_snap.get("expression_anchor") or "",
+                existing_names,
+                active_premise=_target_premise,
+                extra_allowed_terms=_extra_terms,
+            )
+            for _r in (*_rem_lbl, *_rem_wd, *_rem_wr, *_rem_ex):
+                if _r not in removed_foreign:
+                    removed_foreign.append(_r)
+
             st_model = CharacterStateModel(
                 id=new_st_id,
                 character_id=new_char.id,
                 scene_id=None,
                 state_code=st_code,
-                state_label=st_snap.get("state_label") or st_code,
-                wardrobe=st_snap.get("wardrobe") or "",
-                injuries_and_wear=st_snap.get("injuries_and_wear") or "",
-                expression_anchor=st_snap.get("expression_anchor") or "",
+                state_label=_st_label or st_code,
+                wardrobe=_st_wardrobe,
+                injuries_and_wear=_st_wear,
+                expression_anchor=_st_expr,
                 image_url=copied_st_url,
                 created_at=now,
             )
@@ -1087,25 +1115,52 @@ async def resanitize_imported_characters_async(
         if not getattr(ch, "imported_from_bank_id", None):
             continue
         checked_count += 1
+        char_removed: list[str] = []
         raw_sum = getattr(ch, "narrative_summary", None)
-        if not isinstance(raw_sum, str) or not raw_sum.strip():
-            continue
-        cleaned_sum, removed = scrub_foreign_lore_text(
-            raw_sum,
-            official_roster,
-            active_premise=combined_premise,
-            extra_allowed_terms=extra_terms,
+        if isinstance(raw_sum, str) and raw_sum.strip():
+            cleaned_sum, removed = scrub_foreign_lore_text(
+                raw_sum,
+                official_roster,
+                active_premise=combined_premise,
+                extra_allowed_terms=extra_terms,
+            )
+            if removed and cleaned_sum != raw_sum:
+                ch.narrative_summary = cleaned_sum
+                char_removed.extend(removed)
+
+        ch_states = list(
+            (
+                await session.execute(
+                    select(CharacterStateModel).where(CharacterStateModel.character_id == ch.id)
+                )
+            ).scalars().all()
         )
-        if removed and cleaned_sum != raw_sum:
-            ch.narrative_summary = cleaned_sum
+        for st in ch_states:
+            for st_attr in ("state_label", "wardrobe", "injuries_and_wear", "expression_anchor"):
+                raw_st = getattr(st, st_attr, None)
+                if isinstance(raw_st, str) and raw_st.strip():
+                    cleaned_st, removed_st = scrub_foreign_lore_text(
+                        raw_st,
+                        official_roster,
+                        active_premise=combined_premise,
+                        extra_allowed_terms=extra_terms,
+                    )
+                    if removed_st and cleaned_st != raw_st:
+                        setattr(st, st_attr, cleaned_st)
+                        for name in removed_st:
+                            if name not in char_removed:
+                                char_removed.append(name)
+
+        if char_removed:
             meta = _parse_json_dict(ch.sheet_metadata)
             imp_meta = dict(meta.get("imported_from_bank") or {}) if isinstance(meta.get("imported_from_bank"), dict) else {}
             prev_scrubbed = list(imp_meta.get("lore_scrubbed") or [])
-            for name in removed:
+            for name in char_removed:
                 if name not in prev_scrubbed:
                     prev_scrubbed.append(name)
             imp_meta["lore_scrubbed"] = prev_scrubbed
-            imp_meta.setdefault("original_narrative_summary", raw_sum)
+            if isinstance(raw_sum, str) and raw_sum.strip():
+                imp_meta.setdefault("original_narrative_summary", raw_sum)
             meta["imported_from_bank"] = imp_meta
             ch.sheet_metadata = meta
             flag_modified(ch, "sheet_metadata")
@@ -1113,7 +1168,7 @@ async def resanitize_imported_characters_async(
                 {
                     "character_id": str(ch.id),
                     "name": ch.name,
-                    "removed_foreign_names": removed,
+                    "removed_foreign_names": char_removed,
                 }
             )
 

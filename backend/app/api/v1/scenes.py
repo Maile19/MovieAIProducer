@@ -16,7 +16,7 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -2457,6 +2457,76 @@ async def _generate_blueprint_treatment_impl(
     # selected_treatment paths, and batch-write inherits it by delegating
     # to this handler.
     if payload.clear_existing:
+        from backend.app.domain.storyline_template import CROSS_CHUNK_LEDGER_KEY
+        from backend.app.infrastructure.database.models.flow import (
+            FlowImageJobModel,
+            SceneRenderBatchModel,
+        )
+        from backend.app.services.character_bank_sync import (
+            resanitize_imported_characters_async,
+        )
+
+        project.settings.pop(CROSS_CHUNK_LEDGER_KEY, None)
+        if isinstance(project.settings.get("treatment"), dict):
+            project.settings["treatment"]["act_summaries"] = {}
+        flag_modified(project, "settings")
+
+        # Delete/normalize every row that references the project's scenes but
+        # is not covered by a cascading FK (dialogue cache, flow jobs, render
+        # batches) so a replace leaves no stale pointers or orphan work.
+        project_scene_ids = select(SceneModel.id).where(SceneModel.project_id == project.id)
+        now_utc = datetime.now(timezone.utc)
+        await session.execute(
+            update(FlowImageJobModel)
+            .where(
+                FlowImageJobModel.project_id == project.id,
+                FlowImageJobModel.status.in_(("queued", "processing", "waiting_parent", "muse_queued")),
+            )
+            .values(
+                status="cancelled",
+                error_message="Scenes replaced (clear_existing)",
+                completed_at=now_utc,
+            )
+        )
+        await session.execute(
+            update(FlowImageJobModel)
+            .where(FlowImageJobModel.project_id == project.id)
+            .values(scene_id=None, shot_id=None, prompt_scene_id=None, prompt_shot_id=None)
+        )
+        await session.execute(
+            update(SceneRenderBatchModel)
+            .where(SceneRenderBatchModel.project_id == project.id)
+            .values(
+                current_scene_id=None,
+                current_scene_number=None,
+                current_shot_id=None,
+                current_shot_number=None,
+                active_flow_job_id=None,
+            )
+        )
+        await session.execute(
+            update(SceneRenderBatchModel)
+            .where(
+                SceneRenderBatchModel.project_id == project.id,
+                SceneRenderBatchModel.status == "running",
+            )
+            .values(status="cancelled", last_error="Scenes replaced (clear_existing)", completed_at=now_utc)
+        )
+        await session.execute(
+            update(CharacterStateModel)
+            .where(CharacterStateModel.scene_id.in_(project_scene_ids))
+            .values(scene_id=None)
+        )
+        await session.execute(
+            delete(DialogueCalibrationCacheModel).where(
+                DialogueCalibrationCacheModel.scene_id.in_(project_scene_ids)
+            )
+        )
+        # Scrub cross-universe lore from bank-imported characters (summary +
+        # state rows) in the same transaction as the scene clear.
+        await resanitize_imported_characters_async(
+            session, project.id, active_premise=payload.premise, commit=False
+        )
         await session.execute(delete(SceneModel).where(SceneModel.project_id == project.id))
     await session.commit()
 

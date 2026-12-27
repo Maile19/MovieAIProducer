@@ -356,12 +356,39 @@ def find_mentioned_roster_characters(
                 text_parts.append(val)
     combined = "\n".join(text_parts)
     if combined:
+        # Build unambiguous single-token aliases (e.g. "Kiran" -> "Kiran Vaelen",
+        # "Borek" -> "Borek the Iron-Bound") so prose using a character's given
+        # name still reconciles into characters_present.
+        _generic_titles = {
+            "the", "and", "master", "high", "inquisitor", "lord", "lady",
+            "king", "queen", "prince", "princess", "captain", "general",
+            "commander", "elder", "warden", "iron", "bound", "saint",
+        }
+        token_owners: dict[str, list[str]] = {}
+        for name in clean_roster:
+            for tok in re.split(r"[\s\-_]+", name):
+                low = tok.strip().lower()
+                if len(low) >= 3 and low not in _generic_titles:
+                    owners = token_owners.setdefault(low, [])
+                    if name not in owners:
+                        owners.append(name)
+        unique_alias_to_name = {
+            tok: owners[0] for tok, owners in token_owners.items() if len(owners) == 1
+        }
+
         for name in clean_roster:
             if name in mentioned:
                 continue
             pattern = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE)
             if pattern.search(combined):
                 _add(name)
+                continue
+            for tok, owner in unique_alias_to_name.items():
+                if owner == name:
+                    tok_pat = re.compile(rf"(?<!\w){re.escape(tok)}(?!\w)", re.IGNORECASE)
+                    if tok_pat.search(combined):
+                        _add(name)
+                        break
 
     return mentioned
 

@@ -44,6 +44,7 @@ TIME_PATTERNS = [
     "EVENING",
     "DAWN",
     "DUSK",
+    "ECLIPSE",
     "NIGHT",
     "DAY",
 ]
@@ -94,6 +95,13 @@ def _canonical_character_name(name: Any, roster_names: List[str] | None = None) 
 
 
 def extract_time_of_day(title: str, location: str) -> str:
+    for raw in (location, title):
+        text = str(raw or "").strip()
+        if " - " in text:
+            tail = text.rsplit(" - ", 1)[-1].upper()
+            for token in TIME_PATTERNS:
+                if re.search(rf"\b{re.escape(token)}\b", tail):
+                    return token
     combined = f"{title} {location}".upper()
     for token in TIME_PATTERNS:
         if re.search(rf"\b{re.escape(token)}\b", combined):
@@ -299,6 +307,28 @@ def _optimize_payload(
                             "foreign_names": removed,
                         }
                     )
+            ch_states = ch.get("states")
+            if isinstance(ch_states, list):
+                for st_idx, st in enumerate(ch_states):
+                    if not isinstance(st, dict):
+                        continue
+                    for st_field in ("state_label", "label", "wardrobe", "injuries_and_wear", "wear", "expression_anchor", "expression"):
+                        raw_st = st.get(st_field)
+                        if isinstance(raw_st, str) and raw_st.strip():
+                            cleaned_st, removed_st = scrub_foreign_lore_text(
+                                raw_st,
+                                official_roster,
+                                active_premise=_active_premise,
+                                extra_allowed_terms=_extra_allowed_terms,
+                            )
+                            if removed_st:
+                                st[st_field] = cleaned_st
+                                lore_drift_findings.append(
+                                    {
+                                        "location": f"character:{ch['name']}.states[{st_idx}].{st_field}",
+                                        "foreign_names": removed_st,
+                                    }
+                                )
 
     data["characters"] = copy.deepcopy(clean_chars)
     if use_nested_storyline:
@@ -689,14 +719,13 @@ def _optimize_payload(
                 ba["unknown_speakers"] = []
                 ba["unmapped_scenes"] = []
 
-    if lore_drift_findings:
-        audit_block = {
-            "scrubbed_count": len(lore_drift_findings),
-            "findings": lore_drift_findings,
-        }
-        data["lore_drift_audit"] = audit_block
-        if use_nested_storyline:
-            storyline["lore_drift_audit"] = copy.deepcopy(audit_block)
+    audit_block = {
+        "scrubbed_count": len(lore_drift_findings),
+        "findings": lore_drift_findings,
+    }
+    data["lore_drift_audit"] = audit_block
+    if use_nested_storyline:
+        storyline["lore_drift_audit"] = copy.deepcopy(audit_block)
 
     return data
 

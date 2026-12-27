@@ -968,6 +968,26 @@ def sanitize_imported_character_payload(
                 for name in found:
                     if name not in removed:
                         removed.append(name)
+
+    states = char_dict.get("states")
+    if isinstance(states, list):
+        for st in states:
+            if not isinstance(st, dict):
+                continue
+            for st_field in ("state_label", "label", "wardrobe", "injuries_and_wear", "wear", "expression_anchor", "expression"):
+                st_val = st.get(st_field)
+                if isinstance(st_val, str) and st_val.strip():
+                    cleaned_st, found_st = scrub_foreign_lore_text(
+                        st_val,
+                        official_roster,
+                        active_premise=active_premise,
+                        extra_allowed_terms=extra_allowed_terms,
+                    )
+                    if found_st:
+                        st[st_field] = cleaned_st
+                        for name in found_st:
+                            if name not in removed:
+                                removed.append(name)
     return char_dict, removed
 
 

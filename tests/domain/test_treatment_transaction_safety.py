@@ -18,6 +18,7 @@ from backend.app.api.v1.scenes import (
     BlueprintTreatmentRequest,
     generate_blueprint_treatment,
 )
+from backend.app.infrastructure.database.models.story import SceneModel
 
 
 class _FakeColdOpen:
@@ -73,7 +74,7 @@ def _session(state):
     session = MagicMock()
 
     async def _execute(stmt):
-        if getattr(stmt, "is_delete", False):
+        if getattr(stmt, "is_delete", False) and getattr(stmt, "table", None) == SceneModel.__table__:
             state["delete_executed"] = True
             state["delete_calls"] += 1
             state["scene_count"] = 0
