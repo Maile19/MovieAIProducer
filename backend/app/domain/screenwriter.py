@@ -5741,6 +5741,12 @@ Return a strictly valid JSON object matching this schema:
                     f"(total {total_scenes} scene): {'; '.join(_beat_errors[:2])}",
                     level="warn",
                 )
+        from backend.app.domain.scene_beat_sheet import (
+            backfill_v61_psychological_fields,
+            reconcile_setup_payoff_graph,
+        )
+        reconcile_setup_payoff_graph(_beats)
+        backfill_v61_psychological_fields(_beats)
         parsed["scene_beat_sheet"] = [b.model_dump(mode="json") for b in _beats]
         parsed["beat_sheet_source"] = _beat_source
         _causal_audit = causal_chain_audit(
@@ -7114,6 +7120,13 @@ Return valid JSON in this exact structure:
             label=f"scene range {start_scene}-{end_scene}",
         )
         _range_beats = beats_for_range(_all_beats, start_scene, end_scene)
+        if _range_beats:
+            from backend.app.domain.scene_beat_sheet import reconcile_setup_payoff_graph
+
+            reconcile_setup_payoff_graph(
+                _range_beats,
+                known_scene_numbers=set(range(1, total_scenes + 1)),
+            )
         _beats_by_number = {b.scene_number: b for b in _range_beats}
 
         scene_duration = _determine_scene_duration(_act_for(start_scene), duration_mode)

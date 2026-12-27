@@ -245,6 +245,7 @@ async def test_transpile_with_rag_preserves_mpb_dna_and_attaches_refs():
     assert res["negative_prompt"] == sync_base["negative_prompt"]
     assert len(res["rag_references"]) == 1
     assert res["rag_references"][0]["shot_id"] == "vid_001_shot_001"
+    assert res["metadata"]["rag_references"] == res["rag_references"]
 
 
 def test_style_filter_sync_18_styles_and_legacy_mapping():

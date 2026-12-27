@@ -361,6 +361,11 @@ class LivePromptTranspiler:
         segment_syntax_overrides: dict[str, dict[str, str]] | None = None,
         cast_members: list[dict[str, Any]] | None = None,
         subjectless: bool = False,
+        genre: str | None = None,
+        act_number: int | None = None,
+        cold_open: bool = False,
+        dramatic_beat: str = "",
+        subtext: str = "",
     ) -> dict[str, Any]:
         target = provider_target.lower().strip()
         effective_compile_mode = _normalize_compile_mode(compile_mode)
@@ -559,12 +564,61 @@ class LivePromptTranspiler:
             effective_dialogue = dialogue
             effective_transition = transition_type
 
+        norm_transition = (effective_transition or "NONE").upper().strip()
+        raw_transition = (transition_type or "NONE").upper().strip()
+        if non_verbal and raw_transition == "NONE" and audio_lead_seconds is None:
+            j_offset = -1.2
+            l_offset = 1.0
+        elif norm_transition == "J_CUT":
+            j_offset = -abs(float(audio_lead_seconds)) if audio_lead_seconds is not None else (-1.2 if non_verbal else -1.0)
+            l_offset = None
+        elif norm_transition == "L_CUT":
+            j_offset = None
+            l_offset = abs(float(audio_lead_seconds)) if audio_lead_seconds is not None else (1.0 if non_verbal else 0.5)
+        else:
+            j_offset = None
+            l_offset = None
+
+        if duration_seconds is not None:
+            resolved_duration = round(min(10.0, max(1.0, float(duration_seconds))), 2)
+        elif normalized_segments:
+            # No explicit duration: the segment chain itself defines it.
+            resolved_duration = round(
+                min(10.0, max(1.0, float(normalized_segments[-1].end_sec))), 2
+            )
+        else:
+            resolved_duration = 10.0
+
         if target in ("veo", "google_veo", "google_flow", "flow"):
             cadence_tail = (
                 "Ultra-high definition, cohesive film grain, 24fps master print."
                 if style_family == "photorealistic"
                 else f"Master production fidelity, {medium['finish_texture']}."
             )
+            flow_extra_bits: list[str] = []
+            if target in ("google_flow", "flow"):
+                clean_genre = _clean_transpiler_str(genre)
+                clean_beat = _clean_transpiler_str(dramatic_beat)[:120]
+                clean_subtext = _clean_transpiler_str(subtext)[:120]
+                clean_dlg = _clean_transpiler_str(effective_dialogue)[:140]
+                if cold_open:
+                    flow_extra_bits.append("[COLD OPEN]")
+                if act_number is not None:
+                    flow_extra_bits.append(f"Act {int(act_number)}")
+                if clean_genre:
+                    flow_extra_bits.append(f"Genre: {clean_genre}")
+                if clean_beat:
+                    flow_extra_bits.append(f"Beat: {clean_beat}")
+                if clean_subtext:
+                    flow_extra_bits.append(f"Subtext: {clean_subtext}")
+                if clean_dlg:
+                    flow_extra_bits.append(f'Dialogue cue: "{clean_dlg}"')
+                pacing_bit = f"Pacing: {resolved_duration}s"
+                if norm_transition != "NONE":
+                    lead_str = f", lead {audio_lead_seconds}s" if audio_lead_seconds is not None else ""
+                    pacing_bit += f" ({norm_transition}{lead_str})"
+                flow_extra_bits.append(pacing_bit)
+            flow_extra_suffix = f" {' | '.join(flow_extra_bits)}." if flow_extra_bits else ""
             positive = (
                 f"Cinematic movie shot in {aspect_ratio}. "
                 f"Camera: {camera_name} ({camera_code}), {lens_spec}, composition: {comp_name} ({comp_code}). "
@@ -573,7 +627,7 @@ class LivePromptTranspiler:
                 f"Lighting: {light_spec}. "
                 f"Motion dynamics: {speed_name} ({speed_code}), {fg_bg_text}. "
                 f"Visual Style: {style_name} ({style_code}){style_suffix}. "
-                f"{cadence_tail}"
+                f"{cadence_tail}{flow_extra_suffix}"
             )
             negative = (
                 "low quality, blurry, distorted hands, extra limbs, watermark, "
@@ -750,31 +804,6 @@ class LivePromptTranspiler:
         sanitized_negs = sanitize_negative_prompts_for_style([negative], style_code)
         negative = ", ".join(sanitized_negs)
 
-        norm_transition = (effective_transition or "NONE").upper().strip()
-        raw_transition = (transition_type or "NONE").upper().strip()
-        if non_verbal and raw_transition == "NONE" and audio_lead_seconds is None:
-            j_offset = -1.2
-            l_offset = 1.0
-        elif norm_transition == "J_CUT":
-            j_offset = -abs(float(audio_lead_seconds)) if audio_lead_seconds is not None else (-1.2 if non_verbal else -1.0)
-            l_offset = None
-        elif norm_transition == "L_CUT":
-            j_offset = None
-            l_offset = abs(float(audio_lead_seconds)) if audio_lead_seconds is not None else (1.0 if non_verbal else 0.5)
-        else:
-            j_offset = None
-            l_offset = None
-
-        if duration_seconds is not None:
-            resolved_duration = round(min(10.0, max(1.0, float(duration_seconds))), 2)
-        elif normalized_segments:
-            # No explicit duration: the segment chain itself defines it.
-            resolved_duration = round(
-                min(10.0, max(1.0, float(normalized_segments[-1].end_sec))), 2
-            )
-        else:
-            resolved_duration = 10.0
-
         if target in ("comfyui", "sd35", "sd35_large", "huggingface", "sd35_large_hf"):
             engine_params = {"cfg_scale": 5.5 if "sd35" in target else 6.5, "steps": 28, "sampler": "dpmpp_2m"}
         elif target in ("flux", "flux_dev", "flux_schnell"):
@@ -873,6 +902,9 @@ class LivePromptTranspiler:
         segment_syntax_overrides: dict[str, dict[str, str]] | None = None,
         cast_members: list[dict[str, Any]] | None = None,
         subjectless: bool = False,
+        cold_open: bool = False,
+        dramatic_beat: str = "",
+        subtext: str = "",
     ) -> dict[str, Any]:
         """Compile prompt deterministically then enrich with Dual-RAG (8765 Director + 8766 Screenwriter)."""
         base = LivePromptTranspiler.transpile(
@@ -912,6 +944,11 @@ class LivePromptTranspiler:
             segment_syntax_overrides=segment_syntax_overrides,
             cast_members=cast_members,
             subjectless=subjectless,
+            genre=genre,
+            act_number=act_number,
+            cold_open=cold_open,
+            dramatic_beat=dramatic_beat,
+            subtext=subtext,
         )
 
         beat_parts = [p.strip() for p in (slugline, narrative_goal, action_description, env_dna) if p and p.strip()]
@@ -949,6 +986,7 @@ class LivePromptTranspiler:
         base["positive_prompt"] = enriched_positive
         base["positive"] = enriched_positive
         base["metadata"]["prompt_tokens_est"] = max(1, round(len(enriched_positive.split()) * 1.35))
+        rag_refs = [r for r in (rag_refs or []) if r is not None]
         base["rag_references"] = rag_refs
         base["metadata"]["rag_references"] = rag_refs
         base["metadata"]["screenwriter_cues"] = sw_cues_text or None
@@ -1012,6 +1050,11 @@ class LivePromptTranspiler:
                 compile_mode=compile_mode,
                 is_oner=is_oner,
                 segment_syntax_overrides=segment_syntax_overrides,
+                genre=genre,
+                act_number=act_number,
+                cold_open=cold_open,
+                dramatic_beat=dramatic_beat,
+                subtext=subtext,
             )
             eng_pos = eng_res["positive_prompt"]
             if sw_cues_text:
