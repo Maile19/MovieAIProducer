@@ -3246,13 +3246,18 @@ export const api = {
     runBlueprintPipeline: async (
       projectId: string,
       payload: unknown,
-      variant: ExportPipelineVariant
+      variant: ExportPipelineVariant,
+      exportStatus?: Record<string, unknown>
     ): Promise<{ data: BlueprintPipelineResult }> => {
       return apiRequest<{ data: BlueprintPipelineResult }>(
         `/projects/${projectId}/export/blueprint-pipeline`,
         {
           method: "POST",
-          body: JSON.stringify({ variant, payload }),
+          body: JSON.stringify(
+            exportStatus
+              ? { variant, payload, export_status: exportStatus }
+              : { variant, payload }
+          ),
         }
       );
     },

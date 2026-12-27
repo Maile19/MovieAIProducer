@@ -15,6 +15,7 @@ import {
   EXPORT_PIPELINE_VARIANTS,
   canDownloadDraftPipelineResult,
   canDownloadPipelineResult,
+  getPipelineGateState,
   type BlueprintPipelineResult,
   type ExportPipelineVariant,
 } from "@/lib/exportPipeline";
@@ -24,6 +25,7 @@ interface ExportPipelineModalProps {
   variant: ExportPipelineVariant;
   onClose: () => void;
   loadPayload: (variant: ExportPipelineVariant) => Promise<unknown>;
+  getVerificationSidecar?: (variant: ExportPipelineVariant) => Record<string, unknown> | undefined;
 }
 
 type Phase = "loading" | "running" | "done" | "error";
@@ -34,6 +36,7 @@ export default function ExportPipelineModal({
   variant,
   onClose,
   loadPayload,
+  getVerificationSidecar,
 }: ExportPipelineModalProps) {
   const [phase, setPhase] = useState<Phase>("loading");
   const [result, setResult] = useState<BlueprintPipelineResult | null>(null);
@@ -49,7 +52,13 @@ export default function ExportPipelineModal({
       const payload = await loadPayload(variant);
       if (seq !== runSeq.current) return;
       setPhase("running");
-      const res = await api.export.runBlueprintPipeline(projectId, payload, variant);
+      const sidecar = getVerificationSidecar?.(variant);
+      const res = await api.export.runBlueprintPipeline(
+        projectId,
+        payload,
+        variant,
+        sidecar
+      );
       if (seq !== runSeq.current) return;
       setResult(res.data);
       setPhase("done");
@@ -58,7 +67,7 @@ export default function ExportPipelineModal({
       setErrorMessage(err?.message || "Export pipeline failed.");
       setPhase("error");
     }
-  }, [loadPayload, projectId, variant]);
+  }, [getVerificationSidecar, loadPayload, projectId, variant]);
 
   useEffect(() => {
     void run();
@@ -70,6 +79,7 @@ export default function ExportPipelineModal({
   const busy = phase === "loading" || phase === "running";
   const canDownload = canDownloadPipelineResult(result);
   const canDownloadDraft = canDownloadDraftPipelineResult(result);
+  const gateState = result ? getPipelineGateState(result) : null;
   const variantLabel =
     EXPORT_PIPELINE_VARIANTS.find((v) => v.value === variant)?.title ?? variant;
 
@@ -131,7 +141,11 @@ export default function ExportPipelineModal({
           <span
             className={cn(
               "ml-auto font-mono font-bold",
-              result.certified ? "text-emerald-300" : "text-rose-300"
+              result.certified
+                ? "text-emerald-300"
+                : gateState === "draft_gate"
+                ? "text-amber-300"
+                : "text-rose-300"
             )}
           >
             {result.score}/100
@@ -187,12 +201,20 @@ export default function ExportPipelineModal({
         {result && !result.certified && (
           <div className="mt-3 space-y-1">
             <p className="text-xs font-bold text-amber-300">
-              Draft / Unverified — score {result.score}/100. Certified download is blocked; draft download remains available.
+              {gateState === "draft_gate"
+                ? `Structural validation passed (${result.score}/100) — Draft / Unverified gate active. Certified download requires a complete, judge-evaluated project; draft download remains available.`
+                : `Validation failed — score ${result.score}/100. Certified download is blocked; draft download remains available.`}
             </p>
             {result.validator.issues.length > 0 && (
               <div className="max-h-48 overflow-y-auto overscroll-contain rounded-lg bg-canvas border border-border p-2 space-y-1">
                 {result.validator.issues.map((issue, idx) => (
-                  <div key={`${issue.code}-${idx}`} className="text-[11px] text-rose-200">
+                  <div
+                    key={`${issue.code}-${idx}`}
+                    className={cn(
+                      "text-[11px]",
+                      issue.severity === "warning" ? "text-amber-200" : "text-rose-200"
+                    )}
+                  >
                     <span className="font-mono font-bold">{issue.code}</span>{" "}
                     <span className="text-obsidian-muted">({issue.path})</span> — {issue.message}
                   </div>

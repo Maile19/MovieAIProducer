@@ -13,6 +13,7 @@ import BlueprintModal from "@/components/scenes/BlueprintModal";
 import ExportPipelineModal from "@/components/export/ExportPipelineModal";
 import {
   buildExportVariantPayload,
+  extractVerificationSidecar,
   type ExportPipelineVariant,
 } from "@/lib/exportPipeline";
 import { normalizeStorylinePayload } from "@/lib/storylineImport";
@@ -333,9 +334,12 @@ export default function ScenesStoryboardPage() {
   // variant is shaped client-side from the full Export JSON package.
   // The payload then runs Optimizer -> Validator in the pipeline modal;
   // download stays gated on certification (no direct-download path).
+  const lastExportSidecarRef = React.useRef<Record<string, unknown> | undefined>(undefined);
+
   const loadExportVariantPayload = useCallback(
     async (variant: ExportPipelineVariant) => {
       if (variant === "template") {
+        lastExportSidecarRef.current = undefined;
         const template = await api.blueprint.getStorylineTemplate(
           projectId,
           confirmedStoryboardScale ?? undefined
@@ -343,6 +347,7 @@ export default function ScenesStoryboardPage() {
         return normalizeStorylinePayload(template).storyline ?? template;
       }
       const fullExport = await api.export.getProjectPackage(projectId, "json");
+      lastExportSidecarRef.current = extractVerificationSidecar(fullExport, variant);
       return buildExportVariantPayload(fullExport, variant);
     },
     [projectId, confirmedStoryboardScale]
@@ -1131,6 +1136,7 @@ export default function ScenesStoryboardPage() {
             variant={exportVariant}
             onClose={() => setExportVariant(null)}
             loadPayload={loadExportVariantPayload}
+            getVerificationSidecar={() => lastExportSidecarRef.current}
           />
         )}
       </div>

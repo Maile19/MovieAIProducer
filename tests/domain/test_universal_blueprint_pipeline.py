@@ -634,3 +634,55 @@ def test_phase3_director_sync_camera_and_lighting_slots():
     for entry in dsync.values():
         for key in ("shot_size", "camera_move", "focal_length", "lighting_key"):
             assert isinstance(entry.get(key), str) and entry[key].strip()
+
+
+def test_canonical_root_sidecar_certification_and_draft_gate_separation():
+    root_payload = _storyline(drift_casing=True)
+    # 1. Without sidecar: structural validation succeeds (100/100), certification stays draft_unverified.
+    no_sidecar = run_blueprint_pipeline(root_payload, variant="canonical_root")
+    assert no_sidecar["score"] == 100
+    assert no_sidecar["certified"] is False
+    assert no_sidecar["certification_status"] == "draft_unverified"
+    assert no_sidecar["stages"][1]["status"] == "succeeded"
+    assert no_sidecar["validator"]["issues"][0]["code"] == "export_status_not_evaluated"
+    assert no_sidecar["validator"]["issues"][0]["severity"] == "warning"
+
+    # 2. With partial/unevaluated sidecar: surfaces exact reason in warning, stays draft_unverified.
+    partial_req = BlueprintPipelineRequest(
+        payload=root_payload,
+        variant="canonical_root",
+        export_status={
+            "status": "DRAFT",
+            "certified": False,
+            "judge_status": "evaluated",
+            "effective_score": 92,
+            "reasons": ["incomplete screenplay: 45 of 50 scenes missing"],
+        },
+    )
+    with patch.object(export_api, "_resolve_project", new=AsyncMock(return_value=MagicMock())):
+        partial_res = asyncio.run(
+            run_export_blueprint_pipeline(
+                "p-1", partial_req, current_user=MagicMock(), session=MagicMock()
+            )
+        )["data"]
+    assert partial_res["certified"] is False
+    assert partial_res["certification_status"] == "draft_unverified"
+    assert partial_res["stages"][1]["status"] == "succeeded"
+    assert "45 of 50 scenes missing" in partial_res["validator"]["issues"][0]["message"]
+
+    # 3. With complete + evaluated sidecar: certifies at 100/100 while keeping canonical_root pure.
+    eval_req = BlueprintPipelineRequest(
+        payload=root_payload,
+        variant="canonical_root",
+        export_status=_evaluated_status(),
+    )
+    with patch.object(export_api, "_resolve_project", new=AsyncMock(return_value=MagicMock())):
+        eval_res = asyncio.run(
+            run_export_blueprint_pipeline(
+                "p-1", eval_req, current_user=MagicMock(), session=MagicMock()
+            )
+        )["data"]
+    assert eval_res["certified"] is True
+    assert eval_res["certification_status"] == "certified"
+    assert eval_res["score"] == 100
+    assert "export_status" not in eval_res["result_payload"]

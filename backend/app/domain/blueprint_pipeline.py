@@ -47,7 +47,12 @@ def _strict_pipeline_certification() -> bool:
         return True
 
 
-def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[str, Any]:
+def run_blueprint_pipeline(
+    payload: Any,
+    variant: str = "full_package",
+    *,
+    export_status_sidecar: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Optimize then validate one export payload; return the full report."""
     strict_cert = _strict_pipeline_certification()
     stages: list[dict[str, Any]] = []
@@ -119,7 +124,8 @@ def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[
         report["score"] = file_score
         structural_ok = bool(file_score == 100 and not report["issues"])
         if strict_cert:
-            exp = optimized.get("export_status") if isinstance(optimized, dict) else None
+            raw_exp = optimized.get("export_status") if isinstance(optimized, dict) else None
+            exp = raw_exp if isinstance(raw_exp, dict) else export_status_sidecar
             exp_ok = (
                 isinstance(exp, dict)
                 and exp.get("certified") is True
@@ -141,11 +147,22 @@ def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[
                             exp_target["status"] = "DRAFT_UNVERIFIED"
                         exp_target["watermark"] = "DRAFT / UNVERIFIED"
                 if structural_ok and not exp_ok and not report["issues"]:
+                    reasons = exp.get("reasons") if isinstance(exp, dict) else None
+                    reason_text = (
+                        "; ".join(str(r) for r in reasons if r)
+                        if isinstance(reasons, list) and reasons
+                        else ""
+                    )
+                    msg = (
+                        f"Draft / unverified: {reason_text}."
+                        if reason_text
+                        else "Draft / unverified: independent judge evaluation or export_status certification is missing."
+                    )
                     report["issues"].append(
                         {
-                            "severity": "error",
+                            "severity": "warning",
                             "code": "export_status_not_evaluated",
-                            "message": "Draft / unverified: independent judge evaluation or export_status certification is missing.",
+                            "message": msg,
                             "path": "$.export_status",
                         }
                     )
@@ -154,9 +171,14 @@ def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[
 
         report["certified"] = certified
         report["status"] = "pass" if certified else "fail"
+        certification_status = (
+            "certified"
+            if certified
+            else ("draft_unverified" if structural_ok else "failed")
+        )
         stages.append({
             "name": "validator",
-            "status": "succeeded" if certified else "failed",
+            "status": "succeeded" if structural_ok else "failed",
             "duration_ms": round((time.perf_counter() - started) * 1000, 2),
             "score": report["score"],
             "certified": certified,
@@ -166,6 +188,7 @@ def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[
         "variant": variant,
         "status": "pass" if report["certified"] else "fail",
         "certified": bool(report["certified"]),
+        "certification_status": certification_status,
         "score": report["score"],
         "stages": stages,
         "optimizer": {"status": "succeeded"},

@@ -66,6 +66,7 @@ export interface BlueprintPipelineResult {
   variant: string;
   status: string;
   certified: boolean;
+  certification_status?: "certified" | "draft_unverified" | "failed" | string;
   score: number;
   stages: BlueprintPipelineStage[];
   optimizer: { status: string };
@@ -77,6 +78,29 @@ export interface BlueprintPipelineResult {
     scene_count: number;
   };
   result_payload: unknown;
+}
+
+export type PipelineGateState = "certified" | "draft_gate" | "validation_failed";
+
+/** Distinguish structural validation failure from an unverified/partial draft gate. */
+export function getPipelineGateState(
+  result: BlueprintPipelineResult | null | undefined
+): PipelineGateState {
+  if (!result) return "validation_failed";
+  if (canDownloadPipelineResult(result)) return "certified";
+  if (result.certification_status === "draft_unverified") return "draft_gate";
+  const validatorStage = result.stages.find((s) => s.name === "validator");
+  const hasErrorIssue = result.validator.issues.some(
+    (issue) => issue.severity === "error"
+  );
+  if (
+    result.score === 100 &&
+    validatorStage?.status === "succeeded" &&
+    !hasErrorIssue
+  ) {
+    return "draft_gate";
+  }
+  return "validation_failed";
 }
 
 /** Certified download gate: only a certified 100/100 result with a payload passes. */
@@ -163,4 +187,28 @@ export function buildExportVariantPayload(
     if (key in fullExport) root[key] = fullExport[key];
   }
   return root;
+}
+
+/**
+ * Extract sidecar export_status for variants that intentionally strip
+ * export_status from the downloaded payload (canonical_root, data_storyline),
+ * so certified full-project exports can pass strict certification without
+ * polluting the downloaded file.
+ */
+export function extractVerificationSidecar(
+  fullExport: unknown,
+  variant: ExportPipelineVariant
+): Record<string, unknown> | undefined {
+  if (variant !== "canonical_root" && variant !== "data_storyline") {
+    return undefined;
+  }
+  if (!isRecord(fullExport)) return undefined;
+  if (isRecord(fullExport.export_status)) {
+    return fullExport.export_status;
+  }
+  const data = isRecord(fullExport.data) ? fullExport.data : undefined;
+  if (data && isRecord(data.export_status)) {
+    return data.export_status;
+  }
+  return undefined;
 }

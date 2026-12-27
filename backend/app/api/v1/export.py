@@ -896,6 +896,10 @@ class BlueprintPipelineRequest(BaseModel):
 
     variant: str = Field(default="full_package", description="Export variant label (echoed in the report)")
     payload: dict[str, Any] = Field(default_factory=dict, description="Storyline export payload to optimize + validate")
+    export_status: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional sidecar export_status for stripped variants (e.g. canonical_root)",
+    )
 
 
 @router.post("/projects/{project_id}/export/blueprint-pipeline", status_code=status.HTTP_200_OK)
@@ -914,7 +918,10 @@ async def run_export_blueprint_pipeline(
     """
     await _resolve_project(project_id, session, current_user=current_user)
     result = await run_in_threadpool(
-        run_blueprint_pipeline, request.payload, request.variant
+        run_blueprint_pipeline,
+        request.payload,
+        request.variant,
+        export_status_sidecar=request.export_status,
     )
     return {"data": result}
 

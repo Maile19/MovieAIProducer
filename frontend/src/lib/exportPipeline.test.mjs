@@ -7,6 +7,8 @@ import {
   buildExportVariantPayload,
   canDownloadDraftPipelineResult,
   canDownloadPipelineResult,
+  extractVerificationSidecar,
+  getPipelineGateState,
 } from "./exportPipeline.ts";
 
 function fullExport() {
@@ -115,5 +117,96 @@ describe("canDownloadDraftPipelineResult gate", () => {
       false
     );
     assert.equal(canDownloadDraftPipelineResult(null), false);
+  });
+});
+
+describe("extractVerificationSidecar & getPipelineGateState", () => {
+  it("extracts sidecar export_status only for stripped canonical variants", () => {
+    const pkg = fullExport();
+    assert.deepEqual(extractVerificationSidecar(pkg, "canonical_root"), { status: "DRAFT_UNVERIFIED" });
+    assert.deepEqual(extractVerificationSidecar(pkg, "data_storyline"), { status: "DRAFT_UNVERIFIED" });
+    assert.equal(extractVerificationSidecar(pkg, "full_package"), undefined);
+    assert.equal(extractVerificationSidecar(pkg, "legacy_data"), undefined);
+    assert.equal(extractVerificationSidecar(pkg, "template"), undefined);
+  });
+
+  it("distinguishes certified, draft_gate (100/100 structural), and validation_failed", () => {
+    assert.equal(
+      getPipelineGateState({
+        variant: "canonical_root",
+        status: "pass",
+        certified: true,
+        certification_status: "certified",
+        score: 100,
+        stages: [
+          { name: "optimizer", status: "succeeded" },
+          { name: "validator", status: "succeeded", score: 100, certified: true },
+        ],
+        optimizer: { status: "succeeded" },
+        validator: { score: 100, certified: true, status: "pass", issues: [], scene_count: 5 },
+        result_payload: { scenes: [] },
+      }),
+      "certified"
+    );
+    assert.equal(
+      getPipelineGateState({
+        variant: "canonical_root",
+        status: "fail",
+        certified: false,
+        certification_status: "draft_unverified",
+        score: 100,
+        stages: [
+          { name: "optimizer", status: "succeeded" },
+          { name: "validator", status: "succeeded", score: 100, certified: false },
+        ],
+        optimizer: { status: "succeeded" },
+        validator: {
+          score: 100,
+          certified: false,
+          status: "fail",
+          issues: [
+            {
+              severity: "warning",
+              code: "export_status_not_evaluated",
+              message: "Draft / unverified: incomplete screenplay",
+              path: "$.export_status",
+            },
+          ],
+          scene_count: 5,
+        },
+        result_payload: { scenes: [] },
+      }),
+      "draft_gate"
+    );
+    assert.equal(
+      getPipelineGateState({
+        variant: "canonical_root",
+        status: "fail",
+        certified: false,
+        certification_status: "failed",
+        score: 85,
+        stages: [
+          { name: "optimizer", status: "succeeded" },
+          { name: "validator", status: "failed", score: 85, certified: false },
+        ],
+        optimizer: { status: "succeeded" },
+        validator: {
+          score: 85,
+          certified: false,
+          status: "fail",
+          issues: [
+            {
+              severity: "error",
+              code: "missing_scene_numbers",
+              message: "[-10] Scene numbers gap",
+              path: "$",
+            },
+          ],
+          scene_count: 5,
+        },
+        result_payload: { scenes: [] },
+      }),
+      "validation_failed"
+    );
   });
 });
