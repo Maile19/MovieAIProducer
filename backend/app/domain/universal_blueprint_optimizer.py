@@ -262,6 +262,44 @@ def _optimize_payload(
     official_roster = [c["name"] for c in clean_chars]
     cast_count = len(official_roster)
 
+    from backend.app.domain.canon_sanitizer import scrub_foreign_lore_text
+
+    _treatment_obj = data.get("treatment") or (data.get("data") or {}).get("treatment") or {}
+    _active_premise = " ".join(
+        part
+        for part in (
+            str(project.get("premise") if isinstance(project, dict) else "" or "").strip(),
+            str(storyline.get("premise") if isinstance(storyline, dict) else "" or "").strip(),
+            str(data.get("premise") or "").strip(),
+            str(_treatment_obj.get("premise") if isinstance(_treatment_obj, dict) else "" or "").strip(),
+            str(_treatment_obj.get("logline") if isinstance(_treatment_obj, dict) else "" or "").strip(),
+        )
+        if part
+    )
+    _extra_allowed_terms = [
+        str(project.get("title") if isinstance(project, dict) else "" or "").strip(),
+        str(storyline.get("title") if isinstance(storyline, dict) else "" or "").strip(),
+    ]
+    lore_drift_findings: List[Dict[str, Any]] = []
+    if official_roster:
+        for ch in clean_chars:
+            raw_sum = ch.get("narrative_summary")
+            if isinstance(raw_sum, str) and raw_sum.strip():
+                cleaned_sum, removed = scrub_foreign_lore_text(
+                    raw_sum,
+                    official_roster,
+                    active_premise=_active_premise,
+                    extra_allowed_terms=_extra_allowed_terms,
+                )
+                if removed:
+                    ch["narrative_summary"] = cleaned_sum
+                    lore_drift_findings.append(
+                        {
+                            "location": f"character:{ch['name']}.narrative_summary",
+                            "foreign_names": removed,
+                        }
+                    )
+
     data["characters"] = copy.deepcopy(clean_chars)
     if use_nested_storyline:
         storyline["characters"] = copy.deepcopy(clean_chars)
@@ -293,6 +331,26 @@ def _optimize_payload(
         sc["beat_goal"] = clean_boilerplate(sc.get("beat_goal", ""))
         if not sc["beat_goal"] and snum in beat_map:
             sc["beat_goal"] = clean_boilerplate(beat_map[snum].get("narrative_goal", ""))
+
+        if official_roster:
+            scene_allowed = [*_extra_allowed_terms, title, location]
+            for lore_field in ("beat_goal", "narrative_goal", "plot_summary", "conflict"):
+                raw_val = sc.get(lore_field)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    cleaned_val, removed = scrub_foreign_lore_text(
+                        raw_val,
+                        official_roster,
+                        active_premise=_active_premise,
+                        extra_allowed_terms=scene_allowed,
+                    )
+                    if removed:
+                        sc[lore_field] = cleaned_val
+                        lore_drift_findings.append(
+                            {
+                                "location": f"scene:{snum}.{lore_field}",
+                                "foreign_names": removed,
+                            }
+                        )
 
         cp = sc.get("characters_present", [])
         if isinstance(cp, list) and official_roster:
@@ -630,6 +688,15 @@ def _optimize_payload(
                 ba["registry_size"] = cast_count
                 ba["unknown_speakers"] = []
                 ba["unmapped_scenes"] = []
+
+    if lore_drift_findings:
+        audit_block = {
+            "scrubbed_count": len(lore_drift_findings),
+            "findings": lore_drift_findings,
+        }
+        data["lore_drift_audit"] = audit_block
+        if use_nested_storyline:
+            storyline["lore_drift_audit"] = copy.deepcopy(audit_block)
 
     return data
 

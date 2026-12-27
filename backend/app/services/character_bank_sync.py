@@ -20,6 +20,7 @@ from sqlalchemy.orm.attributes import flag_modified
 import structlog
 
 from backend.app.core.config import get_settings
+from backend.app.domain.canon_sanitizer import scrub_foreign_lore_text
 from backend.app.infrastructure.database.models.character import (
     CharacterModel,
     CharacterStateModel,
@@ -910,13 +911,57 @@ async def clone_bank_character_to_project_async(
     final_name = (override_name or bank_char.name or "Imported Character").strip()[:128]
     final_role = (override_role or bank_char.role or "PROTAGONIST").strip().upper()[:64]
 
+    # Scrub cross-universe foreign character references from the bank's
+    # narrative_summary against the target project's cast + active premise.
+    target_project = (
+        await session.execute(select(ProjectModel).where(ProjectModel.id == target_project_id))
+    ).scalar_one_or_none()
+    existing_names = [
+        str(n).strip()
+        for (n,) in (
+            await session.execute(
+                select(CharacterModel.name).where(CharacterModel.project_id == target_project_id)
+            )
+        ).all()
+        if str(n or "").strip()
+    ]
+    if final_name and final_name not in existing_names:
+        existing_names.append(final_name)
+    _target_settings = (target_project.settings if target_project and isinstance(target_project.settings, dict) else {})
+    _target_treatment = _target_settings.get("treatment") if isinstance(_target_settings.get("treatment"), dict) else {}
+    _target_premise = " ".join(
+        p
+        for p in (
+            str(_target_settings.get("synopsis") or "").strip(),
+            str(_target_settings.get("premise") or "").strip(),
+            str(_target_treatment.get("premise") or "").strip(),
+            str(_target_treatment.get("logline") or "").strip(),
+        )
+        if p
+    )
+    _extra_terms = [
+        str(getattr(target_project, "title", "") or "").strip() if target_project else "",
+        str(_target_settings.get("setting") or "").strip(),
+    ]
+    raw_summary = bank_char.narrative_summary
+    scrubbed_summary, removed_foreign = scrub_foreign_lore_text(
+        raw_summary,
+        existing_names,
+        active_premise=_target_premise,
+        extra_allowed_terms=_extra_terms,
+    )
+    if removed_foreign:
+        cloned_meta["imported_from_bank"]["lore_scrubbed"] = removed_foreign
+        if isinstance(raw_summary, str) and raw_summary.strip():
+            cloned_meta["imported_from_bank"]["original_narrative_summary"] = raw_summary
+
     new_char = CharacterModel(
         id=new_char_id,
         project_id=target_project_id,
         name=final_name,
         role=final_role,
         base_prompt=bank_char.base_prompt,
-        narrative_summary=bank_char.narrative_summary,
+        narrative_summary=scrubbed_summary if removed_foreign else bank_char.narrative_summary,
         voice_dna_profile=bank_char.voice_dna_profile,
         dna_seed=seed_val,
         closeup_image_url=cloned_slot_urls.get("closeup"),
@@ -990,6 +1035,97 @@ async def clone_bank_character_to_project_async(
         await session.refresh(st)
 
     return new_char, created_states
+
+
+async def resanitize_imported_characters_async(
+    session: AsyncSession,
+    project_id: uuid.UUID,
+    *,
+    active_premise: str | None = None,
+    commit: bool = True,
+) -> dict[str, Any]:
+    """Re-sanitize existing bank-imported characters on a project against its active roster & premise.
+
+    Preserves ``id`` (character_id), ``imported_from_bank_id``, and ``voice_dna_profile``.
+    """
+    project = (
+        await session.execute(select(ProjectModel).where(ProjectModel.id == project_id))
+    ).scalar_one_or_none()
+    if not project:
+        return {"project_id": str(project_id), "checked_count": 0, "updated_count": 0, "updated": []}
+
+    settings_dict = project.settings if isinstance(project.settings, dict) else {}
+    treatment = settings_dict.get("treatment") if isinstance(settings_dict.get("treatment"), dict) else {}
+    combined_premise = " ".join(
+        p
+        for p in (
+            str(active_premise or "").strip(),
+            str(settings_dict.get("synopsis") or "").strip(),
+            str(settings_dict.get("premise") or "").strip(),
+            str(treatment.get("premise") or "").strip(),
+            str(treatment.get("logline") or "").strip(),
+        )
+        if p
+    )
+    extra_terms = [
+        str(getattr(project, "title", "") or "").strip(),
+        str(settings_dict.get("setting") or "").strip(),
+    ]
+
+    all_chars = list(
+        (
+            await session.execute(
+                select(CharacterModel).where(CharacterModel.project_id == project_id)
+            )
+        ).scalars().all()
+    )
+    official_roster = [str(c.name).strip() for c in all_chars if str(getattr(c, "name", "") or "").strip()]
+
+    checked_count = 0
+    updated: list[dict[str, Any]] = []
+    for ch in all_chars:
+        if not getattr(ch, "imported_from_bank_id", None):
+            continue
+        checked_count += 1
+        raw_sum = getattr(ch, "narrative_summary", None)
+        if not isinstance(raw_sum, str) or not raw_sum.strip():
+            continue
+        cleaned_sum, removed = scrub_foreign_lore_text(
+            raw_sum,
+            official_roster,
+            active_premise=combined_premise,
+            extra_allowed_terms=extra_terms,
+        )
+        if removed and cleaned_sum != raw_sum:
+            ch.narrative_summary = cleaned_sum
+            meta = _parse_json_dict(ch.sheet_metadata)
+            imp_meta = dict(meta.get("imported_from_bank") or {}) if isinstance(meta.get("imported_from_bank"), dict) else {}
+            prev_scrubbed = list(imp_meta.get("lore_scrubbed") or [])
+            for name in removed:
+                if name not in prev_scrubbed:
+                    prev_scrubbed.append(name)
+            imp_meta["lore_scrubbed"] = prev_scrubbed
+            imp_meta.setdefault("original_narrative_summary", raw_sum)
+            meta["imported_from_bank"] = imp_meta
+            ch.sheet_metadata = meta
+            flag_modified(ch, "sheet_metadata")
+            updated.append(
+                {
+                    "character_id": str(ch.id),
+                    "name": ch.name,
+                    "removed_foreign_names": removed,
+                }
+            )
+
+    if updated and commit:
+        await session.commit()
+
+    return {
+        "project_id": str(project_id),
+        "checked_count": checked_count,
+        "updated_count": len(updated),
+        "updated": updated,
+    }
 
 
 async def cleanup_bank_snapshot_files_async(

@@ -753,5 +753,224 @@ def generation_audit(
     }
 
 
+# ---------------------------------------------------------------------------
+# Imported Character Bank & Cross-Universe Lore-Drift Guard
+# ---------------------------------------------------------------------------
+
+_LORE_NON_NAME_WORDS: frozenset[str] = frozenset(
+    {
+        # Articles, pronouns, conjunctions, prepositions, auxiliaries
+        "the", "a", "an", "and", "or", "but", "nor", "for", "yet", "so",
+        "in", "on", "at", "to", "from", "by", "with", "of", "into", "onto",
+        "upon", "through", "over", "under", "between", "among", "against",
+        "before", "after", "during", "while", "since", "until", "without",
+        "within", "across", "behind", "beside", "beyond", "around", "toward",
+        "towards", "he", "she", "it", "they", "we", "you", "i", "his", "her",
+        "hers", "its", "their", "theirs", "our", "your", "my", "him", "them",
+        "who", "whom", "whose", "which", "that", "this", "these", "those",
+        "what", "when", "where", "why", "how", "as", "if", "than", "then",
+        "not", "no", "yes", "all", "each", "every", "both", "few", "more",
+        "most", "other", "some", "such", "only", "own", "same", "too", "very",
+        "just", "now", "here", "there", "still", "even", "also", "already",
+        "never", "always", "once", "twice", "must", "can", "could", "will",
+        "would", "shall", "should", "may", "might", "do", "does", "did",
+        "is", "are", "was", "were", "be", "been", "being", "have", "has",
+        "had", "having",
+        # Cinematic / production / structural terms
+        "act", "scene", "scenes", "state", "sfx", "vocalization", "int", "ext",
+        "day", "night", "dawn", "dusk", "morning", "evening", "afternoon",
+        "continuous", "fade", "cut", "dissolve", "pan", "tilt", "zoom", "close",
+        "wide", "medium", "shot", "frame", "camera", "lens", "style", "voice",
+        "dna", "non", "verbal", "mode", "none", "protagonist", "antagonist",
+        "supporting", "cast", "roster", "ensemble", "character", "characters",
+        "wardrobe", "lighting", "palette", "shadow", "shadows", "light",
+        # Common capitalized roles / titles / descriptors
+        "master", "high", "inquisitor", "lord", "lady", "king", "queen",
+        "prince", "princess", "duke", "duchess", "knight", "captain",
+        "general", "commander", "warden", "elder", "oracle", "archon",
+        "emperor", "empress", "chancellor", "minister", "bishop", "priest",
+        "priestess", "monk", "scholar", "guard", "sentinel", "scribe",
+        "iron", "bound", "order", "council", "empire", "kingdom", "republic",
+        "house", "clan", "guild", "citadel", "sanctum", "temple", "cathedral",
+        "tower", "fortress", "keep", "hall", "chamber", "throne", "vault",
+        "crown", "seal", "oath", "trial", "edict", "archive", "codex",
+        "north", "south", "east", "west", "northern", "southern", "eastern",
+        "western", "ancient", "old", "new", "first", "second", "third", "final",
+        "former", "deceased", "fallen", "broken", "sacred", "dark", "black",
+        "white", "red", "gold", "silver", "crimson", "obsidian", "ash",
+        # Days / months
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+        "sunday", "january", "february", "march", "april", "june", "july",
+        "august", "september", "october", "november", "december",
+    }
+)
+
+_POSSESSIVE_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})(?:'s|’s)\b")
+_PAIRED_NAMES_RE = re.compile(r"\b([A-Z][a-z]{2,})\s+and\s+([A-Z][a-z]{2,})\b")
+_PROPER_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})\b")
+
+
+def _build_allowed_lore_tokens(
+    official_roster: Iterable[str] | None,
+    active_premise: str = "",
+    extra_allowed_terms: Iterable[str] | None = None,
+) -> set[str]:
+    """Collect lowercase tokens permitted in character summaries & scene prose."""
+    allowed: set[str] = set(_LORE_NON_NAME_WORDS)
+    for name in official_roster or []:
+        clean = str(name or "").strip()
+        if not clean:
+            continue
+        allowed.add(clean.lower())
+        for tok in re.split(r"[\s\-_]+", clean):
+            if tok:
+                allowed.add(tok.lower())
+    for source_text in [active_premise, *(extra_allowed_terms or [])]:
+        txt = str(source_text or "")
+        if not txt:
+            continue
+        for match in _PROPER_NAME_RE.finditer(txt):
+            allowed.add(match.group(1).lower())
+        for tok in re.split(r"[\s\-_.,;:!?()\"']+", txt):
+            if tok and tok[0].isupper():
+                allowed.add(tok.lower())
+    return allowed
+
+
+def extract_foreign_character_references(
+    text: str | None,
+    official_roster: Iterable[str] | None,
+    *,
+    active_premise: str = "",
+    extra_allowed_terms: Iterable[str] | None = None,
+) -> list[str]:
+    """Return proper-name references in ``text`` not grounded in roster or premise."""
+    src = str(text or "")
+    if not src.strip() or not official_roster:
+        return []
+    allowed = _build_allowed_lore_tokens(
+        official_roster,
+        active_premise=active_premise,
+        extra_allowed_terms=extra_allowed_terms,
+    )
+    found: list[str] = []
+
+    def _record(cand: str) -> None:
+        if cand.lower() in allowed:
+            return
+        if cand not in found:
+            found.append(cand)
+
+    # 1. Possessives anywhere in text (e.g. "Kaelen's deceased master")
+    for m in _POSSESSIVE_NAME_RE.finditer(src):
+        _record(m.group(1))
+
+    # 2. Paired proper names (e.g. "Kaelen and Seraphine")
+    for m in _PAIRED_NAMES_RE.finditer(src):
+        _record(m.group(1))
+        _record(m.group(2))
+
+    # 3. Mid-sentence capitalized proper names (skip sentence-initial words
+    # and words immediately following ':' or '[' to avoid false positives on
+    # normal prose starters or stage tags).
+    for m in _PROPER_NAME_RE.finditer(src):
+        cand = m.group(1)
+        if cand.lower() in allowed:
+            continue
+        before = src[: m.start()].rstrip()
+        if not before or before[-1] in ".!?:[\n":
+            continue
+        _record(cand)
+
+    return found
+
+
+def scrub_foreign_lore_text(
+    text: str | None,
+    official_roster: Iterable[str] | None,
+    *,
+    active_premise: str = "",
+    extra_allowed_terms: Iterable[str] | None = None,
+) -> tuple[str, list[str]]:
+    """Deterministically scrub foreign character names from narrative/scene text.
+
+    Preserves non-foreign traits and grammar while removing cross-universe
+    proper names that are absent from ``official_roster`` and ``active_premise``.
+    Returns ``(cleaned_text, foreign_names_removed)``.
+    """
+    src = str(text or "")
+    foreign = extract_foreign_character_references(
+        src,
+        official_roster,
+        active_premise=active_premise,
+        extra_allowed_terms=extra_allowed_terms,
+    )
+    if not foreign:
+        return src, []
+
+    cleaned = src
+    foreign_alt = "|".join(re.escape(n) for n in sorted(foreign, key=len, reverse=True))
+
+    # 1. Paired foreign names: "Kaelen and Seraphine" -> "former companions"
+    cleaned = re.sub(
+        rf"\b(?:{foreign_alt})\s+and\s+(?:{foreign_alt})\b",
+        "former companions",
+        cleaned,
+    )
+
+    # 2. Possessives: "Kaelen's deceased master" -> "a deceased master"
+    cleaned = re.sub(
+        rf"\b(?:{foreign_alt})(?:'s|’s)\b",
+        "a",
+        cleaned,
+    )
+
+    # 3. Remaining standalone foreign names
+    cleaned = re.sub(
+        rf"\b(?:{foreign_alt})\b",
+        "an outsider",
+        cleaned,
+    )
+
+    # Tidy spacing and duplicate articles ("a an outsider" -> "an outsider")
+    cleaned = re.sub(r"\b(?:a|the)\s+an outsider\b", "an outsider", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    return cleaned, foreign
+
+
+def sanitize_imported_character_payload(
+    char_dict: dict[str, Any],
+    official_roster: Iterable[str] | None,
+    *,
+    active_premise: str = "",
+    extra_allowed_terms: Iterable[str] | None = None,
+    force: bool = False,
+) -> tuple[dict[str, Any], list[str]]:
+    """Scrub foreign lore from an imported character dict without touching IDs or Voice DNA."""
+    if not isinstance(char_dict, dict):
+        return char_dict, []
+    is_imported = bool(char_dict.get("imported_from_bank_id"))
+    if not is_imported and not force:
+        return char_dict, []
+
+    removed: list[str] = []
+    for field in ("narrative_summary", "narrative_profile"):
+        val = char_dict.get(field)
+        if isinstance(val, str) and val.strip():
+            cleaned, found = scrub_foreign_lore_text(
+                val,
+                official_roster,
+                active_premise=active_premise,
+                extra_allowed_terms=extra_allowed_terms,
+            )
+            if found:
+                char_dict[field] = cleaned
+                for name in found:
+                    if name not in removed:
+                        removed.append(name)
+    return char_dict, removed
+
+
+
 
 

@@ -4348,6 +4348,15 @@ OUTPUT SCHEMA (STRICT valid JSON only):
                 key = name.lower()
                 existing = merged_by_name.get(key, {"name": name, "states": []})
                 existing["name"] = name
+                _cid = c.get("character_id") or c.get("id") or existing.get("character_id")
+                if _cid:
+                    existing["character_id"] = str(_cid).strip()
+                _bank_id = c.get("imported_from_bank_id") or existing.get("imported_from_bank_id")
+                if _bank_id:
+                    existing["imported_from_bank_id"] = str(_bank_id).strip()
+                _dlg_mode = c.get("dialogue_mode") or existing.get("dialogue_mode")
+                if _dlg_mode:
+                    existing["dialogue_mode"] = str(_dlg_mode).strip()
                 existing["role"] = c.get("role") or existing.get("role") or "Cast"
                 existing["narrative_summary"] = (
                     c.get("narrative_summary")
@@ -4381,6 +4390,36 @@ OUTPUT SCHEMA (STRICT valid JSON only):
             # register instead of pinned fake protagonists.
             return "", []
 
+        # Scrub foreign cross-universe lore on bank-imported characters against
+        # the active roster + premise before prompt injection.
+        from backend.app.domain.canon_sanitizer import sanitize_imported_character_payload
+        from backend.app.domain.storyline_template import dialogue_mode_for_name
+
+        _active_roster = [e["name"] for e in entries]
+        _ctx_premise = ""
+        _ctx_title = ""
+        if isinstance(project_context, ProjectNarrativeContext):
+            _ctx_premise = f"{project_context.synopsis} {project_context.world_setting}".strip()
+            _ctx_title = str(project_context.title or "")
+        elif isinstance(project_context, dict):
+            _ctx_premise = f"{project_context.get('synopsis') or ''} {project_context.get('world_setting') or ''}".strip()
+            _ctx_title = str(project_context.get("title") or "")
+        for entry in entries:
+            if entry.get("imported_from_bank_id"):
+                sanitize_imported_character_payload(
+                    entry,
+                    _active_roster,
+                    active_premise=_ctx_premise,
+                    extra_allowed_terms=[_ctx_title],
+                )
+            if not entry.get("dialogue_mode"):
+                entry["dialogue_mode"] = dialogue_mode_for_name(
+                    entry["name"],
+                    None,
+                    voice_dna_profile=entry.get("voice_dna_profile"),
+                    narrative_summary=entry.get("narrative_summary"),
+                )
+
         sp_lower = (speaking_character or "").strip().lower()
         if sp_lower:
             entries.sort(key=lambda item: (0 if item["name"].lower() == sp_lower else 1))
@@ -4388,11 +4427,33 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         target_state_num = cls._resolve_act_to_state_number(act_number, total_acts)
         target_code = f"#State 0{target_state_num}" if target_state_num else None
 
+        has_bank_imports = any(bool(e.get("imported_from_bank_id")) for e in entries)
         lines: list[str] = []
-        # Add pinned header
+        # Add pinned header + locked roster source-of-truth contract
         lines.append("PINNED CHARACTER IDENTITY REGISTER (ROLE LOCK):")
         for entry in entries:
-             lines.append(f"[{entry['name'].upper()}: {entry.get('role', 'Cast')}]")
+            lines.append(f"[{entry['name'].upper()}: {entry.get('role', 'Cast')}]")
+        lines.append("")
+        lines.append(
+            "LOCKED IMPORTED CHARACTER ROSTER (HARD SOURCE OF TRUTH):"
+            if has_bank_imports
+            else "LOCKED CHARACTER ROSTER (HARD SOURCE OF TRUTH):"
+        )
+        for entry in entries:
+            _cid_tag = f"character_id={entry['character_id']}" if entry.get("character_id") else "character_id=unassigned"
+            _src_tag = "CHARACTER_BANK" if entry.get("imported_from_bank_id") else "PROJECT_CAST"
+            _dlg_tag = entry.get("dialogue_mode") or "VERBAL_ALLOWED"
+            lines.append(
+                f"- {entry['name']} | {_cid_tag} | role={entry.get('role', 'Cast')} | "
+                f"dialogue_mode={_dlg_tag} | source={_src_tag}"
+            )
+        lines.append(
+            "ROSTER GROUNDING RULES: ONLY characters listed in this locked roster may appear, "
+            "speak, or be referenced by name. NEVER invent new named characters or import names, "
+            "relationships, or lore from outside the active premise. Every character physically "
+            "present, reacting, or referenced by pronoun (e.g. his/her/their) in scene prose "
+            "MUST be named from this roster and listed in characters_present."
+        )
         lines.append("")
 
         char_names: list[str] = []

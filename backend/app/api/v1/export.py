@@ -974,6 +974,12 @@ async def sanitize_project_canon(
         list(chars),
         include_top_level_gates=True,
     )
+    from backend.app.services.character_bank_sync import resanitize_imported_characters_async
+
+    imported_char_audit = await resanitize_imported_characters_async(
+        session, project.id, commit=False
+    )
+    audit["imported_characters_resanitized"] = imported_char_audit
     flag_modified(project, "settings")
     await session.commit()
     findings_after = detect_canon_drift(project.settings, treatment, list(chars))

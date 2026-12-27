@@ -41,7 +41,9 @@ from backend.app.core.media_cleanup import safe_delete_old_media_file_async
 from backend.app.domain.canon_sanitizer import (
     apply_canon_sanitization,
     generation_audit,
+    sanitize_imported_character_payload,
 )
+from backend.app.domain.storyline_template import dialogue_mode_for_name
 from backend.app.domain.blueprint_presets import (
     BlueprintRuntimeContract,
     list_master_blueprint_presets,
@@ -1467,8 +1469,22 @@ async def _load_cast_with_states(
 
     chars_data = [
         {
+            "character_id": str(c.id),
+            "imported_from_bank_id": (
+                str(c.imported_from_bank_id)
+                if getattr(c, "imported_from_bank_id", None)
+                else None
+            ),
             "name": c.name,
             "role": c.role,
+            "dialogue_mode": dialogue_mode_for_name(
+                c.name,
+                (getattr(c, "sheet_metadata", None) or {}).get("dialogue_mode")
+                if isinstance(getattr(c, "sheet_metadata", None), dict)
+                else None,
+                voice_dna_profile=getattr(c, "voice_dna_profile", "") or "",
+                narrative_summary=getattr(c, "narrative_summary", "") or "",
+            ),
             "base_prompt": c.base_prompt,
             "psychology": (getattr(c, "sheet_metadata", None) or {}).get("psychology") if isinstance(getattr(c, "sheet_metadata", None), dict) else None,
             "narrative_summary": getattr(c, "narrative_summary", "") or "",
@@ -1487,6 +1503,48 @@ async def _load_cast_with_states(
         for c in characters_list
     ]
     return chars_data, characters_list, states_by_char
+
+
+def _sanitize_cast_for_generation(
+    chars_data: list[dict[str, Any]],
+    project: ProjectModel,
+    *,
+    premise: str = "",
+) -> list[dict[str, Any]]:
+    """Scrub cross-universe foreign lore from bank-imported characters before prompt assembly."""
+    if not chars_data:
+        return chars_data
+    settings_dict = project.settings if isinstance(project.settings, dict) else {}
+    treatment = settings_dict.get("treatment") if isinstance(settings_dict.get("treatment"), dict) else {}
+    active_premise = " ".join(
+        part
+        for part in (
+            str(premise or "").strip(),
+            str(settings_dict.get("synopsis") or "").strip(),
+            str(settings_dict.get("premise") or "").strip(),
+            str(treatment.get("premise") or "").strip(),
+            str(treatment.get("logline") or "").strip(),
+        )
+        if part
+    )
+    roster_names = [
+        str(c.get("name") or "").strip()
+        for c in chars_data
+        if isinstance(c, dict) and str(c.get("name") or "").strip()
+    ]
+    extra_terms = [
+        str(getattr(project, "title", "") or "").strip(),
+        str(settings_dict.get("setting") or "").strip(),
+    ]
+    for entry in chars_data:
+        if isinstance(entry, dict):
+            sanitize_imported_character_payload(
+                entry,
+                roster_names,
+                active_premise=active_premise,
+                extra_allowed_terms=extra_terms,
+            )
+    return chars_data
 
 
 def _require_cast_registry(chars: Any, allow_cast_generation: bool) -> None:
@@ -2227,6 +2285,7 @@ async def _generate_blueprint_treatment_impl(
     )
     bible = (await session.execute(bible_stmt)).scalar_one_or_none()
 
+    chars_data = _sanitize_cast_for_generation(chars_data, project, premise=payload.premise or "")
     project_ctx, ctx_warning = _resolve_project_context_resilient(
         project, bible=bible, chars_data=chars_data, premise=payload.premise
     )
@@ -2550,6 +2609,7 @@ async def _generate_blueprint_act_impl(
     )
     bible = (await session.execute(bible_stmt)).scalar_one_or_none()
 
+    chars_data = _sanitize_cast_for_generation(chars_data, project)
     project_ctx, ctx_warning = _resolve_project_context_resilient(
         project, bible=bible, chars_data=chars_data
     )
@@ -3731,6 +3791,7 @@ async def _generate_blueprint_range_impl(
     )
     bible = (await session.execute(bible_stmt)).scalar_one_or_none()
 
+    chars_data = _sanitize_cast_for_generation(chars_data, project)
     project_ctx, ctx_warning = _resolve_project_context_resilient(
         project, bible=bible, chars_data=chars_data
     )

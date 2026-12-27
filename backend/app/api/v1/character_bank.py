@@ -28,6 +28,7 @@ from backend.app.services.character_bank_sync import (
     cleanup_bank_snapshot_files_async,
     clone_bank_character_to_project_async,
     rehydrate_character_states_async,
+    resanitize_imported_characters_async,
     sync_character_to_bank_async,
 )
 
@@ -588,4 +589,23 @@ async def rehydrate_character_states(
             }
             for s in created_states
         ],
+    }
+
+
+@router.post("/projects/{project_id}/characters/resanitize-imported", status_code=status.HTTP_200_OK)
+async def resanitize_imported_characters(
+    project_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """Re-sanitize bank-imported characters on a project against its active roster & premise.
+
+    Scrubs cross-universe foreign character references from ``narrative_summary``
+    while preserving ``character_id`` and ``voice_dna_profile``.
+    """
+    project = await verify_project_access(project_id, current_user, session, require_manage=True)
+    result = await resanitize_imported_characters_async(session, project.id)
+    return {
+        "status": "success",
+        **result,
     }
