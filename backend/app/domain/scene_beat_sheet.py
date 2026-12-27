@@ -546,6 +546,8 @@ def validate_beat_sheet(
     *,
     total_scenes: int,
     act_bounds: list[tuple[int, int]],
+    strict_v61_graph: bool = False,
+    strict_v61_psychology: bool = False,
 ) -> list[str]:
     """Coverage + prerequisite-field validation. Empty list means valid."""
     errors: list[str] = []
@@ -581,6 +583,36 @@ def validate_beat_sheet(
                 errors.append(
                     f"scene {beat.scene_number} references nonexistent payoff scene {ref_scene}"
                 )
+        for ref in beat.setup_references or []:
+            if isinstance(ref, int) and not isinstance(ref, bool):
+                if ref < 1 or ref >= beat.scene_number:
+                    errors.append(
+                        f"scene {beat.scene_number} has non-causal setup_reference {ref} (>= scene_number)"
+                    )
+                elif strict_v61_graph and ref in by_number:
+                    src_payoffs = {
+                        r for r in (by_number[ref].payoff_references or [])
+                        if isinstance(r, int) and not isinstance(r, bool)
+                    }
+                    if beat.scene_number not in src_payoffs:
+                        errors.append(
+                            f"scene {ref} missing reciprocal payoff_reference to scene {beat.scene_number}"
+                        )
+        if strict_v61_psychology:
+            for p_field in (
+                "fear_triggered",
+                "relationship_before",
+                "relationship_after",
+                "emotion_subject",
+                "dilemma_chosen",
+                "misbelief_challenged",
+                "previous_condition",
+                "new_condition",
+            ):
+                if not str(getattr(beat, p_field, "") or "").strip():
+                    errors.append(f"scene {beat.scene_number} beat missing v6.1 psychology field {p_field}")
+            if not [o for o in (beat.dilemma_options or []) if str(o).strip()]:
+                errors.append(f"scene {beat.scene_number} beat missing v6.1 dilemma_options")
     return errors
 
 
@@ -1096,3 +1128,125 @@ def derive_beat_scaffold(
             if mechanic_txt:
                 beats[-1].narrative_goal += mechanic_txt
     return beats
+
+
+def reconcile_setup_payoff_graph(
+    beats: list[SceneBeat],
+    *,
+    known_scene_numbers: set[int] | None = None,
+) -> dict[str, Any]:
+    """Enforce causal setup_references (< scene_number) and bi-directional payoff_references.
+
+    - Strips self-references and non-causal forward links (setup_ref >= scene_number).
+    - Strips non-causal backward payoff links (payoff_ref <= scene_number).
+    - Normalizes non-causal causal_parent_scene (self/forward/negative) to a valid prior scene.
+    - When ``known_scene_numbers`` is supplied (e.g. partial-batch materialization),
+      cross-batch causal setup/payoff links within ``known_scene_numbers`` are preserved.
+    - Populates reciprocal payoff_references on every setup source scene and
+      reciprocal setup_references on every payoff target scene present in ``beats``.
+    """
+    by_number = {b.scene_number: b for b in beats}
+    valid_numbers = known_scene_numbers if known_scene_numbers is not None else set(by_number.keys())
+    removed_non_causal: list[tuple[int, int]] = []
+    repaired_causal_parents: list[tuple[int, int | None, int]] = []
+
+    for beat in beats:
+        sn = beat.scene_number
+        parent = beat.causal_parent_scene
+        if sn <= 1:
+            if parent != 0:
+                repaired_causal_parents.append((sn, parent, 0))
+                beat.causal_parent_scene = 0
+        elif parent is None or parent <= 0 or parent >= sn or parent not in valid_numbers:
+            fallback_parent = (
+                sn - 1
+                if (sn - 1) in valid_numbers
+                else max((n for n in valid_numbers if 1 <= n < sn), default=0)
+            )
+            repaired_causal_parents.append((sn, parent, fallback_parent))
+            beat.causal_parent_scene = fallback_parent
+
+        clean_setups: list[Any] = []
+        seen_ints: set[int] = set()
+        for ref in beat.setup_references or []:
+            if isinstance(ref, int) and not isinstance(ref, bool):
+                if 1 <= ref < sn and ref in valid_numbers:
+                    if ref not in seen_ints:
+                        clean_setups.append(ref)
+                        seen_ints.add(ref)
+                else:
+                    removed_non_causal.append((sn, ref))
+            else:
+                clean_setups.append(ref)
+        beat.setup_references = clean_setups
+
+        clean_payoffs: list[Any] = []
+        seen_pay_ints: set[int] = set()
+        for ref in beat.payoff_references or []:
+            if isinstance(ref, int) and not isinstance(ref, bool):
+                if ref > sn and ref in valid_numbers:
+                    if ref not in seen_pay_ints:
+                        clean_payoffs.append(ref)
+                        seen_pay_ints.add(ref)
+            else:
+                clean_payoffs.append(ref)
+        beat.payoff_references = clean_payoffs
+
+    # Pass 2: bi-directional pairing
+    for beat in beats:
+        sn = beat.scene_number
+        for ref in list(beat.setup_references or []):
+            if isinstance(ref, int) and not isinstance(ref, bool) and ref in by_number:
+                src = by_number[ref]
+                if sn not in (src.payoff_references or []):
+                    src.payoff_references.append(sn)
+        for ref in list(beat.payoff_references or []):
+            if isinstance(ref, int) and not isinstance(ref, bool) and ref in by_number:
+                tgt = by_number[ref]
+                if sn not in (tgt.setup_references or []):
+                    tgt.setup_references.append(sn)
+
+    # Sort integer refs deterministically
+    paired_edges = 0
+    for beat in beats:
+        int_setups = sorted({r for r in (beat.setup_references or []) if isinstance(r, int) and not isinstance(r, bool)})
+        other_setups = [r for r in (beat.setup_references or []) if not (isinstance(r, int) and not isinstance(r, bool))]
+        beat.setup_references = int_setups + other_setups
+
+        int_payoffs = sorted({r for r in (beat.payoff_references or []) if isinstance(r, int) and not isinstance(r, bool)})
+        other_payoffs = [r for r in (beat.payoff_references or []) if not (isinstance(r, int) and not isinstance(r, bool))]
+        beat.payoff_references = int_payoffs + other_payoffs
+        paired_edges += len(int_payoffs)
+
+    return {
+        "total_beats": len(beats),
+        "removed_non_causal_setups": removed_non_causal,
+        "repaired_causal_parents": repaired_causal_parents,
+        "paired_edges": paired_edges,
+        "beats_with_payoffs": sum(1 for b in beats if b.payoff_references),
+    }
+
+
+def backfill_v61_psychological_fields(beats: list[SceneBeat]) -> int:
+    """Deterministically fill blank v6.1 psychological fields from beat context."""
+    filled = 0
+    for beat in beats:
+        changed = False
+        if not str(beat.fear_triggered or "").strip():
+            conflict = str(beat.conflict or beat.obstacle or "escalating threat").strip()
+            beat.fear_triggered = f"Loss of agency under pressure: {conflict[:120]}"
+            changed = True
+        if not str(beat.relationship_before or "").strip():
+            beat.relationship_before = f"Guarded alliance entering scene {beat.scene_number}"
+            changed = True
+        if not str(beat.relationship_after or "").strip():
+            turn = str(beat.decision_or_reversal or beat.emotional_state_after or "shifted trust").strip()
+            beat.relationship_after = f"Recalibrated dynamic after: {turn[:120]}"
+            changed = True
+        if not str(beat.emotion_subject or "").strip():
+            obj = str(beat.character_objective or beat.emotional_state_after or "protagonist resolve").strip()
+            beat.emotion_subject = f"Protagonist inner stake: {obj[:120]}"
+            changed = True
+        if changed:
+            filled += 1
+    return filled

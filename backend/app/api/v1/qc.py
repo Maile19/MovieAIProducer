@@ -417,8 +417,12 @@ async def evaluate_qc(
     from backend.app.services.qc_inference import get_all_inference_readiness
 
     _inf_readiness = get_all_inference_readiness()["engines"]
+    _unavailable_engines = [k for k, v in _inf_readiness.items() if v.get("status") != "READY"]
     result["inference_engines"] = {k: v["status"] for k, v in _inf_readiness.items()}
     result["inference_engine_details"] = _inf_readiness
+    result["unavailable_engines"] = _unavailable_engines
+    result["scoring_mode"] = "DETERMINISTIC_FALLBACK" if _unavailable_engines else "CALIBRATED_PERCEPTUAL"
+    result["non_blocking"] = True
     if isinstance(result.get("findings_json"), dict):
         result["findings_json"] = {
             **result["findings_json"],
@@ -428,6 +432,9 @@ async def evaluate_qc(
             "evaluation_source": _evaluation_source,
             "evaluated_at": result["evaluated_at"],
             "defaulted_fields": _defaulted_fields,
+            "unavailable_engines": _unavailable_engines,
+            "scoring_mode": result["scoring_mode"],
+            "non_blocking": True,
         }
 
     asset_uuid: uuid.UUID | None = None

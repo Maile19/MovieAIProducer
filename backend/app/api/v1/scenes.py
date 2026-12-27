@@ -129,11 +129,25 @@ def _project_generation_lock(project_id: str):
         current_task = None
 
     def _conflict() -> HTTPException:
+        diag_parts: list[str] = []
+        with _generation_registry_guard:
+            reg = _generation_registry.get(key)
+            run_entry = _generation_runs.get(key)
+            if isinstance(reg, dict):
+                if reg.get("kind"):
+                    diag_parts.append(f"active_kind={reg['kind']}")
+                if isinstance(reg.get("started_at"), (int, float)):
+                    elapsed = max(0.0, time.monotonic() - float(reg["started_at"]))
+                    diag_parts.append(f"elapsed={elapsed:.1f}s")
+            if isinstance(run_entry, dict) and run_entry.get("run_id"):
+                diag_parts.append(f"run_id={run_entry['run_id']}")
+        suffix = f" ({', '.join(diag_parts)})" if diag_parts else ""
+        logger.warning("generation_lock_conflict project=%s%s", key, suffix)
         return HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(
                 f"Generation already in progress for project {key}: "
-                "concurrent generation requests for the same project are not allowed."
+                f"concurrent generation requests for the same project are not allowed.{suffix}"
             ),
         )
 
@@ -924,6 +938,7 @@ class BlueprintActGenerateRequest(BaseModel):
     premise_signals: dict[str, Any] | None = Field(default=None, description="Optional capacity signals: subplot_count, faction_count, location_count, complexity_markers, capacity_threads")
     duration_seconds: float | None = Field(default=None, ge=0.1, le=600.0, description="Optional per-scene duration contract seconds for runtime/feasibility estimation")
     generation_run_id: str | None = Field(default=None, description="Optional run id (one UUID per browser run); claimed so a second run cannot interleave")
+    allow_style_genre_mismatch: bool = Field(default=False, description="Explicit operator override allowing target_style_code to differ from genre/slugline markers")
 
 
     @field_validator("duration_mode", mode="before")
@@ -1001,6 +1016,7 @@ class BlueprintGenerateRangeRequest(BaseModel):
     duration_seconds: float | None = Field(default=None, ge=0.1, le=600.0, description="Optional per-scene duration contract seconds for runtime/feasibility estimation")
     batch_size: int | None = Field(default=None, description="Optional client batch hint; validated 1..15")
     generation_run_id: str | None = Field(default=None, description="Optional Auto-Run id (one UUID per multi-batch run); held across batches until released/expired")
+    allow_style_genre_mismatch: bool = Field(default=False, description="Explicit operator override allowing target_style_code to differ from genre/slugline markers")
 
 
     @field_validator("duration_mode", mode="before")
@@ -1316,6 +1332,7 @@ async def list_project_scenes(
                 "audio_lead_seconds": audio_lead_seconds,
                 "preview_url": preview_url,
                 "preview_provider": preview_provider,
+                "asset_role": "scene_keyframe" if preview_url else None,
                 "created_at": s.created_at.isoformat(),
             }
         )
@@ -2605,6 +2622,59 @@ async def _generate_blueprint_act_impl(
     )
     active_style_family = get_style_family(active_style_code)
 
+    from backend.app.domain.style_coherence import validate_style_genre_coherence
+
+    _style_act_bounds = (
+        [(a.start_scene, a.end_scene) for a in contract.screenwriter_config.freytag_act_distribution]
+        if contract is not None
+        else get_act_bounds(payload.total_scenes, structure_type)
+    )
+    _act_start, _act_end = (
+        _style_act_bounds[payload.act_number - 1]
+        if 1 <= payload.act_number <= len(_style_act_bounds)
+        else (1, payload.total_scenes)
+    )
+    _style_check = validate_style_genre_coherence(
+        target_style_code=active_style_code,
+        genre=(project.settings or {}).get("genre") if isinstance(project.settings, dict) else None,
+        premise=_resolve_scale_premise(project, "", project_ctx),
+        sluglines=[
+            str(b.get("slugline") or "")
+            for b in ((treatment or {}).get("scene_beat_sheet") or [])
+            if isinstance(b, dict)
+            and _act_start <= int(b.get("scene_number") or 0) <= _act_end
+        ],
+        allow_style_genre_mismatch=payload.allow_style_genre_mismatch,
+        style_profile=(project.settings or {}).get("style_profile") if isinstance(project.settings, dict) else None,
+        user_overrides=payload.user_overrides,
+    )
+    if _style_check.get("warnings"):
+        genlog.emit(
+            str(project_id),
+            "style_coherence",
+            " | ".join(_style_check["warnings"]),
+            level="warn",
+        )
+    if not _style_check["coherent"]:
+        _conflict_summary = "; ".join(_style_check["conflicts"])
+        genlog.emit(
+            str(project_id),
+            "style_coherence",
+            f"Blocked ({_style_check['style_code']}): {_conflict_summary}",
+            level="error",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "STYLE_GENRE_MISMATCH",
+                "message": f"Pre-generation style/genre coherence check failed: {_conflict_summary}",
+                "conflicts": _style_check["conflicts"],
+                "style_code": _style_check["style_code"],
+                "diagnostics": _style_check.get("diagnostics", {}),
+                "hint": "Pass allow_style_genre_mismatch=true or align target_style_code / style_profile.",
+            },
+        )
+
     writer = PolyaScreenwriterEngine(
         **_scene_engine_kwargs_from_llm_config(payload.llm_config)
     )
@@ -3014,6 +3084,19 @@ async def _generate_blueprint_act_impl(
             "overall_score": _integrity.get("overall_score"),
             "critical_violations": _integrity.get("critical_violations") or [],
         }
+    from backend.app.domain.storyline_template import (
+        CROSS_CHUNK_LEDGER_KEY,
+        extract_cross_chunk_ledger,
+        update_cross_chunk_ledger,
+    )
+
+    project.settings[CROSS_CHUNK_LEDGER_KEY] = update_cross_chunk_ledger(
+        extract_cross_chunk_ledger(project.settings),
+        scenes=prepared_scenes,
+        treatment=project.settings.get("treatment"),
+        characters=chars_data,
+        project_total_scenes=payload.total_scenes,
+    )
     flag_modified(project, "settings")
     await session.commit()
 
@@ -3701,6 +3784,49 @@ async def _generate_blueprint_range_impl(
     )
     active_style_family = get_style_family(active_style_code)
 
+    from backend.app.domain.style_coherence import validate_style_genre_coherence
+
+    _style_check = validate_style_genre_coherence(
+        target_style_code=active_style_code,
+        genre=(project.settings or {}).get("genre") if isinstance(project.settings, dict) else None,
+        premise=_resolve_scale_premise(project, "", project_ctx),
+        sluglines=[
+            str(b.get("slugline") or "")
+            for b in ((treatment or {}).get("scene_beat_sheet") or [])
+            if isinstance(b, dict)
+            and payload.start_scene <= int(b.get("scene_number") or 0) <= payload.end_scene
+        ],
+        allow_style_genre_mismatch=payload.allow_style_genre_mismatch,
+        style_profile=(project.settings or {}).get("style_profile") if isinstance(project.settings, dict) else None,
+        user_overrides=payload.user_overrides,
+    )
+    if _style_check.get("warnings"):
+        genlog.emit(
+            str(project_id),
+            "style_coherence",
+            " | ".join(_style_check["warnings"]),
+            level="warn",
+        )
+    if not _style_check["coherent"]:
+        _conflict_summary = "; ".join(_style_check["conflicts"])
+        genlog.emit(
+            str(project_id),
+            "style_coherence",
+            f"Blocked ({_style_check['style_code']}): {_conflict_summary}",
+            level="error",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "STYLE_GENRE_MISMATCH",
+                "message": f"Pre-generation style/genre coherence check failed: {_conflict_summary}",
+                "conflicts": _style_check["conflicts"],
+                "style_code": _style_check["style_code"],
+                "diagnostics": _style_check.get("diagnostics", {}),
+                "hint": "Pass allow_style_genre_mismatch=true or align target_style_code / style_profile.",
+            },
+        )
+
     writer = PolyaScreenwriterEngine(
         **_scene_engine_kwargs_from_llm_config(payload.llm_config)
     )
@@ -3796,6 +3922,22 @@ async def _generate_blueprint_range_impl(
                 scene.duration_target = sc_info["duration_target"]
                 scene.status = sc_info["scene_status"]
             _chunk_committed.add(s_num)
+        if not isinstance(project.settings, dict):
+            project.settings = {}
+        from backend.app.domain.storyline_template import (
+            CROSS_CHUNK_LEDGER_KEY,
+            extract_cross_chunk_ledger,
+            update_cross_chunk_ledger,
+        )
+
+        project.settings[CROSS_CHUNK_LEDGER_KEY] = update_cross_chunk_ledger(
+            extract_cross_chunk_ledger(project.settings),
+            scenes=prepared,
+            treatment=treatment if isinstance(treatment, dict) else project.settings.get("treatment"),
+            characters=chars_data,
+            project_total_scenes=payload.total_scenes,
+        )
+        flag_modified(project, "settings")
         await session.commit()
         genlog.emit(
             str(project_id), "commit",
@@ -3930,9 +4072,28 @@ async def _generate_blueprint_range_impl(
         f"Summary of Act {n}: {v}" for n, v in sorted(_prev_summaries.items()) if v and n < (act_numbers[0] if act_numbers else 999)
     ]
     _tail_parts = [ln for ln in (_summary_lines + _tail_lines) if ln]
+    from backend.app.domain.storyline_template import (
+        extract_cross_chunk_ledger,
+        format_ledger_seam_context,
+    )
+
+    _ledger_seam = (
+        format_ledger_seam_context(
+            extract_cross_chunk_ledger(project.settings if isinstance(project.settings, dict) else None),
+            payload.start_scene,
+        )
+        if payload.start_scene > 1
+        else ""
+    )
     _previous_scenes_tail = (
         "[PREVIOUS SCENES TAIL — SEAM STATE]\n" + "\n".join(_tail_parts)[:2000] if _tail_parts else ""
     )
+    if _ledger_seam:
+        _previous_scenes_tail = (
+            f"{_previous_scenes_tail}\n\n{_ledger_seam}".strip()
+            if _previous_scenes_tail
+            else _ledger_seam
+        )
 
     try:
         range_result = await writer.generate_scene_range(
@@ -4145,6 +4306,19 @@ async def _generate_blueprint_range_impl(
         project.settings["treatment"]["beat_sheet_source"] = range_result.get(
             "beat_sheet_source", project.settings["treatment"].get("beat_sheet_source", "llm_treatment")
         )
+    from backend.app.domain.storyline_template import (
+        CROSS_CHUNK_LEDGER_KEY,
+        extract_cross_chunk_ledger,
+        update_cross_chunk_ledger,
+    )
+
+    project.settings[CROSS_CHUNK_LEDGER_KEY] = update_cross_chunk_ledger(
+        extract_cross_chunk_ledger(project.settings),
+        scenes=prepared_scenes,
+        treatment=project.settings.get("treatment"),
+        characters=chars_data,
+        project_total_scenes=payload.total_scenes,
+    )
     flag_modified(project, "settings")
     await session.commit()
     genlog.emit(
@@ -4780,6 +4954,7 @@ async def get_scene(
             "audio_lead_seconds": audio_lead_seconds,
             "preview_url": preview_url,
             "preview_provider": preview_provider,
+            "asset_role": "scene_keyframe" if preview_url else None,
             "created_at": scene.created_at.isoformat(),
         }
     }
@@ -4815,6 +4990,12 @@ async def attach_scene_preview(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Invalid preview_url",
         )
+    if re.search(r"/(char|bank)_[a-f0-9]+_", raw_preview_url, re.IGNORECASE):
+        logger.error("SHOT_ASSET_ROLE_MISMATCH scene_id=%s preview_url=%s", str(s_uuid), raw_preview_url)
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="SHOT_ASSET_ROLE_MISMATCH: character sheet cannot be attached as scene keyframe",
+        )
 
     if payload.job_id:
         try:
@@ -4830,6 +5011,17 @@ async def attach_scene_preview(
                 )
             ).scalar_one_or_none()
             if flow_job is not None:
+                if flow_job.character_id is not None or flow_job.target_type is not None or flow_job.asset_slot is not None:
+                    logger.error(
+                        "SHOT_ASSET_ROLE_MISMATCH scene_id=%s job_id=%s target_type=%s",
+                        str(s_uuid),
+                        str(flow_job.id),
+                        flow_job.target_type,
+                    )
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="SHOT_ASSET_ROLE_MISMATCH: character_sheet job cannot populate scene_keyframe",
+                    )
                 if flow_job.project_id is not None and flow_job.project_id != scene.project_id:
                     raise HTTPException(
                         status_code=status.HTTP_404_NOT_FOUND,

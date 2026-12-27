@@ -300,3 +300,17 @@ MovieAIProducer integrates with the local `polia-director-trainer` Knowledge Bas
 - **Visual & Video Adapters:** `UniversalImageAdapter` (9Router, Gemini Direct, Hugging Face SD 3.5, Google Flow worker queue) and ComfyUI (`POST /prompt`, WebSocket `/ws`, `/output` CAS storage under `./data/assets`).
 - **GPT-SoVITS Voice Synthesis:** Submits calibrated dialogue lines to `POST /tts`, normalizes output to `-14 LUFS`, and persists WAVs to `./data/assets`.
 - **Automated Quality Control (`>= 0.85` gate):** Face Drift (`>= 0.82` InsightFace cosine similarity), CLIP semantic consistency (`>= 0.80`), optical flow temporal jitter (`< 0.15`), and dialogue audio SNR (`> 28 dB`) + lip-sync (`> 0.85`).
+
+---
+
+## 7. Master Blueprint Screenwriter v6.1 Validation Gates
+
+1. **Cast Hygiene & Style-Genre Coherence:**
+   - Pre-generation `validate_style_genre_coherence` blocks silent clashes between visual styles (e.g., `#Style 07` Epic High Fantasy) and sci-fi/terminal sluglines unless `allow_style_genre_mismatch=true` or an aligned style profile is active.
+   - `cast_audit` reconciles active `characters` against `treatment.relationship_matrix` with zero `unknown_names` and zero `registry_names_not_in_matrix`.
+2. **Contiguous Scene Materialization & Bi-Directional Setup/Payoff Graph:**
+   - `reconcile_setup_payoff_graph` and `universal_blueprint_validator.py` reject self-references and non-causal forward links (`setup_references >= scene_number`) and enforce reciprocal `payoff_references` across the beat sheet.
+3. **Psychological Beat Completeness:**
+   - `validate_beat_sheet(..., strict_v61_psychology=True)` and `backfill_v61_psychological_fields` require non-empty `fear_triggered`, `relationship_before`, `relationship_after`, `emotion_subject`, `dilemma_options`, `dilemma_chosen`, `misbelief_challenged`, `previous_condition`, and `new_condition`.
+4. **Non-Blocking Post-Render QC Telemetry:**
+   - `record_post_render_qc_hook` writes deterministic audit scores and explicit `unavailable_engines` (`insightface`, `clip`, `laion_aesthetic`, `optical_flow`) into `qc_reports` without blocking `flow_image_worker.py` rendering.

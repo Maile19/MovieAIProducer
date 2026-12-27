@@ -13,6 +13,7 @@ import { cn } from "@/lib/utils";
 import { api } from "@/lib/api";
 import {
   EXPORT_PIPELINE_VARIANTS,
+  canDownloadDraftPipelineResult,
   canDownloadPipelineResult,
   type BlueprintPipelineResult,
   type ExportPipelineVariant,
@@ -68,6 +69,7 @@ export default function ExportPipelineModal({
 
   const busy = phase === "loading" || phase === "running";
   const canDownload = canDownloadPipelineResult(result);
+  const canDownloadDraft = canDownloadDraftPipelineResult(result);
   const variantLabel =
     EXPORT_PIPELINE_VARIANTS.find((v) => v.value === variant)?.title ?? variant;
 
@@ -83,15 +85,18 @@ export default function ExportPipelineModal({
     return "pending";
   };
 
-  const handleDownload = () => {
-    if (!canDownload || !result) return;
+  const handleDownload = (asDraft = false) => {
+    if (!result || !result.result_payload) return;
+    if (!asDraft && !canDownload) return;
     const blob = new Blob([JSON.stringify(result.result_payload, null, 2)], {
       type: "application/json",
     });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `storyline-${variant}-${projectId}.json`;
+    link.download = asDraft
+      ? `storyline-${variant}-${projectId}-draft.json`
+      : `storyline-${variant}-${projectId}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -179,19 +184,21 @@ export default function ExportPipelineModal({
           </div>
         )}
 
-        {result && !result.certified && result.validator.issues.length > 0 && (
+        {result && !result.certified && (
           <div className="mt-3 space-y-1">
-            <p className="text-xs font-bold text-rose-300">
-              Validator failed — score {result.score}/100. Download stays disabled.
+            <p className="text-xs font-bold text-amber-300">
+              Draft / Unverified — score {result.score}/100. Certified download is blocked; draft download remains available.
             </p>
-            <div className="max-h-48 overflow-y-auto overscroll-contain rounded-lg bg-canvas border border-border p-2 space-y-1">
-              {result.validator.issues.map((issue, idx) => (
-                <div key={`${issue.code}-${idx}`} className="text-[11px] text-rose-200">
-                  <span className="font-mono font-bold">{issue.code}</span>{" "}
-                  <span className="text-obsidian-muted">({issue.path})</span> — {issue.message}
-                </div>
-              ))}
-            </div>
+            {result.validator.issues.length > 0 && (
+              <div className="max-h-48 overflow-y-auto overscroll-contain rounded-lg bg-canvas border border-border p-2 space-y-1">
+                {result.validator.issues.map((issue, idx) => (
+                  <div key={`${issue.code}-${idx}`} className="text-[11px] text-rose-200">
+                    <span className="font-mono font-bold">{issue.code}</span>{" "}
+                    <span className="text-obsidian-muted">({issue.path})</span> — {issue.message}
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -225,19 +232,30 @@ export default function ExportPipelineModal({
           >
             Close
           </button>
+          {canDownloadDraft && !canDownload && (
+            <button
+              type="button"
+              onClick={() => handleDownload(true)}
+              title="Download unverified draft JSON"
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-canvas hover:bg-elevated border border-amber-500/40 text-amber-300 text-xs font-bold transition-colors"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Download Draft</span>
+            </button>
+          )}
           <button
             type="button"
-            onClick={handleDownload}
+            onClick={() => handleDownload(false)}
             disabled={!canDownload}
             title={
               canDownload
                 ? "Download certified optimized JSON"
-                : "Enabled only after Optimizer succeeds and Validator certifies (100/100)"
+                : "Enabled only after Optimizer succeeds, Validator passes (100/100), and independent evaluation is certified"
             }
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-canvas text-xs font-bold transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Download</span>
+            <span>Download Certified</span>
           </button>
         </div>
       </div>

@@ -103,3 +103,9 @@ _(Net reduction of ~21,000 lines achieved primarily through removing repetitive 
 ## 6. Conclusion & Next Steps
 
 All 67 documentation files in `MovieAIProducer` are now at institutional, Hollywood-grade production standard. The branch `patch/audit-md-pipeline` is clean, fully validated, and ready for Pull Request creation to `main`.
+
+---
+
+## 7. Master Blueprint v6.1 & Schema Reconciliation (2026-12-26)
+
+- Reconciled `DATA_MODEL.md`, `API_SPEC.md`, and `AI_PIPELINE.md` with implemented tables (`screenwriter_blueprints`, `scene_render_batches`, `flow_image_jobs`) and v6.1 screenwriter validation gates (style/genre coherence, bi-directional setup/payoff graph, psychological beat completeness, and non-blocking post-render QC telemetry).

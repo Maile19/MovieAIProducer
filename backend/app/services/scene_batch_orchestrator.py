@@ -34,6 +34,7 @@ from backend.app.domain.flow_image_prompt_compiler import (
     flow_job_provenance_fields,
     resolve_flow_seed,
 )
+from backend.app.domain.audio_script import AudioScriptCompiler
 from backend.app.domain.character_prompt_compiler import (
     build_scene_character_description,
     resolve_scene_cast,
@@ -118,17 +119,52 @@ def resolve_effective_negative_prompt(
     return sanitized[0] if sanitized else ""
 
 
+_CHAR_SHEET_URL_TOKENS: tuple[str, ...] = (
+    "/characters/",
+    "character_sheet",
+    "character_sheets",
+    "_turnaround",
+    "_closeup",
+    "_front",
+    "_side",
+    "_three_quarter",
+    "_back",
+    "_tpose",
+    "_action",
+    "_expression",
+    "_state_0",
+    "state_01",
+    "state_02",
+    "state_03",
+    "state_04",
+    "state_05",
+)
+
+
+def is_character_sheet_ref_url(candidate: str | None) -> bool:
+    """Return True if candidate looks like a character-sheet / turnaround / state asset."""
+    if not candidate or not isinstance(candidate, str):
+        return False
+    low = candidate.strip().lower()
+    return any(tok in low for tok in _CHAR_SHEET_URL_TOKENS)
+
+
 def resolve_target_background_candidate(
     *,
     shot_layers: dict[str, Any] | None,
     primary_shot_layers: dict[str, Any] | None,
     is_primary_or_first_shot: bool,
     ignore_existing_preview: bool,
+    prev_scene_preview_url: str | None = None,
+    is_continuous_scene: bool = False,
 ) -> str | None:
     """Resolve background reference candidate safely for overwrite and shot continuity.
 
     - For Shot #1 (or a scene without shots): when ignore_existing_preview=True,
-      NEVER reuse Shot #1's old preview_url as reference anchor (only custom_background if set).
+      NEVER reuse Shot #1's old preview_url as reference anchor (only custom_background,
+      or an opt-in role-checked prev_scene_preview_url for CONTINUOUS scenes).
+    - Role separation: prev_scene_preview_url is strictly rejected if it points to a
+      character_sheet / turnaround / state asset instead of a scene_keyframe.
     - For Shot #2..N: never use Shot #i's own old preview_url; allow custom_background or
       Shot #1's preview_url (which is the newly rendered Shot #1 image once unlocked).
     """
@@ -137,13 +173,80 @@ def resolve_target_background_candidate(
     custom_bg = layers.get("custom_background")
 
     if is_primary_or_first_shot:
+        if custom_bg:
+            return custom_bg
+        if (
+            is_continuous_scene
+            and prev_scene_preview_url
+            and not is_character_sheet_ref_url(prev_scene_preview_url)
+        ):
+            return prev_scene_preview_url
         if ignore_existing_preview:
-            return custom_bg or None
-        return custom_bg or layers.get("preview_url") or prim.get("preview_url")
+            return None
+        return layers.get("preview_url") or prim.get("preview_url")
 
     # Shot #2..N continuity: allow Shot #1's preview_url (or custom_background), never self preview_url
     scene_bg = prim.get("preview_url")
     return custom_bg or scene_bg
+
+
+async def _resolve_previous_scene_preview_url_async(
+    session: AsyncSession,
+    *,
+    project_id: uuid.UUID,
+    scene_number: int,
+) -> str | None:
+    """Resolve the prior scene's Shot #1 scene_keyframe preview_url (role-checked)."""
+    if scene_number <= 1:
+        return None
+    prev_scene = (
+        await session.execute(
+            select(SceneModel)
+            .where(SceneModel.project_id == project_id, SceneModel.scene_number == scene_number - 1)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if prev_scene is None:
+        return None
+    prev_shot = (
+        await session.execute(
+            select(ShotModel)
+            .where(ShotModel.scene_id == prev_scene.id)
+            .order_by(ShotModel.shot_number.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if prev_shot is None or not isinstance(prev_shot.fg_bg_layers, dict):
+        return None
+    cand = prev_shot.fg_bg_layers.get("preview_url")
+    if isinstance(cand, str) and cand.strip() and not is_character_sheet_ref_url(cand):
+        return cand.strip()
+    return None
+
+
+def _resolve_previous_scene_preview_url_sqlite(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None,
+    scene_number: int,
+) -> str | None:
+    """Sync SQLite equivalent of _resolve_previous_scene_preview_url_async."""
+    if not project_id or scene_number <= 1:
+        return None
+    row = conn.execute(
+        "SELECT sh.fg_bg_layers FROM shots sh "
+        "JOIN scenes sc ON sh.scene_id = sc.id "
+        "WHERE sc.project_id = ? AND sc.scene_number = ? "
+        "ORDER BY sh.shot_number ASC LIMIT 1",
+        (str(project_id), int(scene_number) - 1),
+    ).fetchone()
+    if row is None:
+        return None
+    layers = _parse_json_dict(row["fg_bg_layers"] if hasattr(row, "keys") else row[0])
+    cand = layers.get("preview_url")
+    if isinstance(cand, str) and cand.strip() and not is_character_sheet_ref_url(cand):
+        return cand.strip()
+    return None
 
 
 def _select_lead_character_and_state(
@@ -271,6 +374,11 @@ async def _load_project_compile_context_async(
         "chars_dicts": chars_dicts,
         "states_by_char": states_by_char,
         "max_retries": max(int(active_acc_count) - 1, 0),
+        "project": project,
+        "chars_orm": chars_orm,
+        "cold_open_cfg": (proj_settings.get("treatment") or {}).get("cold_open_30s")
+        if isinstance(proj_settings.get("treatment"), dict)
+        else None,
     }
 
 
@@ -349,6 +457,22 @@ def _build_compile_spec(
     lead_member = _member_payload(lead_entry) if lead_entry else None
     cast_members = [_member_payload(e) for e in cast_entries[1:]]
     subjectless = bool(resolved["establishing"])
+    scene_meta = getattr(scene, "scene_metadata", None)
+    if not isinstance(scene_meta, dict):
+        scene_meta = {}
+    cold_open_cfg = ctx.get("cold_open_cfg")
+    co_range = (cold_open_cfg or {}).get("scene_range") or [1, 3]
+    is_cold_open = bool(scene_meta.get("cold_open")) or bool(
+        cold_open_cfg
+        and cold_open_cfg.get("enabled")
+        and len(co_range) >= 2
+        and int(co_range[0]) <= int(getattr(scene, "scene_number", 0) or 0) <= int(co_range[1])
+    )
+    dramatic_beat = str(shot_layers.get("dramatic_beat") or scene_meta.get("dramatic_beat") or "").strip()
+    subtext_cue = str(shot_layers.get("subtext") or scene_meta.get("subtext") or "").strip()
+    env_dna = str(scene_meta.get("env_dna") or scene_meta.get("environment_tone") or "").strip()
+    fg_desc = str(shot_layers.get("fg_description") or shot_layers.get("foreground") or "").strip()
+    bg_desc = str(shot_layers.get("bg_description") or shot_layers.get("background") or "").strip()
 
     transpile_kwargs = {
         "provider_target": provider_target,
@@ -369,6 +493,9 @@ def _build_compile_spec(
         "subjectless": subjectless,
         "slugline": scene.slugline,
         "narrative_goal": scene.narrative_goal,
+        "env_dna": env_dna,
+        "fg_description": fg_desc,
+        "bg_description": bg_desc,
         "action_description": (
             str(shot_layers.get("prompt_override") or "").strip()
             or f"{scene.slugline}, {scene.narrative_goal}"
@@ -380,6 +507,9 @@ def _build_compile_spec(
         "genre": ctx["proj_genre"],
         "act_number": scene.act_number,
         "duration_seconds": active_shot.duration_seconds if active_shot else scene.duration_target,
+        "cold_open": is_cold_open,
+        "dramatic_beat": dramatic_beat,
+        "subtext": subtext_cue,
     }
 
     if srt_shot is not None:
@@ -396,11 +526,20 @@ def _build_compile_spec(
         or (primary_shot is not None and shot.id == primary_shot.id)
         or (shot is not None and shot.shot_number == 1 and primary_shot is None)
     )
+    _is_cont = "CONTINUOUS" in str(getattr(scene, "slugline", "") or "").upper()
+    _prev_map = ctx.get("prev_scene_preview_by_scene_number") or {}
+    _prev_preview = shot_layers.get("prev_scene_preview_url") or _prev_map.get(
+        int(getattr(scene, "scene_number", 0) or 0)
+    )
+    if _prev_preview and is_character_sheet_ref_url(str(_prev_preview)):
+        _prev_preview = None
     bg_cand = resolve_target_background_candidate(
         shot_layers=shot_layers,
         primary_shot_layers=primary_layers,
         is_primary_or_first_shot=is_first,
         ignore_existing_preview=ignore_existing_preview,
+        prev_scene_preview_url=_prev_preview,
+        is_continuous_scene=_is_cont and bool(_prev_preview),
     )
     cast_refs = []
     for e in cast_entries:
@@ -411,8 +550,16 @@ def _build_compile_spec(
         if anchors_stale and bool((ch_meta.get("front") or {}).get("anchor_stale")):
             front_url = None
         cast_refs.append({"closeup": ch.get("closeup_image_url"), "front": front_url})
-    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
+    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)[:4]
 
+    cam_tokens = " ".join(
+        tok for tok in (
+            transpile_kwargs.get("camera_code") or "",
+            transpile_kwargs.get("lens_code") or "",
+            transpile_kwargs.get("comp_code") or "",
+            transpile_kwargs.get("light_code") or "",
+        ) if tok
+    )
     return {
         "transpile_kwargs": transpile_kwargs,
         "validated_refs": validated_refs,
@@ -423,6 +570,27 @@ def _build_compile_spec(
         "subjectless": subjectless,
         "srt_index": srt_shot.srt_index if srt_shot is not None else None,
         "srt_shot": srt_shot.to_dict() if srt_shot is not None else None,
+        "scene_payload": {
+            "slugline": scene.slugline or "",
+            "narrative_goal": scene.narrative_goal or "",
+            "scene_metadata": scene_meta,
+        },
+        "shot_payload": {
+            "shot_number": active_shot.shot_number if active_shot else None,
+            "camera_code": transpile_kwargs.get("camera_code"),
+            "lens_code": transpile_kwargs.get("lens_code"),
+            "comp_code": transpile_kwargs.get("comp_code"),
+            "light_code": transpile_kwargs.get("light_code"),
+            "action_description": transpile_kwargs.get("action_description"),
+        },
+        "source_map_base": {
+            "scene_scope": f"{scene.slugline or ''} {scene.narrative_goal or ''}".strip(),
+            "camera": cam_tokens,
+            "dialogue": transpile_kwargs.get("dialogue") or "",
+            "character_dna": transpile_kwargs.get("character_dna") or "",
+            "state": transpile_kwargs.get("state_code") or "",
+            "style": transpile_kwargs.get("style_code") or "",
+        },
     }
 
 
@@ -453,16 +621,32 @@ async def compile_target_flow_job_inputs_async(
         srt_shot=srt_shot,
     )
     transpile_res = await LivePromptTranspiler.transpile_with_rag(**spec["transpile_kwargs"])
+    rag_refs_str = ", ".join(
+        str(r.get("title") or r.get("technique") or r.get("id") or "")
+        for r in (transpile_res.get("rag_references") or []) if isinstance(r, dict)
+    )
+    sm_base = dict(spec.get("source_map_base") or {})
+    sm_base["rag"] = rag_refs_str
     flow_compiled = compile_flow_image_prompt(
         raw_prompt=transpile_res["positive_prompt"],
         negative_prompt=transpile_res.get("negative_prompt"),
         scope_mode="single_block",
+        scene=spec.get("scene_payload"),
+        shot=spec.get("shot_payload"),
         seed=resolve_flow_seed(spec.get("seed")),
         aspect_ratio=spec["aspect_ratio"],
         anchors=spec["validated_refs"] or [],
         project={"project_id": str(scene.project_id)},
         scene_id=str(scene.id),
         shot_id=str(shot.id) if shot else None,
+        source_map=sm_base,
+        dialogue=sm_base.get("dialogue", ""),
+        camera=sm_base.get("camera", ""),
+        character_dna=sm_base.get("character_dna", ""),
+        state=sm_base.get("state", ""),
+        style=sm_base.get("style", ""),
+        rag=rag_refs_str,
+        fold_negative=True,
     )
 
     return {
@@ -891,6 +1075,26 @@ async def enqueue_full_batch_async(
         aspect_ratio=aspect_ratio,
     )
 
+    srt_specs: list[SrtShotSpec] = []
+    if ctx.get("project") is not None:
+        try:
+            script_data = AudioScriptCompiler.compile_audio_script(
+                project=ctx["project"],
+                scenes=scenes,
+                scene_shots=shots_by_scene,
+                characters=ctx.get("chars_orm") or [],
+                char_states=ctx.get("states_by_char") or {},
+            )
+            if script_data.get("cues"):
+                _, candidate_specs = SrtToDirectorAdapter.export_and_adapt(
+                    script_data, include_sfx=False, fmt="srt"
+                )
+                SrtToDirectorAdapter.assert_one_to_one(candidate_specs)
+                srt_specs = candidate_specs
+        except Exception as srt_exc:
+            logger.debug("enqueue_full_batch_srt_fallback reason=%s", str(srt_exc))
+            srt_specs = []
+
     target_entries: list[dict[str, Any]] = []
     for scene in scenes:
         sc_shots = shots_by_scene.get(scene.id, [])
@@ -898,6 +1102,13 @@ async def enqueue_full_batch_async(
             primary_shot = sc_shots[0]
             for idx, sh in enumerate(sc_shots):
                 is_first = idx == 0
+                matched_srt = (
+                    SrtToDirectorAdapter.find_for_shot(
+                        srt_specs, scene_id=scene.id, shot_id=sh.id
+                    )
+                    if srt_specs
+                    else None
+                )
                 spec = _build_compile_spec(
                     ctx=ctx,
                     scene=scene,
@@ -906,6 +1117,7 @@ async def enqueue_full_batch_async(
                     provider_target=provider_target,
                     ignore_existing_preview=ignore_existing_preview,
                     suppress_primary_preview_until_unlock=(not is_first and ignore_existing_preview),
+                    srt_shot=matched_srt,
                 )
                 target_entries.append(
                     {
@@ -916,6 +1128,11 @@ async def enqueue_full_batch_async(
                     }
                 )
         else:
+            matched_srt = (
+                SrtToDirectorAdapter.find_for_shot(srt_specs, scene_id=scene.id, shot_id=None)
+                if srt_specs
+                else None
+            )
             spec = _build_compile_spec(
                 ctx=ctx,
                 scene=scene,
@@ -923,6 +1140,7 @@ async def enqueue_full_batch_async(
                 primary_shot=None,
                 provider_target=provider_target,
                 ignore_existing_preview=ignore_existing_preview,
+                srt_shot=matched_srt,
             )
             target_entries.append(
                 {
@@ -968,11 +1186,21 @@ async def enqueue_full_batch_async(
             depends_on = shot1_job_id_by_scene[scene.id]
             job_status = "waiting_parent"
 
+        batch_rag_refs = ", ".join(
+            str(r.get("title") or r.get("technique") or r.get("id") or "")
+            for r in (transpile_res.get("rag_references") or []) if isinstance(r, dict)
+        )
+        batch_sm = dict(spec.get("source_map_base") or {})
+        batch_sm["rag"] = batch_rag_refs
         provenance = compile_flow_image_prompt(
             raw_prompt=transpile_res["positive_prompt"],
             negative_prompt=transpile_res.get("negative_prompt"), scope_mode="single_block",
+            scene=spec.get("scene_payload"), shot=spec.get("shot_payload"),
             seed=resolve_flow_seed(spec.get("seed")), aspect_ratio=spec["aspect_ratio"], anchors=spec.get("validated_refs") or [],
             project={"project_id": str(scene.project_id)}, scene_id=str(scene.id), shot_id=str(shot.id) if shot else None,
+            source_map=batch_sm, dialogue=batch_sm.get("dialogue", ""), camera=batch_sm.get("camera", ""),
+            character_dna=batch_sm.get("character_dna", ""), state=batch_sm.get("state", ""),
+            style=batch_sm.get("style", ""), rag=batch_rag_refs, fold_negative=True,
         )
         job = FlowImageJobModel(
             id=job_id,
@@ -1383,11 +1611,23 @@ def compile_and_enqueue_batch_target_sync(
         or (primary_shot_row is not None and str(shot_row["id"]) == str(primary_shot_row["id"]))
         or (shot_row is not None and int(shot_row["shot_number"] or 1) == 1 and primary_shot_row is None)
     )
+    _sync_slug = str((scene_row["slugline"] if scene_row and "slugline" in scene_row.keys() else "") or "")
+    _sync_cont = "CONTINUOUS" in _sync_slug.upper()
+    _sync_prev_preview = shot_layers.get("prev_scene_preview_url")
+    if is_first and _sync_cont and not _sync_prev_preview:
+        _sync_sn = int(scene_row["scene_number"] or 0) if (scene_row and "scene_number" in scene_row.keys() and scene_row["scene_number"] is not None) else 0
+        _sync_prev_preview = _resolve_previous_scene_preview_url_sqlite(
+            conn,
+            project_id=project_id,
+            scene_number=_sync_sn,
+        )
     bg_cand = resolve_target_background_candidate(
         shot_layers=shot_layers,
         primary_shot_layers=primary_layers,
         is_primary_or_first_shot=is_first,
         ignore_existing_preview=ignore_existing_preview,
+        prev_scene_preview_url=_sync_prev_preview,
+        is_continuous_scene=_sync_cont and bool(_sync_prev_preview),
     )
     cast_refs = [
         {
@@ -1396,18 +1636,57 @@ def compile_and_enqueue_batch_target_sync(
         }
         for e in cast_entries
     ]
-    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
+    validated_refs = build_cast_reference_paths(bg_cand, cast_refs)[:4]
     shot_id_val = str(shot_row["id"]) if shot_row else None
+    sync_cam_tokens = " ".join(
+        tok for tok in (
+            active_shot["camera_code"] if active_shot else "#Cam 01",
+            active_shot["lens_code"] if active_shot else "#Lens 01",
+            active_shot["comp_code"] if active_shot else "#Comp 01",
+            active_shot["light_code"] if active_shot else "#Light 01",
+        ) if tok
+    )
+    sync_rag_refs = ", ".join(
+        str(r.get("title") or r.get("technique") or r.get("id") or "")
+        for r in (transpile_res.get("rag_references") or []) if isinstance(r, dict)
+    )
+    sync_dialogue = (active_shot["dialogue"] or "") if active_shot else ""
+    sync_char_dna = lead_member["character_dna"] if lead_member else ""
+    sync_state = (lead_member["state_code"] if lead_member else "") or "#State 01"
     flow_compiled = compile_flow_image_prompt(
         raw_prompt=transpile_res["positive_prompt"],
         negative_prompt=transpile_res.get("negative_prompt"),
         scope_mode="single_block",
+        scene={"slugline": scene_row["slugline"] or "", "narrative_goal": scene_row["narrative_goal"] or ""},
+        shot={
+            "shot_number": active_shot["shot_number"] if active_shot else None,
+            "camera_code": active_shot["camera_code"] if active_shot else "#Cam 01",
+            "lens_code": active_shot["lens_code"] if active_shot else "#Lens 01",
+            "comp_code": active_shot["comp_code"] if active_shot else "#Comp 01",
+            "light_code": active_shot["light_code"] if active_shot else "#Light 01",
+        },
         seed=resolve_flow_seed(lead_char.get("dna_seed") if lead_char else None),
         aspect_ratio=eff_aspect,
         anchors=validated_refs,
         project={"project_id": project_id},
         scene_id=scene_id,
         shot_id=shot_id_val,
+        source_map={
+            "scene_scope": f"{scene_row['slugline'] or ''} {scene_row['narrative_goal'] or ''}".strip(),
+            "camera": sync_cam_tokens,
+            "dialogue": sync_dialogue,
+            "character_dna": sync_char_dna,
+            "state": sync_state,
+            "style": style_code or "",
+            "rag": sync_rag_refs,
+        },
+        dialogue=sync_dialogue,
+        camera=sync_cam_tokens,
+        character_dna=sync_char_dna,
+        state=sync_state,
+        style=style_code or "",
+        rag=sync_rag_refs,
+        fold_negative=True,
     )
     final_prompt = flow_compiled["final_prompt"]
 
@@ -1632,3 +1911,67 @@ async def stamp_project_cast_bindings_async(
         ).scalars().all()
     )
     return await stamp_scenes_cast_bindings_async(session, scenes=scenes)
+
+
+async def record_post_render_qc_hook(
+    session: AsyncSession,
+    *,
+    scene: SceneModel,
+    shot_id: uuid.UUID,
+    shots: list[ShotModel] | None = None,
+    asset_id: uuid.UUID | None = None,
+) -> dict[str, Any] | None:
+    """Non-blocking post-render QC hook that records honest telemetry to qc_reports.
+
+    Never raises or blocks Flow worker rendering; returns the recorded payload dict
+    or None if persistence fails.
+    """
+    try:
+        from backend.app.domain.qc import QCEvaluationEngine
+        from backend.app.infrastructure.database.models.production import QCReportModel
+
+        ctx = await _load_project_compile_context_async(session, scene.project_id)
+        scene_shots = shots
+        if scene_shots is None:
+            scene_shots = list(
+                (
+                    await session.execute(
+                        select(ShotModel)
+                        .where(ShotModel.scene_id == scene.id)
+                        .order_by(ShotModel.shot_number.asc())
+                    )
+                ).scalars().all()
+            )
+        payload = QCEvaluationEngine.build_post_render_qc_report(
+            shot_id=str(shot_id),
+            scene=scene,
+            shots=scene_shots,
+            characters=ctx.get("characters"),
+            states_by_char=ctx.get("states_by_char"),
+            project=ctx.get("project"),
+            bible=ctx.get("bible"),
+            asset_id=str(asset_id) if asset_id else None,
+        )
+        rec = QCReportModel(
+            id=uuid.uuid4(),
+            shot_id=shot_id,
+            asset_id=asset_id,
+            overall_score=float(payload["overall_score"]),
+            passed=bool(payload["passed"]),
+            face_similarity=payload["face_similarity"],
+            clip_score=payload["clip_score"],
+            aesthetic_score=payload["aesthetic_score"],
+            temporal_jitter=payload["temporal_jitter"],
+            audio_snr_db=payload["audio_snr_db"],
+            findings_json=payload["findings_json"],
+        )
+        session.add(rec)
+        await session.commit()
+        return {"report_id": str(rec.id), **payload}
+    except Exception as exc:
+        logger.warning("post_render_qc_hook_non_blocking_error shot_id=%s error=%s", str(shot_id), exc)
+        try:
+            await session.rollback()
+        except Exception:
+            pass
+        return None

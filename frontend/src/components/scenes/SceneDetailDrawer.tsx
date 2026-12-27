@@ -26,6 +26,7 @@ import {
   Shot,
   api,
   getErrorMessage,
+  sanitizeSceneKeyframeUrl,
   FlowProxyStatus,
   DirectorPolishResult,
   DirectorPolishTake,
@@ -211,7 +212,7 @@ export default function SceneDetailDrawer({
   const [applyingRecId, setApplyingRecId] = useState<string | null>(null);
 
   // Visual preview state (Strict image providers: Google Flow / Muse Image)
-  const [previewUrl, setPreviewUrl] = useState<string | null>(scene?.preview_url || null);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(sanitizeSceneKeyframeUrl(scene?.preview_url || null));
   const [previewProvider, setPreviewProvider] = useState<string>(scene?.preview_provider || "google_flow");
   const [selectedProvider, setSelectedProvider] = useState<"google_flow" | "muse_image" | string>("google_flow");
   const [selectedModel, setSelectedModel] = useState<string>("muse-image-1.0");
@@ -241,6 +242,14 @@ export default function SceneDetailDrawer({
     id: string;
     status: string;
     account_id?: number | null;
+    account_pool?: {
+      active: number;
+      busy: number;
+      cooldown: number;
+      need_relogin: number;
+      disabled: number;
+      total: number;
+    } | null;
   } | null>(null);
   const [batchProgress, setBatchProgress] = useState<{
     total: number;
@@ -382,7 +391,7 @@ export default function SceneDetailDrawer({
     if (isSameScene) {
       // Silent parent refreshes during batch generation must NOT wipe batch state or unsaved edits
       if (!isGeneratingPreviewRef.current) {
-        if (scene.preview_url) setPreviewUrl(scene.preview_url);
+        if (scene.preview_url) setPreviewUrl(sanitizeSceneKeyframeUrl(scene.preview_url));
         if (scene.preview_provider) setPreviewProvider(scene.preview_provider);
       }
       if (!isUpdatingStatusRef.current && scene.status) {
@@ -403,7 +412,7 @@ export default function SceneDetailDrawer({
     setLightingCode(scene.lighting_code || "#Light 01");
     setTransitionType(scene.transition_type || "J_CUT");
     setAudioLeadSeconds(scene.audio_lead_seconds ?? 1.0);
-    setPreviewUrl(scene.preview_url || null);
+    setPreviewUrl(sanitizeSceneKeyframeUrl(scene.preview_url || null));
     setPreviewAspectRatio(scene.aspect_ratio || "16:9");
     if (scene.preview_provider) {
       setPreviewProvider(scene.preview_provider);
@@ -434,10 +443,11 @@ export default function SceneDetailDrawer({
         const prim = shotsList[0];
         if (prim) {
           setAdvisorShotId(prim.id);
-          const primPreview =
+          const primPreview = sanitizeSceneKeyframeUrl(
             prim.preview_url ||
-            (typeof prim.fg_bg_layers?.preview_url === "string" ? prim.fg_bg_layers.preview_url : null);
-          if (!scene.preview_url && primPreview) {
+              (typeof prim.fg_bg_layers?.preview_url === "string" ? prim.fg_bg_layers.preview_url : null)
+          );
+          if (!sanitizeSceneKeyframeUrl(scene.preview_url) && primPreview) {
             setPreviewUrl(primPreview);
           }
           if (prim.camera_code) setCameraCode(prim.camera_code);
@@ -927,7 +937,7 @@ export default function SceneDetailDrawer({
         break;
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 3000));
+      await new Promise((resolve) => setTimeout(resolve, pending.size === 1 ? 2000 : 3000));
       if (batchCancelledRef.current || !isMountedRef.current) break;
 
       const currentBatch = Array.from(pending.values());
@@ -956,6 +966,7 @@ export default function SceneDetailDrawer({
             id: item.jobId,
             status: job.status,
             account_id: job.assigned_account_id,
+            account_pool: job.account_pool ?? null,
           });
           setBatchShotStatuses((prev) => ({
             ...prev,
@@ -966,12 +977,13 @@ export default function SceneDetailDrawer({
           activeBatchJobIdsRef.current = activeBatchJobIdsRef.current.filter((id) => id !== item.jobId);
           completed++;
           lastProgressAt = Date.now();
+          const safeUrl = sanitizeSceneKeyframeUrl(job.image_url);
 
-          if (options.isPhase1) {
-            primaryUrl = job.image_url;
+          if (options.isPhase1 && safeUrl) {
+            primaryUrl = safeUrl;
             try {
               await api.scenes.attachPreview(scene.id, {
-                preview_url: job.image_url,
+                preview_url: safeUrl,
                 preview_provider: "google_flow",
                 job_id: item.jobId,
               });
@@ -979,7 +991,7 @@ export default function SceneDetailDrawer({
               console.warn("attachPreview warning:", attachErr);
             }
             if (isMountedRef.current) {
-              setPreviewUrl(job.image_url);
+              setPreviewUrl(safeUrl);
               setPreviewProvider("google_flow");
             }
           }
@@ -990,8 +1002,10 @@ export default function SceneDetailDrawer({
               prev ? { ...prev, completed: prev.completed + 1 } : prev
             );
             await syncSceneShots();
-            setShotsRefreshKey((k) => k + 1);
-            onSceneUpdated({ silent: true });
+            // Avoid full-project scene list refetch on intermediate shots while Shot N+1 is still rendering.
+            if (options.isPhase1 || pending.size === 0) {
+              onSceneUpdated({ silent: true });
+            }
           }
         } else if (job.status === "completed") {
           pending.delete(item.jobId);
@@ -1145,12 +1159,11 @@ export default function SceneDetailDrawer({
             totalFailed += p1.failed;
             phase1ProxyOffline = p1.proxyOffline;
           } else if (res?.data?.preview_url) {
-            setPreviewUrl(res.data.preview_url);
+            setPreviewUrl(sanitizeSceneKeyframeUrl(res.data.preview_url));
             setPreviewProvider(res.data.provider || selectedProvider);
             totalCompleted += 1;
             setBatchProgress((prev) => (prev ? { ...prev, completed: 1 } : prev));
             await syncSceneShots();
-            setShotsRefreshKey((k) => k + 1);
             onSceneUpdated({ silent: true });
           }
         } catch (err: any) {
@@ -1193,13 +1206,12 @@ export default function SceneDetailDrawer({
             totalFailed += p1.failed;
             phase1ProxyOffline = p1.proxyOffline;
           } else if (res?.data?.preview_url) {
-            setPreviewUrl(res.data.preview_url);
+            setPreviewUrl(sanitizeSceneKeyframeUrl(res.data.preview_url));
             setPreviewProvider(res.data.provider || selectedProvider);
             setBatchShotStatuses((prev) => ({ ...prev, [firstShot.id]: "completed" }));
             totalCompleted += 1;
             setBatchProgress((prev) => (prev ? { ...prev, completed: 1 } : prev));
             await syncSceneShots();
-            setShotsRefreshKey((k) => k + 1);
             onSceneUpdated({ silent: true });
           }
         } catch (err: any) {
@@ -2204,6 +2216,13 @@ export default function SceneDetailDrawer({
                 </span>
               </div>
 
+              {selectedProvider === "google_flow" && activeJob?.account_pool && activeJob.account_pool.need_relogin > 0 && (
+                <div className="text-[10px] text-amber-300 bg-amber-500/10 border border-amber-500/20 rounded px-2 py-1">
+                  Pool info: {activeJob.account_pool.need_relogin}/{activeJob.account_pool.total} akun butuh relogin
+                  ({activeJob.account_pool.active + activeJob.account_pool.busy} aktif/busy).
+                </div>
+              )}
+
               {/* Live Batch Progress Bar */}
               <div className="w-full h-1.5 bg-canvas rounded-full overflow-hidden border border-border">
                 <div
@@ -2247,10 +2266,10 @@ export default function SceneDetailDrawer({
                   <>
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
-                      src={previewUrl}
+                      src={sanitizeSceneKeyframeUrl(previewUrl) || undefined}
                       alt={`Preview Scene ${scene.scene_number}`}
                       className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
-                      onError={() => setFailedPreviewUrl(previewUrl)}
+                      onError={() => setFailedPreviewUrl(sanitizeSceneKeyframeUrl(previewUrl))}
                     />
                   </>
                 )}
@@ -2264,7 +2283,7 @@ export default function SceneDetailDrawer({
                     </span>
                   </div>
                   <a
-                    href={previewUrl}
+                    href={sanitizeSceneKeyframeUrl(previewUrl) || undefined}
                     target="_blank"
                     rel="noreferrer"
                     className="flex items-center gap-1 text-[10px] text-amber-400 hover:text-amber-300 bg-black/60 px-2 py-1 rounded backdrop-blur-sm"
@@ -2400,7 +2419,7 @@ export default function SceneDetailDrawer({
             onSceneUpdated({ silent: true });
           }}
           onPrimaryShotUpdated={(nextUrl, nextProv) => {
-            setPreviewUrl(nextUrl);
+            setPreviewUrl(sanitizeSceneKeyframeUrl(nextUrl));
             setPreviewProvider(nextProv);
           }}
         />

@@ -79,7 +79,7 @@ export interface BlueprintPipelineResult {
   result_payload: unknown;
 }
 
-/** Download gate: only a certified 100/100 result with a payload passes. */
+/** Certified download gate: only a certified 100/100 result with a payload passes. */
 export function canDownloadPipelineResult(
   result: BlueprintPipelineResult | null | undefined
 ): boolean {
@@ -87,6 +87,17 @@ export function canDownloadPipelineResult(
     result &&
       result.certified === true &&
       result.score === 100 &&
+      result.result_payload !== null &&
+      result.result_payload !== undefined
+  );
+}
+
+/** Draft download gate: any non-null result payload may be downloaded as an unverified draft. */
+export function canDownloadDraftPipelineResult(
+  result: BlueprintPipelineResult | null | undefined
+): boolean {
+  return Boolean(
+    result &&
       result.result_payload !== null &&
       result.result_payload !== undefined
   );

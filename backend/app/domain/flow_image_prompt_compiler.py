@@ -147,7 +147,8 @@ def compile_flow_image_prompt(*, raw_prompt: str, negative_prompt: str | None = 
                               trace_id: str | None = None, project_id: str | None = None,
                               source_map: dict[str, Any] | None = None, dialogue: Any = None,
                               camera: Any = None, character_dna: Any = None, state: Any = None,
-                              style: Any = None, rag: Any = None) -> dict[str, Any]:
+                              style: Any = None, rag: Any = None,
+                              fold_negative: bool = False) -> dict[str, Any]:
     """Build normalized prompt plus deterministic, JSON-safe provenance."""
     scene, shot = scene or {}, shot or {}
     explicit_sources = {"dialogue": dialogue, "camera": camera, "character_dna": character_dna,
@@ -277,6 +278,10 @@ def compile_flow_image_prompt(*, raw_prompt: str, negative_prompt: str | None = 
             add(f"Inherited scene: {inherited}", 5)
 
     add(raw_prompt_clean)
+    if fold_negative and negative_prompt:
+        neg_tokens = [tok.strip() for tok in str(negative_prompt).split(",") if tok.strip()]
+        if neg_tokens and "strictly avoid:" not in raw_lower and "avoid:" not in raw_lower:
+            add(f"Strictly avoid: {', '.join(neg_tokens[:12])}.", 4)
     seed_suffix = f" {flow_seed_token(seed)}" if seed is not None else ""
     prompt = _assemble_prompt(segments, limit=MAX_PROMPT_CHARS - len(seed_suffix))
 

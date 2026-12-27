@@ -392,3 +392,97 @@ class FoundationMetadataModel(Base):
 | `audio_snr_db`    | `FLOAT`          | Yes      | No          | None        | Audio Signal-to-Noise Ratio (dB)                          |
 | `findings_json`   | `JSON`           | No       | No          | None        | List of detected defect tags and warning strings          |
 | `created_at`      | `DATETIME` (UTC) | No       | No          | None        | Evaluation timestamp                                      |
+
+---
+
+### 4.8 `screenwriter_blueprints` Table
+
+- **Implementation Status:** **`[IMPLEMENTED]`**
+- **Domain Root:** Master Blueprint Screenwriter v6.1 Registry
+
+| Column Name          | SQL Type         | Nullable | Primary Key | Foreign Key | Description                                                   |
+| :------------------- | :--------------- | :------- | :---------- | :---------- | :------------------------------------------------------------ |
+| `id`                 | `CHAR(36)`       | No       | Yes         | None        | Blueprint UUIDv4                                              |
+| `slug`               | `VARCHAR(128)`   | No       | No          | None        | Unique blueprint identifier (e.g. `master_screenwriter_blueprint`) |
+| `name`               | `VARCHAR(255)`   | No       | No          | None        | Human-readable blueprint title                                |
+| `version`            | `VARCHAR(32)`    | No       | No          | None        | Semantic blueprint version (`6.1.0`)                          |
+| `tagline`            | `TEXT`           | Yes      | No          | None        | Short blueprint summary                                       |
+| `description`        | `TEXT`           | Yes      | No          | None        | Full narrative blueprint specification                        |
+| `content`            | `JSON`           | No       | No          | None        | Pillars, `quality_aspects`, `quality_rubric`, `act_mandates`, `prompt_block` |
+| `evaluation_srt_refs`| `JSON`           | Yes      | No          | None        | Reference `.srt` evaluation artifacts                         |
+| `readiness_status`   | `VARCHAR(32)`    | No       | No          | None        | Readiness state (`siap_pakai`, `sempurna`, `draft`)           |
+| `quality_evaluation` | `JSON`           | Yes      | No          | None        | Stored blueprint rubric evaluation                            |
+| `is_active`          | `BOOLEAN`        | No       | No          | None        | Active blueprint flag                                         |
+| `is_system`          | `BOOLEAN`        | No       | No          | None        | Built-in system blueprint flag                                |
+| `supersedes_id`      | `CHAR(36)`       | Yes      | No          | None        | Previous blueprint version ID                                 |
+| `sequence`           | `INTEGER`        | No       | No          | None        | Ordering index                                                |
+| `created_by_user_id` | `CHAR(36)`       | Yes      | No          | `users.id`  | Author user UUID                                              |
+| `created_at`         | `DATETIME` (UTC) | No       | No          | None        | Creation timestamp                                            |
+| `updated_at`         | `DATETIME` (UTC) | No       | No          | None        | Last update timestamp                                         |
+
+---
+
+### 4.9 `scene_render_batches` Table
+
+- **Implementation Status:** **`[IMPLEMENTED]`**
+- **Domain Root:** Multi-Scene Batch Render Progress & Orchestration
+
+| Column Name            | SQL Type         | Nullable | Primary Key | Foreign Key | Description                                          |
+| :--------------------- | :--------------- | :------- | :---------- | :---------- | :--------------------------------------------------- |
+| `id`                   | `CHAR(36)`       | No       | Yes         | None        | Batch UUIDv4                                         |
+| `project_id`           | `CHAR(36)`       | No       | No          | `projects.id` | Target project UUID                                |
+| `status`               | `VARCHAR(20)`    | No       | No          | None        | `queued`, `running`, `completed`, `failed`, `cancelled` |
+| `provider`             | `VARCHAR(32)`    | No       | No          | None        | Image/render provider (e.g. `google-flow`)           |
+| `overwrite`            | `BOOLEAN`        | No       | No          | None        | Whether existing shot previews are overwritten       |
+| `delete_old_files`     | `BOOLEAN`        | No       | No          | None        | Whether superseded local media files are purged      |
+| `total_scenes`         | `INTEGER`        | No       | No          | None        | Total scenes targeted in batch                       |
+| `completed_scenes`     | `INTEGER`        | No       | No          | None        | Scenes completed so far                              |
+| `total_shots`          | `INTEGER`        | No       | No          | None        | Total shots targeted in batch                        |
+| `completed_shots`      | `INTEGER`        | No       | No          | None        | Shots completed so far                               |
+| `failed_shots`         | `INTEGER`        | No       | No          | None        | Failed shot count                                    |
+| `current_scene_index`  | `INTEGER`        | Yes      | No          | None        | Active scene index                                   |
+| `current_scene_id`     | `CHAR(36)`       | Yes      | No          | `scenes.id` | Active scene UUID                                    |
+| `current_scene_number` | `INTEGER`        | Yes      | No          | None        | Active scene number                                  |
+| `current_shot_index`   | `INTEGER`        | Yes      | No          | None        | Active shot index                                    |
+| `current_shot_id`      | `CHAR(36)`       | Yes      | No          | `shots.id`  | Active shot UUID                                     |
+| `current_shot_number`  | `INTEGER`        | Yes      | No          | None        | Active shot number                                   |
+| `active_flow_job_id`   | `CHAR(36)`       | Yes      | No          | `flow_image_jobs.id` | Currently executing Flow worker job         |
+| `last_error`           | `TEXT`           | Yes      | No          | None        | Most recent batch error message                      |
+| `created_at`           | `DATETIME` (UTC) | No       | No          | None        | Creation timestamp                                   |
+| `updated_at`           | `DATETIME` (UTC) | No       | No          | None        | Last update timestamp                                |
+| `completed_at`         | `DATETIME` (UTC) | Yes      | No          | None        | Completion timestamp                                 |
+
+---
+
+### 4.10 `flow_image_jobs` Table
+
+- **Implementation Status:** **`[IMPLEMENTED]`**
+- **Domain Root:** Google Flow Image Generation & Asset-Role Isolation Queue
+
+| Column Name               | SQL Type         | Nullable | Primary Key | Foreign Key | Description                                                   |
+| :------------------------ | :--------------- | :------- | :---------- | :---------- | :------------------------------------------------------------ |
+| `id`                      | `CHAR(36)`       | No       | Yes         | None        | Job UUIDv4                                                    |
+| `project_id`              | `CHAR(36)`       | No       | No          | `projects.id` | Project UUID                                                |
+| `scene_id`                | `CHAR(36)`       | Yes      | No          | `scenes.id` | Scene UUID (for `scene_keyframe` jobs)                        |
+| `shot_id`                 | `CHAR(36)`       | Yes      | No          | `shots.id`  | Shot UUID (for `scene_keyframe` jobs)                         |
+| `character_id`            | `CHAR(36)`       | Yes      | No          | `characters.id` | Character UUID (for `character_sheet` jobs; mutually exclusive with shot slot attachment) |
+| `asset_slot`              | `VARCHAR(32)`    | Yes      | No          | None        | Character sheet slot (`front`, `closeup`, `turnaround`, etc.) |
+| `target_type`             | `VARCHAR(32)`    | Yes      | No          | None        | Target asset type (`turnaround`, `state`, etc.)               |
+| `state_id`                | `CHAR(36)`       | Yes      | No          | `character_states.id` | Target character state UUID                         |
+| `prompt`                  | `TEXT`           | No       | No          | None        | Compiled image generation prompt                              |
+| `aspect_ratio`            | `VARCHAR(10)`    | No       | No          | None        | Target aspect ratio (e.g. `16:9`)                             |
+| `reference_image_paths`   | `JSON`           | Yes      | No          | None        | Ordered list of reference image paths                         |
+| `preferred_account_id`    | `INTEGER`        | Yes      | No          | `flow_accounts.id` | Preferred worker account ID                          |
+| `assigned_account_id`     | `INTEGER`        | Yes      | No          | `flow_accounts.id` | Assigned worker account ID                           |
+| `status`                  | `VARCHAR(20)`    | No       | No          | None        | `queued`, `processing`, `completed`, `failed`                 |
+| `output_filename`         | `VARCHAR(255)`   | Yes      | No          | None        | Saved output filename in Flow media dir                       |
+| `image_url`               | `VARCHAR(512)`   | Yes      | No          | None        | Public/API URL of generated image                             |
+| `debug_screenshot_url`    | `VARCHAR(512)`   | Yes      | No          | None        | Worker debug screenshot URL                                   |
+| `error_message`           | `TEXT`           | Yes      | No          | None        | Failure reason (e.g. `SHOT_ASSET_ROLE_MISMATCH`)              |
+| `retry_count` / `max_retries` | `INTEGER`    | No       | No          | None        | Retry counter and ceiling                                     |
+| `batch_id`                | `CHAR(36)`       | Yes      | No          | `scene_render_batches.id` | Parent batch UUID                               |
+| `ignore_existing_preview` | `BOOLEAN`        | No       | No          | None        | Ignore prior Shot #1 preview on overwrite                     |
+| `delete_old_file`         | `BOOLEAN`        | No       | No          | None        | Delete superseded media file on completion                    |
+| `depends_on_job_id`       | `CHAR(36)`       | Yes      | No          | `flow_image_jobs.id` | Upstream dependency job UUID                         |
+| `prompt_snapshot` / `prompt_snapshot_hash` / `prompt_final_sha256` | `JSON` / `VARCHAR(64)` | Yes | No | None | Immutable prompt snapshot, source map, anchor status, and SHA-256 audit fields |
+| `created_at` / `started_at` / `completed_at` / `heartbeat_at` | `DATETIME` (UTC) | Yes | No | None | Lifecycle and worker lease timestamps                   |

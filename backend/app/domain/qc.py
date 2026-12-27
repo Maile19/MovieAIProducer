@@ -854,9 +854,18 @@ class QCEvaluationEngine:
         if passed and not findings:
             findings.append("[PASS] All cinematic metrics exceed standard release thresholds.")
 
+        from backend.app.services.qc_inference import get_all_inference_readiness
+
+        engine_readiness = get_all_inference_readiness()["engines"]
+        unavailable_engines = [
+            name for name, info in engine_readiness.items() if info.get("status") != "READY"
+        ]
+        scoring_mode = "CALIBRATED" if (not unavailable_metrics and not unavailable_engines) else "DETERMINISTIC_FALLBACK"
+
         return {
             "overall_score": overall_score,
             "passed": passed,
+            "scoring_mode": scoring_mode,
             "metrics": {
                 "face_similarity_insightface": face_similarity,
                 "clip_text_video_score": clip_score,
@@ -868,4 +877,69 @@ class QCEvaluationEngine:
             "warnings": warnings,
             "findings_json": findings,
             "unavailable_metrics": unavailable_metrics,
+            "unavailable_engines": unavailable_engines,
+            "engine_readiness": engine_readiness,
+        }
+
+    @classmethod
+    def build_post_render_qc_report(
+        cls,
+        *,
+        shot_id: str,
+        scene: Any,
+        shots: list[Any],
+        characters: list[Any] | None = None,
+        states_by_char: dict[Any, list[Any]] | None = None,
+        project: Any = None,
+        bible: Any = None,
+        asset_id: str | None = None,
+        job_error: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a non-blocking post-render qc_reports payload with honest telemetry."""
+        from backend.app.services.qc_inference import build_post_render_qc_telemetry
+
+        det_audit = cls.audit_scene(
+            scene=scene,
+            shots=shots,
+            characters=characters,
+            states_by_char=states_by_char,
+            project=project,
+            bible=bible,
+        )
+        telemetry = build_post_render_qc_telemetry(deterministic_audit=det_audit)
+        det_score = telemetry["deterministic_fallback_score"]
+        raw_issues = list(det_audit.get("issues") or [])
+        failed_reasons = [str(i) for i in raw_issues if i]
+        project_id_val = getattr(project, "id", None) or getattr(scene, "project_id", None)
+        scene_id_val = getattr(scene, "id", None)
+        return {
+            "shot_id": str(shot_id),
+            "asset_id": str(asset_id) if asset_id else None,
+            "overall_score": det_score if det_score is not None else 0.0,
+            "passed": False,  # Perceptual engines uncalibrated; never masquerades as certified pass
+            "face_similarity": None,
+            "clip_score": None,
+            "aesthetic_score": None,
+            "temporal_jitter": None,
+            "audio_snr_db": None,
+            "findings_json": {
+                "issues": raw_issues,
+                "deterministic_audit": {
+                    "overall_score_100": det_audit.get("overall_score_100"),
+                    "status": det_audit.get("status"),
+                },
+                "correlation": {
+                    "project_id": str(project_id_val) if project_id_val is not None else None,
+                    "scene_id": str(scene_id_val) if scene_id_val is not None else None,
+                    "shot_id": str(shot_id),
+                    "asset_id": str(asset_id) if asset_id else None,
+                },
+                "failure_summary": {
+                    "has_failures": bool(failed_reasons or job_error),
+                    "issue_count": len(failed_reasons),
+                    "reasons": failed_reasons[:10],
+                    **({"job_error": str(job_error)} if job_error else {}),
+                },
+                **telemetry,
+            },
         }

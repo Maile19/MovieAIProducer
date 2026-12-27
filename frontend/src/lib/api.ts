@@ -1179,6 +1179,14 @@ export interface FlowJob {
   error_message?: string | null;
   retry_count: number;
   max_retries: number;
+  account_pool?: {
+    active: number;
+    busy: number;
+    cooldown: number;
+    need_relogin: number;
+    disabled: number;
+    total: number;
+  } | null;
   created_at?: string | null;
   started_at?: string | null;
   completed_at?: string | null;
@@ -3598,3 +3606,13 @@ export const api = {
     },
   },
 };
+
+export function sanitizeSceneKeyframeUrl(url?: string | null): string | null {
+  if (!url || typeof url !== "string") return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  if (/\/(char|bank)_[a-f0-9]+_/i.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}

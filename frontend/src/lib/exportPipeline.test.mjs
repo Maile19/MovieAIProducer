@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import {
   EXPORT_PIPELINE_VARIANTS,
   buildExportVariantPayload,
+  canDownloadDraftPipelineResult,
   canDownloadPipelineResult,
 } from "./exportPipeline.ts";
 
@@ -100,5 +101,19 @@ describe("canDownloadPipelineResult gate", () => {
     assert.equal(canDownloadPipelineResult({ ...certified, score: 90 }), false);
     assert.equal(canDownloadPipelineResult({ ...certified, certified: false }), false);
     assert.equal(canDownloadPipelineResult({ ...certified, result_payload: null }), false);
+  });
+});
+
+describe("canDownloadDraftPipelineResult gate", () => {
+  it("allows draft download whenever result_payload is non-null", () => {
+    assert.equal(
+      canDownloadDraftPipelineResult({ certified: false, score: 95, result_payload: { scenes: [] } }),
+      true
+    );
+    assert.equal(
+      canDownloadDraftPipelineResult({ certified: false, score: 0, result_payload: null }),
+      false
+    );
+    assert.equal(canDownloadDraftPipelineResult(null), false);
   });
 });

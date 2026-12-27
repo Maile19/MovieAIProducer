@@ -98,10 +98,18 @@ class JobNotFound(VideoPipelineError):
     status_code = 404
 
 
-def _connect() -> sqlite3.Connection:
-    connection = sqlite3.connect(DB_PATH)
+def _open_sqlite(db_path: Path | str, *, wal: bool = False) -> sqlite3.Connection:
+    connection = sqlite3.connect(db_path, timeout=20.0)
     connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA busy_timeout=15000;")
+    if wal:
+        connection.execute("PRAGMA journal_mode=WAL;")
+        connection.execute("PRAGMA synchronous=NORMAL;")
     return connection
+
+
+def _connect() -> sqlite3.Connection:
+    return _open_sqlite(DB_PATH, wal=True)
 
 
 def _now() -> str:
@@ -163,8 +171,7 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> set:
 
 
 def _load_scene_context(project_id: str, scene_id: str) -> Dict[str, Any]:
-    connection = sqlite3.connect(MAIN_DB_PATH)
-    connection.row_factory = sqlite3.Row
+    connection = _open_sqlite(MAIN_DB_PATH)
     try:
         # Resilient column selection: older/minimal schemas may lack
         # duration_seconds or fg_bg_layers; fall back to derived defaults
@@ -200,6 +207,7 @@ def _load_scene_context(project_id: str, scene_id: str) -> Dict[str, Any]:
         images = connection.execute(
             "SELECT shot_id, image_url FROM flow_image_jobs WHERE scene_id = ? "
             "AND shot_id IS NOT NULL AND image_url IS NOT NULL AND status = 'completed' "
+            "AND character_id IS NULL AND target_type IS NULL "
             "ORDER BY created_at DESC",
             (scene_id,),
         ).fetchall()
@@ -663,7 +671,7 @@ def get_export_readiness(project_id: str) -> Dict[str, int]:
     finally:
         connection.close()
 
-    main_connection = sqlite3.connect(MAIN_DB_PATH)
+    main_connection = _open_sqlite(MAIN_DB_PATH)
     try:
         total = main_connection.execute(
             "SELECT COUNT(*) FROM scenes WHERE project_id = ?", (project_id,)
@@ -756,8 +764,7 @@ def _record_export_row(
 
 def _validate_project_qc_for_export(project_id: str, scene_ids: list[str]) -> Dict[str, Any]:
     """Verify every required scene has a calibrated PASS QC report in MAIN_DB_PATH."""
-    main_conn = sqlite3.connect(MAIN_DB_PATH)
-    main_conn.row_factory = sqlite3.Row
+    main_conn = _open_sqlite(MAIN_DB_PATH)
     try:
         cols = _table_columns(main_conn, "qc_reports")
         if not cols or "scene_id" not in cols:
@@ -855,8 +862,7 @@ def start_full_movie_export(
     allow_manifest_fallback: bool = False,
     subset_scene_ids: Optional[list[str]] = None,
 ) -> Dict[str, Any]:
-    main_conn = sqlite3.connect(MAIN_DB_PATH)
-    main_conn.row_factory = sqlite3.Row
+    main_conn = _open_sqlite(MAIN_DB_PATH)
     try:
         scene_rows_db = main_conn.execute(
             "SELECT id, scene_number FROM scenes WHERE project_id = ? ORDER BY scene_number ASC",

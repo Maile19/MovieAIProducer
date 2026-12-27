@@ -337,6 +337,7 @@ export default function BlueprintModal({
     doneCount: 0,
   });
   const [batchError, setBatchError] = useState<string | null>(null);
+  const [allowStyleGenreMismatch, setAllowStyleGenreMismatch] = useState(false);
   const [batchLabel, setBatchLabel] = useState<string | null>(null);
   const batchNextStartRef = useRef<number>(1);
   const batchPausedRef = useRef<boolean>(false);
@@ -688,6 +689,7 @@ export default function BlueprintModal({
     return {
       premise: premise.trim(),
       target_style_code: targetStyleOverride || null,
+      allow_style_genre_mismatch: allowStyleGenreMismatch || undefined,
       tone_shift: toneShift,
       subtext_density_delta: subtextDelta,
       wps_min_override: isNonVerbalLocked
@@ -1105,6 +1107,7 @@ export default function BlueprintModal({
         acknowledge_scale_stretch: scaleReport.requiresAcknowledgement
           ? acknowledgeScaleStretch
           : undefined,
+        allow_style_genre_mismatch: allowStyleGenreMismatch || undefined,
       };
       const callGenerateRange = () =>
         api.blueprint.generateRange(projectId, rangePayload, { signal: controller.signal });
@@ -1218,7 +1221,18 @@ export default function BlueprintModal({
         );
         return false;
       }
-      const message = err?.message || `Batch generation failed at Scene ${start}.`;
+      let message = err?.message || `Batch generation failed at Scene ${start}.`;
+      if (!batchCancelledRef.current) {
+        try {
+          const stRes = await api.blueprint.getGenerationStatus(projectId);
+          if (stRes?.data?.running) {
+            message =
+              "Generation already in progress in the background — watch Live Generation Log or cancel the active run before retrying.";
+          }
+        } catch {
+          // keep original error message
+        }
+      }
       setBatchError(message);
       setStageProgress((prev) =>
         prev ? { ...prev, phase: `Batch failed: ${message}`, errorMsg: message } : prev
@@ -2491,9 +2505,40 @@ export default function BlueprintModal({
                 </p>
 
                 {batchError && (
-                  <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
-                    <AlertTriangle className="w-4 h-4 shrink-0" />
-                    <span>{batchError}</span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/30 text-xs text-rose-300">
+                    <div className="flex items-center gap-2">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>{batchError}</span>
+                    </div>
+                    {batchError.toLowerCase().includes("coherence") && !allowStyleGenreMismatch && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAllowStyleGenreMismatch(true);
+                          setBatchError(null);
+                        }}
+                        className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-semibold transition-colors"
+                      >
+                        Allow Style/Genre Override
+                      </button>
+                    )}
+                    {(batchError.toLowerCase().includes("already in progress") ||
+                      batchError.toLowerCase().includes("concurrent generation")) && (
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            await api.blueprint.cancelGeneration(projectId).catch(() => {});
+                            await releaseCurrentRun();
+                            await onRefreshScenes();
+                            setBatchError(null);
+                          }}
+                          className="px-2.5 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 font-semibold transition-colors"
+                        >
+                          Cancel Active Run &amp; Refresh
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 

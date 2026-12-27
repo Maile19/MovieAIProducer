@@ -38,8 +38,18 @@ def _read_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _strict_pipeline_certification() -> bool:
+    try:
+        from backend.app.core.config import get_settings
+
+        return bool(get_settings().strict_pipeline_certification)
+    except Exception:
+        return True
+
+
 def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[str, Any]:
     """Optimize then validate one export payload; return the full report."""
+    strict_cert = _strict_pipeline_certification()
     stages: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="blueprint-pipeline-") as tmp:
         tmp_path = Path(tmp)
@@ -53,7 +63,12 @@ def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[
             # server logs stay clean (the first line rides on the stage).
             captured = io.StringIO()
             with contextlib.redirect_stdout(captured):
-                optimize_universal_blueprint(str(input_path), str(optimized_path))
+                optimize_universal_blueprint(
+                    str(input_path),
+                    str(optimized_path),
+                    variant=variant,
+                    strict_certification=strict_cert,
+                )
             optimized = _read_json(optimized_path)
         except Exception as exc:  # surfaced as a failed stage, never a crash
             stages.append({
@@ -89,21 +104,62 @@ def run_blueprint_pipeline(payload: Any, variant: str = "full_package") -> dict[
 
         started = time.perf_counter()
         project_title, file_score, _raw_issues = validate_universal_blueprint(
-            str(optimized_path)
+            str(optimized_path),
+            variant=variant,
+            strict_certification=strict_cert,
         )
         # Structured report (codes/paths) from the same validator core,
         # so frontend issue rendering stays stable.
-        report = validate_blueprint_payload(optimized)
+        report = validate_blueprint_payload(
+            optimized,
+            variant=variant,
+            strict_certification=strict_cert,
+        )
         report["project_title"] = project_title
         report["score"] = file_score
-        report["certified"] = bool(file_score == 100 and not report["issues"])
-        report["status"] = "pass" if report["certified"] else "fail"
+        structural_ok = bool(file_score == 100 and not report["issues"])
+        if strict_cert:
+            exp = optimized.get("export_status") if isinstance(optimized, dict) else None
+            exp_ok = (
+                isinstance(exp, dict)
+                and exp.get("certified") is True
+                and exp.get("judge_status") == "evaluated"
+                and isinstance(exp.get("effective_score"), (int, float))
+                and exp.get("effective_score") >= 90
+            )
+            certified = bool(structural_ok and exp_ok)
+            if not certified and isinstance(optimized, dict):
+                for exp_target in (
+                    optimized.get("export_status"),
+                    (optimized.get("data") or {}).get("export_status")
+                    if isinstance(optimized.get("data"), dict)
+                    else None,
+                ):
+                    if isinstance(exp_target, dict):
+                        exp_target["certified"] = False
+                        if exp_target.get("status") == "COMPLETE":
+                            exp_target["status"] = "DRAFT_UNVERIFIED"
+                        exp_target["watermark"] = "DRAFT / UNVERIFIED"
+                if structural_ok and not exp_ok and not report["issues"]:
+                    report["issues"].append(
+                        {
+                            "severity": "error",
+                            "code": "export_status_not_evaluated",
+                            "message": "Draft / unverified: independent judge evaluation or export_status certification is missing.",
+                            "path": "$.export_status",
+                        }
+                    )
+        else:
+            certified = structural_ok
+
+        report["certified"] = certified
+        report["status"] = "pass" if certified else "fail"
         stages.append({
             "name": "validator",
-            "status": "succeeded" if report["certified"] else "failed",
+            "status": "succeeded" if certified else "failed",
             "duration_ms": round((time.perf_counter() - started) * 1000, 2),
             "score": report["score"],
-            "certified": report["certified"],
+            "certified": certified,
         })
 
     return {

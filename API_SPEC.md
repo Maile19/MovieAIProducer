@@ -375,3 +375,17 @@ The MovieAIProducer API provides a deterministic, versioned RESTful interface fo
    - General API endpoints: `300 requests/minute`.
    - Generation endpoints (`/generate`, `/generate-voice`): `10 requests/minute` per project.
 3. **CORS & Allowed Hosts:** Enforced via `TrustedHostMiddleware` and Starlette `CORSMiddleware`, restricting browser origins to `localhost`, `127.0.0.1`, and `https://producer.apologets.com`.
+
+---
+
+## 6. Master Blueprint v6.1 & Flow Batch Contracts
+
+1. **Unified Range Blueprint Generation (`POST /api/v1/projects/{project_id}/blueprint/generate-range`):**
+   - Shared contract across `Generate Single Scene`, `Generate Next Batch`, and `Auto-Run All Batches` (`BlueprintModal.tsx` `runRangeBatch(size)`), supporting 1–15 scenes per call.
+   - **Pre-Generation Gates:** Enforces Stage 2 cast lock (`allow_cast_generation`), scale/duration feasibility (`acknowledge_scale_stretch`), and style/genre coherence (`validate_style_genre_coherence`; returns `422 STYLE_GENRE_MISMATCH` unless `allow_style_genre_mismatch=true` or an aligned style profile is active).
+2. **Screenwriter Blueprints Registry (`GET /api/v1/screenwriter-blueprints`):**
+   - Serves active v6.1 Master Blueprint (`master_screenwriter_blueprint`, version `6.1.0`) from `screenwriter_blueprints`.
+3. **Render Batches & Flow Image Jobs (`scene_render_batches`, `flow_image_jobs`):**
+   - Enforces strict `scene_keyframe` vs. `character_sheet` asset-role isolation (`SHOT_ASSET_ROLE_MISMATCH`, `422` guards on `attach_scene_preview`), while allowing opt-in role-checked `prev_scene_preview_url` continuity for `CONTINUOUS` Shot #1 scenes.
+4. **Honest QC Telemetry (`POST /api/v1/qc/evaluate`, `GET /api/v1/qc/inference-readiness`):**
+   - Explicitly separates unavailable perceptual engines (`insightface`, `clip`, `laion_aesthetic`, `optical_flow`) via `unavailable_engines`, `scoring_mode`, and `non_blocking=true` metadata rather than unmarked placeholders.

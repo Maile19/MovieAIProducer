@@ -4,6 +4,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
   api,
+  sanitizeSceneKeyframeUrl,
   CloudProviderInfo,
   ProvidersCatalog,
   Scene,
@@ -85,9 +86,9 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 function shotPreviewUrl(shot: Shot): string | null {
-  if (shot.preview_url) return shot.preview_url;
+  if (shot.preview_url) return sanitizeSceneKeyframeUrl(shot.preview_url);
   const layers = shot.fg_bg_layers as { preview_url?: string } | null | undefined;
-  return layers?.preview_url || null;
+  return sanitizeSceneKeyframeUrl(layers?.preview_url || null);
 }
 
 export default function SceneCard({
@@ -297,9 +298,9 @@ export default function SceneCard({
         </div>
       </div>
 
-      {scene.preview_url && (
+      {sanitizeSceneKeyframeUrl(scene.preview_url) && (
         <div className="relative w-full aspect-video rounded-lg overflow-hidden border border-border my-2 bg-canvas group/img">
-          {failedPreviewUrl === scene.preview_url ? (
+          {failedPreviewUrl === sanitizeSceneKeyframeUrl(scene.preview_url) ? (
             <div className="w-full h-full flex flex-col items-center justify-center gap-1 p-2 text-center bg-rose-500/5 border border-rose-500/20">
               <AlertTriangle className="w-4 h-4 text-rose-400" />
               <span className="text-[10px] font-mono text-rose-300">
@@ -310,11 +311,11 @@ export default function SceneCard({
             <>
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
-                src={scene.preview_url}
+                src={sanitizeSceneKeyframeUrl(scene.preview_url) || undefined}
                 alt={`Scene ${scene.scene_number} Preview`}
                 className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
                 loading="lazy"
-                onError={() => setFailedPreviewUrl(scene.preview_url || null)}
+                onError={() => setFailedPreviewUrl(sanitizeSceneKeyframeUrl(scene.preview_url))}
               />
               {scene.preview_provider && (
                 <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[8px] font-mono text-amber-400 font-bold uppercase backdrop-blur-xs border border-white/10">

@@ -23,7 +23,7 @@ import {
   SlidersHorizontal,
   Layers,
 } from "lucide-react";
-import { Shot, api, getErrorMessage } from "@/lib/api";
+import { Shot, api, getErrorMessage, sanitizeSceneKeyframeUrl } from "@/lib/api";
 import {
   DEFAULT_CAMERAS,
   DEFAULT_LENSES,
@@ -905,11 +905,12 @@ export default function ShotListManager({
             const actMeta = ACTING_MAP.get(actCode);
             const speedMeta = SPEED_MAP.get(speedCode);
 
-            const shotPreviewUrl =
+            const shotPreviewUrl = sanitizeSceneKeyframeUrl(
               shot.preview_url ||
-              (typeof shot.fg_bg_layers?.preview_url === "string" && shot.fg_bg_layers.preview_url.trim()
-                ? shot.fg_bg_layers.preview_url.trim()
-                : null);
+                (typeof shot.fg_bg_layers?.preview_url === "string" && shot.fg_bg_layers.preview_url.trim()
+                  ? shot.fg_bg_layers.preview_url.trim()
+                  : null)
+            );
             const shotCustomBg =
               shot.custom_background ||
               (typeof shot.fg_bg_layers?.custom_background === "string" && shot.fg_bg_layers.custom_background.trim()

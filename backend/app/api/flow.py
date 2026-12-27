@@ -209,6 +209,7 @@ async def create_flow_job(
         rag="",
         dialogue=_clean_field(getattr(shot, "dialogue", None)) if shot else "",
         trace_id=uuid.uuid4().hex[:32],
+        fold_negative=True,
     )
     # Pre-Flight SOCKS5 Fail-Fast Check (with 3s cache to prevent contention)
     stmt_proxy = select(FlowSettingModel).where(FlowSettingModel.key == "socks5_proxy")
@@ -331,6 +332,22 @@ async def get_flow_job(
 
     await _require_job_access(session, job, current_user)
 
+    pool_rows = (
+        await session.execute(
+            select(FlowAccountModel.status, func.count(FlowAccountModel.id))
+            .group_by(FlowAccountModel.status)
+        )
+    ).all()
+    pool_counts = {str(st): int(cnt) for st, cnt in pool_rows}
+    account_pool = {
+        "active": pool_counts.get("active", 0),
+        "busy": pool_counts.get("busy", 0),
+        "cooldown": pool_counts.get("cooldown", 0),
+        "need_relogin": pool_counts.get("need_relogin", 0),
+        "disabled": pool_counts.get("disabled", 0),
+        "total": sum(pool_counts.values()),
+    }
+
     return {
         "id": str(job.id),
         "project_id": str(job.project_id) if job.project_id else None,
@@ -351,6 +368,7 @@ async def get_flow_job(
         "reference_image_paths": job.reference_image_paths,
         "anchor_status_json": job.anchor_status_json,
         "runtime_anchor_status_json": job.runtime_anchor_status_json,
+        "account_pool": account_pool,
         "created_at": job.created_at.isoformat() if job.created_at else None,
         "started_at": job.started_at.isoformat() if job.started_at else None,
         "completed_at": job.completed_at.isoformat() if job.completed_at else None,

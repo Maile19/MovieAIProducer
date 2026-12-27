@@ -179,8 +179,15 @@ def coerce_payoff_scene(entry: dict[str, Any]) -> int | None:
 def validate_plant_bounds(
     plant_map: Any,
     total_scenes: int | None,
+    *,
+    batch_end_scene: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Every payoff must resolve to a scene inside ``1..total_scenes``."""
+    """Every payoff must resolve to a scene inside ``1..total_scenes``.
+
+    On partial chunks, entries with ``payoff_scene > batch_end_scene``
+    remain valid as long as ``1 <= payoff_scene <= total_scenes`` and
+    carry ``deferred_to_next_batch: True`` when applicable.
+    """
     violations: list[dict[str, Any]] = []
     if not isinstance(plant_map, list):
         return violations

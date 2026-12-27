@@ -441,10 +441,22 @@ async def generate_scene_preview(
     # Build prompt if not overridden using LivePromptTranspiler + full Character/State DNA
     prompt = payload.prompt
     transpiled_negative: str | None = None
+    transpile_res: dict[str, Any] = {}
+    proj_settings = project.settings if (project and isinstance(project.settings, dict)) else {}
+    proj_genre = proj_settings.get("genre") or proj_settings.get("genre_tone")
+    scene_meta = scene.scene_metadata if isinstance(scene.scene_metadata, dict) else {}
+    shot_layers = primary_shot.fg_bg_layers if (primary_shot and isinstance(primary_shot.fg_bg_layers, dict)) else {}
+    cold_open_cfg = (proj_settings.get("treatment") or {}).get("cold_open_30s") if isinstance(proj_settings.get("treatment"), dict) else None
+    co_range = (cold_open_cfg or {}).get("scene_range") or [1, 3]
+    is_cold_open = bool(scene_meta.get("cold_open")) or bool(
+        cold_open_cfg and cold_open_cfg.get("enabled") and len(co_range) >= 2 and int(co_range[0]) <= int(scene.scene_number or 0) <= int(co_range[1])
+    )
+    dramatic_beat = str(scene_meta.get("dramatic_beat") or shot_layers.get("dramatic_beat") or "").strip()
+    subtext_cue = str(shot_layers.get("subtext") or scene_meta.get("subtext") or "").strip()
+    env_dna = str(scene_meta.get("env_dna") or scene_meta.get("environment_tone") or "").strip()
+    fg_desc = str(shot_layers.get("fg_description") or shot_layers.get("foreground") or "").strip()
+    bg_desc = str(shot_layers.get("bg_description") or shot_layers.get("background") or "").strip()
     if not prompt or not prompt.strip():
-        proj_settings = project.settings if (project and isinstance(project.settings, dict)) else {}
-        proj_genre = proj_settings.get("genre") or proj_settings.get("genre_tone")
-        shot_layers = primary_shot.fg_bg_layers if (primary_shot and isinstance(primary_shot.fg_bg_layers, dict)) else {}
         transpile_res = await LivePromptTranspiler.transpile_with_rag(
             provider_target=effective_provider,
             style_code=style_code,
@@ -464,6 +476,9 @@ async def generate_scene_preview(
             subjectless=subjectless,
             slugline=scene.slugline,
             narrative_goal=scene.narrative_goal,
+            env_dna=env_dna,
+            fg_description=fg_desc,
+            bg_description=bg_desc,
             action_description=str(shot_layers.get("prompt_override") or "").strip() or f"{scene.slugline}, {scene.narrative_goal}",
             dialogue=primary_shot.dialogue if primary_shot else None,
             transition_type=primary_shot.transition_type if primary_shot else "NONE",
@@ -472,6 +487,9 @@ async def generate_scene_preview(
             genre=proj_genre,
             act_number=scene.act_number,
             duration_seconds=primary_shot.duration_seconds if primary_shot else scene.duration_target,
+            cold_open=is_cold_open,
+            dramatic_beat=dramatic_beat,
+            subtext=subtext_cue,
         )
         prompt = transpile_res["positive_prompt"]
         transpiled_negative = transpile_res.get("negative_prompt")
@@ -509,18 +527,52 @@ async def generate_scene_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
+        scene_cam_tokens = " ".join(
+            tok for tok in (
+                primary_shot.camera_code if primary_shot else "",
+                primary_shot.lens_code if primary_shot else "",
+                primary_shot.comp_code if primary_shot else "",
+                primary_shot.light_code if primary_shot else "",
+            ) if tok
+        )
+        scene_rag_refs = ", ".join(
+            str(r.get("title") or r.get("technique") or r.get("id") or "")
+            for r in (transpile_res.get("rag_references") or []) if isinstance(r, dict)
+        )
         flow_compiled = compile_flow_image_prompt(
             raw_prompt=prompt or "",
             negative_prompt=effective_negative,
             scope_mode="single_block",
-            scene={"slugline": scene.slugline or "", "narrative_goal": scene.narrative_goal or ""},
-            shot={"shot_number": primary_shot.shot_number if primary_shot else None},
+            scene={"slugline": scene.slugline or "", "narrative_goal": scene.narrative_goal or "", "scene_metadata": scene_meta},
+            shot={
+                "shot_number": primary_shot.shot_number if primary_shot else None,
+                "camera_code": primary_shot.camera_code if primary_shot else None,
+                "lens_code": primary_shot.lens_code if primary_shot else None,
+                "comp_code": primary_shot.comp_code if primary_shot else None,
+                "light_code": primary_shot.light_code if primary_shot else None,
+            },
             seed=effective_seed,
             aspect_ratio=payload.aspect_ratio,
             anchors=validated_refs,
             project={"project_id": str(scene.project_id)},
             scene_id=str(scene.id),
             shot_id=str(primary_shot.id) if primary_shot else None,
+            source_map={
+                "scene_scope": f"{scene.slugline or ''} {scene.narrative_goal or ''}".strip(),
+                "camera": scene_cam_tokens,
+                "dialogue": (primary_shot.dialogue or "") if primary_shot else "",
+                "character_dna": lead_member["character_dna"] if lead_member else "",
+                "state": (lead_member["state_code"] if lead_member else "") or "",
+                "style": style_code or "",
+                "rag": scene_rag_refs,
+            },
+            dialogue=(primary_shot.dialogue or "") if primary_shot else "",
+            camera=scene_cam_tokens,
+            character_dna=lead_member["character_dna"] if lead_member else "",
+            state=(lead_member["state_code"] if lead_member else "") or "",
+            style=style_code or "",
+            rag=scene_rag_refs,
+            fold_negative=True,
         )
         prompt = flow_compiled["final_prompt"]
     if normalize_provider_id(effective_provider) == "google-flow":
@@ -930,6 +982,8 @@ async def generate_project_concept_preview(
             project={"project_id": str(project.id)},
             project_id=str(project.id),
             trace_id=uuid.uuid4().hex[:32],
+            style=style_code or "",
+            fold_negative=True,
         )
         flow_job = FlowImageJobModel(
             id=uuid.uuid4(),
@@ -1190,10 +1244,22 @@ async def generate_shot_preview(
     # Build prompt if not provided using LivePromptTranspiler + full Character/State DNA
     prompt = payload.prompt
     transpiled_negative: str | None = None
+    transpile_res: dict[str, Any] = {}
+    proj_settings = project.settings if (project and isinstance(project.settings, dict)) else {}
+    proj_genre = proj_settings.get("genre") or proj_settings.get("genre_tone")
+    scene_meta = (scene.scene_metadata if (scene and isinstance(scene.scene_metadata, dict)) else {})
+    shot_layers_in = shot.fg_bg_layers if isinstance(shot.fg_bg_layers, dict) else {}
+    cold_open_cfg = (proj_settings.get("treatment") or {}).get("cold_open_30s") if isinstance(proj_settings.get("treatment"), dict) else None
+    co_range = (cold_open_cfg or {}).get("scene_range") or [1, 3]
+    is_cold_open = bool(scene_meta.get("cold_open")) or bool(
+        scene and cold_open_cfg and cold_open_cfg.get("enabled") and len(co_range) >= 2 and int(co_range[0]) <= int(scene.scene_number or 0) <= int(co_range[1])
+    )
+    dramatic_beat = str(shot_layers_in.get("dramatic_beat") or scene_meta.get("dramatic_beat") or "").strip()
+    subtext_cue = str(shot_layers_in.get("subtext") or scene_meta.get("subtext") or "").strip()
+    env_dna = str(scene_meta.get("env_dna") or scene_meta.get("environment_tone") or "").strip()
+    fg_desc = str(shot_layers_in.get("fg_description") or shot_layers_in.get("foreground") or "").strip()
+    bg_desc = str(shot_layers_in.get("bg_description") or shot_layers_in.get("background") or "").strip()
     if not prompt or not prompt.strip():
-        proj_settings = project.settings if (project and isinstance(project.settings, dict)) else {}
-        proj_genre = proj_settings.get("genre") or proj_settings.get("genre_tone")
-        shot_layers_in = shot.fg_bg_layers if isinstance(shot.fg_bg_layers, dict) else {}
         transpile_res = await LivePromptTranspiler.transpile_with_rag(
             provider_target=effective_provider,
             style_code=shot_style_code,
@@ -1213,6 +1279,9 @@ async def generate_shot_preview(
             subjectless=subjectless,
             slugline=slugline,
             narrative_goal=narrative_goal,
+            env_dna=env_dna,
+            fg_description=fg_desc,
+            bg_description=bg_desc,
             action_description=str(shot_layers_in.get("prompt_override") or "").strip() or f"{slugline}, {narrative_goal}",
             dialogue=shot.dialogue,
             transition_type=shot.transition_type or "NONE",
@@ -1221,6 +1290,9 @@ async def generate_shot_preview(
             genre=proj_genre,
             act_number=scene.act_number if scene else None,
             duration_seconds=shot.duration_seconds,
+            cold_open=is_cold_open,
+            dramatic_beat=dramatic_beat,
+            subtext=subtext_cue,
         )
         prompt = transpile_res["positive_prompt"]
         transpiled_negative = transpile_res.get("negative_prompt")
@@ -1267,13 +1339,44 @@ async def generate_shot_preview(
     validated_refs = build_cast_reference_paths(bg_cand, cast_refs)
 
     if normalize_provider_id(effective_provider) == "google-flow":
-        flow_compiled = compile_flow_image_prompt(raw_prompt=prompt or "", negative_prompt=effective_negative,
-            scope_mode="single_block", scene={"slugline": slugline or "", "narrative_goal": narrative_goal or ""},
+        shot_cam_tokens = " ".join(
+            tok for tok in (shot.camera_code, shot.lens_code, shot.comp_code, shot.light_code) if tok
+        )
+        shot_rag_refs = ", ".join(
+            str(r.get("title") or r.get("technique") or r.get("id") or "")
+            for r in (transpile_res.get("rag_references") or []) if isinstance(r, dict)
+        )
+        flow_compiled = compile_flow_image_prompt(
+            raw_prompt=prompt or "",
+            negative_prompt=effective_negative,
+            scope_mode="single_block",
+            scene={"slugline": slugline or "", "narrative_goal": narrative_goal or "", "scene_metadata": scene_meta},
             shot={"shot_number": shot.shot_number, "camera_code": shot.camera_code, "lens_code": shot.lens_code,
-                  "comp_code": shot.comp_code, "light_code": shot.light_code, "action_description": shot.dialogue},
-            seed=effective_seed, aspect_ratio=payload.aspect_ratio, anchors=validated_refs,
-            project={"project_id": str(scene.project_id)} if scene else {}, scene_id=str(scene.id) if scene else None,
-            shot_id=str(shot.id))
+                  "comp_code": shot.comp_code, "light_code": shot.light_code,
+                  "action_description": str(shot_layers.get("prompt_override") or "").strip() or shot.dialogue},
+            seed=effective_seed,
+            aspect_ratio=payload.aspect_ratio,
+            anchors=validated_refs,
+            project={"project_id": str(scene.project_id)} if scene else {},
+            scene_id=str(scene.id) if scene else None,
+            shot_id=str(shot.id),
+            source_map={
+                "scene_scope": f"{slugline or ''} {narrative_goal or ''}".strip(),
+                "camera": shot_cam_tokens,
+                "dialogue": shot.dialogue or "",
+                "character_dna": lead_member["character_dna"] if lead_member else "",
+                "state": (lead_member["state_code"] if lead_member else "") or "",
+                "style": shot_style_code or "",
+                "rag": shot_rag_refs,
+            },
+            dialogue=shot.dialogue or "",
+            camera=shot_cam_tokens,
+            character_dna=lead_member["character_dna"] if lead_member else "",
+            state=(lead_member["state_code"] if lead_member else "") or "",
+            style=shot_style_code or "",
+            rag=shot_rag_refs,
+            fold_negative=True,
+        )
         prompt = flow_compiled["final_prompt"]
     if normalize_provider_id(effective_provider) == "google-flow":
         existing_shot_job = (

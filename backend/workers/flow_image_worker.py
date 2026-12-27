@@ -795,18 +795,20 @@ def ensure_worker_sqlite_schema(conn: sqlite3.Connection) -> None:
 
 
 def backfill_prompt_snapshot_alignment(conn: sqlite3.Connection) -> int:
-    """Backfill job.prompt from prompt_snapshot.final_prompt for legacy rows.
+    """Backfill job.prompt from prompt_snapshot.final_prompt for pending legacy rows.
 
-    Pre-existing rows may store the raw prompt in `prompt` while the compiled
-    snapshot stores the canonical normalized prompt in `final_prompt`. The
-    immutable-snapshot check (`_execution_prompt_from_job`) requires
-    prompt == snapshot.final_prompt (and matching sha256). This is an
-    auditable one-time compatibility path: mismatched rows are updated to
-    the snapshot value and a warning is logged.
+    Only updates active/pending rows (`queued`, `processing`, `waiting_parent`)
+    so completed/failed historical rows are never mutated unnecessarily on
+    worker restarts. Emits a single summary log instead of per-row noise.
     """
     updated = 0
     rows = conn.execute(
-        "SELECT id, prompt, prompt_snapshot FROM flow_image_jobs WHERE prompt_snapshot IS NOT NULL"
+        """
+        SELECT id, prompt, prompt_snapshot
+        FROM flow_image_jobs
+        WHERE prompt_snapshot IS NOT NULL
+          AND status IN ('queued', 'processing', 'waiting_parent')
+        """
     ).fetchall()
     for row in rows:
         jid = str(row["id"])
@@ -826,10 +828,10 @@ def backfill_prompt_snapshot_alignment(conn: sqlite3.Connection) -> int:
         )
         if cur.rowcount > 0:
             updated += 1
-            logger.warning(
-                f"[PromptBackfill] Job {jid} prompt diselaraskan ke snapshot.final_prompt "
-                f"(len prompt={len(row['prompt'] or '')} -> {len(final_prompt)})."
-            )
+    if updated > 0:
+        logger.warning(
+            f"[PromptBackfill] {updated} pending job(s) diselaraskan ke snapshot.final_prompt."
+        )
     return updated
 
 
@@ -1339,14 +1341,39 @@ def claim_next_job_and_lock_account(
     """Atomically claim the next queued job and acquire exclusive profile flock for an eligible active account."""
     effective_now = now or datetime.now(timezone.utc)
     cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT * FROM flow_image_jobs
-        WHERE status = 'queued'
-        ORDER BY created_at ASC
-        LIMIT 100
-        """
-    )
+    job_cols = _get_table_columns(conn, "flow_image_jobs")
+    has_deadline_col = "deadline_at" in job_cols
+    has_attempt_deadline_col = "attempt_deadline_at" in job_cols
+    has_heartbeat_col = "heartbeat_at" in job_cols
+    has_next_retry_col = "next_retry_at" in job_cols
+
+    role_expr = "CASE WHEN (character_id IS NULL AND target_type IS NULL AND asset_slot IS NULL AND state_id IS NULL) THEN 0 ELSE 1 END"
+    if has_next_retry_col:
+        now_iso_filter = effective_now.isoformat()
+        retry_expr = "CASE WHEN (next_retry_at IS NULL OR next_retry_at <= ?) THEN 0 ELSE 1 END"
+        cursor.execute(
+            f"""
+            SELECT * FROM flow_image_jobs
+            WHERE status = 'queued'
+            ORDER BY
+                {retry_expr} ASC,
+                {role_expr} ASC,
+                created_at ASC
+            LIMIT 100
+            """,
+            (now_iso_filter,),
+        )
+    else:
+        cursor.execute(
+            f"""
+            SELECT * FROM flow_image_jobs
+            WHERE status = 'queued'
+            ORDER BY
+                {role_expr} ASC,
+                created_at ASC
+            LIMIT 100
+            """,
+        )
     jobs = cursor.fetchall()
     if not jobs:
         return None, None, None
@@ -1362,10 +1389,6 @@ def claim_next_job_and_lock_account(
         """
     )
     active_accounts = cursor.fetchall()
-    job_cols = _get_table_columns(conn, "flow_image_jobs")
-    has_deadline_col = "deadline_at" in job_cols
-    has_attempt_deadline_col = "attempt_deadline_at" in job_cols
-    has_heartbeat_col = "heartbeat_at" in job_cols
 
     for job in jobs:
         if respect_backoff and _is_job_backoff_pending(job, effective_now):
@@ -1496,7 +1519,9 @@ def claim_job_for_specific_account(
                 SELECT * FROM flow_image_jobs
                 WHERE status = 'queued'
                   AND (preferred_account_id IS NULL OR preferred_account_id = ?)
-                ORDER BY created_at ASC
+                ORDER BY
+                    CASE WHEN (character_id IS NULL AND target_type IS NULL AND asset_slot IS NULL AND state_id IS NULL) THEN 0 ELSE 1 END ASC,
+                    created_at ASC
                 LIMIT 50
                 """,
                 (account_id,),
@@ -2162,6 +2187,12 @@ def auto_attach_job_result(
             return
 
         if direct_shot_id:
+            if char_id or target_type or asset_slot or state_id:
+                logger.error(
+                    f"SHOT_ASSET_ROLE_MISMATCH job_id={job_id} shot_id={direct_shot_id} "
+                    f"char_id={char_id} target_type={target_type} asset_slot={asset_slot}"
+                )
+                return
             shot_row = tx_conn.execute(
                 "SELECT id, scene_id, fg_bg_layers FROM shots WHERE id = ?",
                 (direct_shot_id,),
@@ -2800,7 +2831,8 @@ def handle_job_failure_and_failover(
         ]
 
         if remaining_active_ids:
-            backoff_s = compute_retry_backoff_seconds(current_retry)
+            # Fail over quickly to another untried active account instead of stalling the job.
+            backoff_s = compute_retry_backoff_seconds(current_retry, base=2.0, cap=20.0)
             next_retry_iso = (effective_now + timedelta(seconds=backoff_s)).isoformat()
             update_job_status(
                 tx_conn,
@@ -3849,6 +3881,73 @@ def find_matching_locator(page: Page, selectors: list[str], timeout_ms: int = 30
         page.wait_for_timeout(150)
 
 
+def resolve_job_asset_role(job: Any) -> str:
+    """Classify a Flow job's mutually exclusive asset role."""
+    keys = set(job.keys()) if hasattr(job, "keys") else set()
+    char_id = job["character_id"] if "character_id" in keys else None
+    target_type = job["target_type"] if "target_type" in keys else None
+    asset_slot = job["asset_slot"] if "asset_slot" in keys else None
+    state_id = job["state_id"] if "state_id" in keys else None
+    if char_id or target_type or asset_slot or state_id:
+        return "character_sheet"
+    scene_id = job["scene_id"] if "scene_id" in keys else None
+    shot_id = job["shot_id"] if "shot_id" in keys else None
+    if scene_id or shot_id:
+        return "scene_keyframe"
+    return "project_preview"
+
+
+def _is_character_sheet_ref_path(path: str | None) -> bool:
+    """Return True if a local reference path is a character/bank sheet asset."""
+    if not path:
+        return False
+    name = os.path.basename(str(path)).lower()
+    return name.startswith(("char_", "bank_"))
+
+
+_REF_SIGNATURE_CACHE_LOCK = threading.Lock()
+_REF_SIGNATURE_CACHE: dict[tuple[str, int, int], tuple[str, Image.Image | None]] = {}
+_REF_SIGNATURE_CACHE_MAX = 256
+
+
+def _get_cached_ref_signature(path: str) -> tuple[str, Image.Image | None] | None:
+    """Return (sha256_hex, 64x64_RGB_thumb) for a reference image, cached by (path, mtime_ns, size)."""
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_size <= 1024:
+        return None
+
+    cache_key = (path, st.st_mtime_ns, st.st_size)
+    with _REF_SIGNATURE_CACHE_LOCK:
+        cached = _REF_SIGNATURE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    try:
+        with open(path, "rb") as rf:
+            ref_bytes = rf.read()
+        ref_sha256 = hashlib.sha256(ref_bytes).hexdigest()
+        ref_thumb: Image.Image | None = None
+        try:
+            with Image.open(io.BytesIO(ref_bytes)) as ref_im:
+                ref_thumb = ref_im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+        except Exception:
+            ref_thumb = None
+    except Exception:
+        return None
+
+    with _REF_SIGNATURE_CACHE_LOCK:
+        if len(_REF_SIGNATURE_CACHE) >= _REF_SIGNATURE_CACHE_MAX:
+            # Evict oldest inserted entry to keep memory bounded
+            _REF_SIGNATURE_CACHE.pop(next(iter(_REF_SIGNATURE_CACHE)))
+        _REF_SIGNATURE_CACHE[cache_key] = (ref_sha256, ref_thumb)
+    return ref_sha256, ref_thumb
+
+
 def _is_perceptual_clone_of_refs(
     raw_bytes: bytes,
     candidate_paths: list[str],
@@ -3856,23 +3955,25 @@ def _is_perceptual_clone_of_refs(
     candidate_src: str | None = None,
     pre_submit_srcs: set[str] | None = None,
     known_output_hashes: set[str] | None = None,
+    enforce_perceptual_paths: set[str] | None = None,
 ) -> bool:
     """Detect exact clones of references/outputs, and perceptual clones of pre-submit URLs.
 
     Phase 30D (BUG-03):
-    - Exact byte match against any reference image is always rejected.
+    - Exact byte/SHA-256 match against any reference image is always rejected.
     - Exact SHA-256 match against known_output_hashes is always rejected (duplicate output).
-    - Perceptual similarity (mean_diff < 4.5) against a reference only rejects when the
+    - Perceptual similarity (mean_diff < 4.5) against a reference rejects when the
       candidate URL was already present before submit (or no URL context was supplied),
-      never rejecting a genuinely new post-submit generation URL solely for visual similarity.
+      AND always rejects for character-sheet references (`enforce_perceptual_paths` or
+      `char_*`/`bank_*` filenames) so uploaded character sheets re-encoded by Flow
+      can never leak into a scene_keyframe shot slot.
     """
     if not raw_bytes:
         return False
 
-    if known_output_hashes:
-        cand_hash = hashlib.sha256(raw_bytes).hexdigest()
-        if cand_hash in known_output_hashes:
-            return True
+    cand_hash = hashlib.sha256(raw_bytes).hexdigest()
+    if known_output_hashes and cand_hash in known_output_hashes:
+        return True
 
     if not candidate_paths:
         return False
@@ -3882,27 +3983,38 @@ def _is_perceptual_clone_of_refs(
         and bool(candidate_src)
         and candidate_src not in pre_submit_srcs
     )
+    enforced_set = enforce_perceptual_paths or set()
+    has_enforced_paths = any((rp in enforced_set) or _is_character_sheet_ref_path(rp) for rp in candidate_paths)
 
-    cand_thumb = None
-    if not is_new_post_submit_url:
-        try:
-            with Image.open(io.BytesIO(raw_bytes)) as cand_im:
-                cand_thumb = cand_im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
-        except Exception:
-            return False
-
+    ref_entries: list[tuple[str, str, Image.Image | None]] = []
     for rp in candidate_paths:
-        if not rp or not os.path.exists(rp) or os.path.getsize(rp) <= 1024:
+        sig = _get_cached_ref_signature(rp)
+        if sig is None:
+            continue
+        ref_sha256, ref_thumb = sig
+        if cand_hash == ref_sha256:
+            return True
+        ref_entries.append((rp, ref_sha256, ref_thumb))
+
+    if not ref_entries:
+        return False
+
+    need_perceptual = (not is_new_post_submit_url) or has_enforced_paths
+    if not need_perceptual:
+        return False
+
+    cand_thumb: Image.Image | None = None
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as cand_im:
+            cand_thumb = cand_im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
+    except Exception:
+        return False
+
+    for rp, _ref_sha256, ref_thumb in ref_entries:
+        is_enforced_ref = (rp in enforced_set) or _is_character_sheet_ref_path(rp)
+        if (is_new_post_submit_url and not is_enforced_ref) or ref_thumb is None:
             continue
         try:
-            with open(rp, "rb") as rf:
-                ref_bytes = rf.read()
-            if raw_bytes == ref_bytes:
-                return True
-            if is_new_post_submit_url or cand_thumb is None:
-                continue
-            with Image.open(io.BytesIO(ref_bytes)) as ref_im:
-                ref_thumb = ref_im.convert("RGB").resize((64, 64), Image.Resampling.BILINEAR)
             diff = ImageChops.difference(cand_thumb, ref_thumb)
             mean_diff = sum(ImageStat.Stat(diff).mean) / 3.0
             if mean_diff < 4.5:
@@ -4307,7 +4419,7 @@ def dismiss_onboarding_dialogs(page: Page, max_attempts: int = 4) -> None:
     for attempt in range(max_attempts):
         try:
             dialog = page.locator("mat-dialog-container, [role='dialog'], .mat-mdc-dialog-container").first
-            if not dialog.is_visible(timeout=1200):
+            if not dialog.is_visible(timeout=500):
                 break
 
             logger.info(f"[Onboarding] Modal dialog terdeteksi (tahap {attempt + 1}), memproses penutupan otomatis...")
@@ -4613,7 +4725,7 @@ def execute_flow_generation(
     if page.url.startswith("chrome-error://"):
         raise ProxyOfflineError(f"SOCKS5_PROXY_OFFLINE: Chrome navigasi ke {page.url}")
 
-    page.wait_for_timeout(1500 if is_warm else 2000)
+    page.wait_for_timeout(700 if is_warm else 1200)
     dismiss_onboarding_dialogs(page)
 
     # Deteksi URL Login Google
@@ -4674,10 +4786,10 @@ def execute_flow_generation(
             "button:has-text('right_panel_close')",
             "button[aria-label*='Tutup' i]",
             "button[aria-label*='Close' i]",
-        ]), timeout_ms=1200)
+        ]), timeout_ms=500)
         if close_panel:
             close_panel.click(force=True)
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(250)
     except Exception:
         pass
 
@@ -4740,10 +4852,10 @@ def execute_flow_generation(
             ar_btn = find_matching_locator(page, target_aspect_sels, timeout_ms=2500)
             if ar_btn:
                 ar_btn.click(force=True)
-                page.wait_for_timeout(500)
+                page.wait_for_timeout(250)
 
             page.keyboard.press("Escape")
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(250)
 
         except Exception as e:
             logger.warning(f"[{card_label}] Pengaturan aspect ratio notice: {e}")
@@ -4994,7 +5106,7 @@ def execute_flow_generation(
                         break
                     if ver["chip_delta"] > 0 and after_state["upload_disabled"]:
                         break
-                    page.wait_for_timeout(500)
+                    page.wait_for_timeout(250)
                     after_state = _read_upload_dom_state()
                     ver = compute_dom_attachment_verification(
                         before_state, after_state, len(batch_entries), expected_filenames=expected_names
@@ -5897,11 +6009,11 @@ def execute_flow_generation(
         if is_loading:
             saw_loading_only = True
             logger.info(f"Menunggu render selesai ({loading_reason}) [{elapsed:.1f}s/90s]...")
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(1000)
             continue
 
         if not candidates:
-            page.wait_for_timeout(1500)
+            page.wait_for_timeout(800 if elapsed > 10.0 else 1000)
             continue
 
         saw_candidate_urls = True
@@ -5931,14 +6043,24 @@ def execute_flow_generation(
                     last_download_error = f"invalid_dimensions_{pil_w}x{pil_h}"
                     continue
 
-                # Cek clone eksak maupun perseptual (hanya pre-submit URLs untuk perceptual)
+                # Cek clone eksak maupun perseptual (hanya pre-submit URLs untuk perceptual,
+                # namun SELALU aktif untuk character-sheet references agar tidak bocor ke shot slot)
                 all_clone_candidates = list(dict.fromkeys([*(ref_paths or []), *(optimized_paths or [])]))
+                enforced_char_refs = {
+                    p for p in all_clone_candidates if _is_character_sheet_ref_path(p)
+                }
+                if resolve_job_asset_role(job) == "scene_keyframe" and ref_paths:
+                    # Also enforce perceptual check for any optimized cache file paired with a char sheet
+                    for idx, src_p in enumerate(ref_paths):
+                        if _is_character_sheet_ref_path(src_p) and idx < len(optimized_paths):
+                            enforced_char_refs.add(optimized_paths[idx])
                 if _is_perceptual_clone_of_refs(
                     raw_bytes,
                     all_clone_candidates,
                     candidate_src=cand_src,
                     pre_submit_srcs=pre_submit_srcs,
                     known_output_hashes=seen_output_hashes,
+                    enforce_perceptual_paths=enforced_char_refs,
                 ):
                     logger.warning(f"[{card_label}] Kandidat <img> terdeteksi sebagai clone anchor/duplikat ({cand_src[:80]}...), mengabaikan dan melanjutkan polling...")
                     blacklisted_ref_srcs.add(cand_src)
@@ -5963,7 +6085,7 @@ def execute_flow_generation(
         if candidate_accepted and result_bytes:
             break
 
-        page.wait_for_timeout(1500)
+        page.wait_for_timeout(800)
 
     if not result_bytes:
         if last_download_error and saw_candidate_urls:
@@ -6442,7 +6564,6 @@ def worker_thread_loop(worker_slot_id: int):
                             warm_batch_count += 1
                             last_activity_time = time.time()
                             logger.info(f"[WorkerSlot-{worker_slot_id}] Job {job_id} SUKSES! ({image_url})")
-                            time.sleep(1.0)
                             continue
 
                         except Exception as e:
@@ -6484,7 +6605,7 @@ def worker_thread_loop(worker_slot_id: int):
                 conn.close()
 
             if not job or not account or not profile_lock:
-                virtual_now_offset_s += _sleep_respecting_test_mock(2.0)
+                virtual_now_offset_s += _sleep_respecting_test_mock(1.0)
                 continue
 
             account_id = account["id"]

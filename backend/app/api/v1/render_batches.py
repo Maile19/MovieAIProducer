@@ -8,7 +8,7 @@ import uuid
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 import structlog
 
@@ -273,6 +273,22 @@ async def _build_batch_status_payload(
                 if acc:
                     active_account_label = acc.label
 
+    pool_rows = (
+        await session.execute(
+            select(FlowAccountModel.status, func.count(FlowAccountModel.id))
+            .group_by(FlowAccountModel.status)
+        )
+    ).all()
+    pool_counts = {str(st): int(cnt) for st, cnt in pool_rows}
+    account_pool = {
+        "active": pool_counts.get("active", 0),
+        "busy": pool_counts.get("busy", 0),
+        "cooldown": pool_counts.get("cooldown", 0),
+        "need_relogin": pool_counts.get("need_relogin", 0),
+        "disabled": pool_counts.get("disabled", 0),
+        "total": sum(pool_counts.values()),
+    }
+
     return {
         "data": {
             "has_batch": True,
@@ -303,6 +319,7 @@ async def _build_batch_status_payload(
             "active_job_status": active_job_status,
             "active_jobs": active_jobs_payload,
             "active_accounts": active_accounts_payload,
+            "account_pool": account_pool,
             "last_error": batch.last_error,
             "proxy_online": bool(proxy_health.get("healthy")),
             "proxy_detail": proxy_health.get("detail"),

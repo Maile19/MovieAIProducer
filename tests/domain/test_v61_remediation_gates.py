@@ -365,3 +365,52 @@ def test_generate_scene_range_reconciles_partial_beats_preserving_cross_batch_li
     assert beat_16["setup_references"] == [5]
     assert beat_16["payoff_references"] == [45]
     assert beat_16["causal_parent_scene"] == 15
+
+
+def test_project_generation_lock_409_includes_active_diagnostics_and_stale_reclaim() -> None:
+    import time
+    from fastapi import HTTPException
+    from backend.app.api.v1 import scenes as scenes_api
+
+    pid = "39f16aff-0000-0000-0000-000000000409"
+    # Simulate an active registered generation holding the per-project lock
+    with scenes_api._generation_registry_guard:
+        scenes_api._generation_registry[pid] = {
+            "kind": "generate-range",
+            "status": "running",
+            "started_at": time.monotonic() - 12.5,
+            "task": None,
+        }
+    try:
+        with scenes_api._project_generation_lock(pid):
+            try:
+                with scenes_api._project_generation_lock(pid):
+                    raise AssertionError("Expected HTTP 409 for concurrent lock acquisition")
+            except HTTPException as exc:
+                assert exc.status_code == 409
+                assert f"Generation already in progress for project {pid}" in str(exc.detail)
+                assert "active_kind=generate-range" in str(exc.detail)
+                assert "elapsed=" in str(exc.detail)
+    finally:
+        with scenes_api._generation_registry_guard:
+            scenes_api._generation_registry.pop(pid, None)
+
+    # Verify _claim_generation_run rejects live run_id and reclaims stale run_id
+    scenes_api._claim_generation_run(pid, "run-1")
+    try:
+        try:
+            scenes_api._claim_generation_run(pid, "run-2")
+            raise AssertionError("Expected 409 for live second run_id")
+        except HTTPException as exc:
+            assert exc.status_code == 409
+
+        # Backdate run-1 past stale takeover window and verify run-2 reclaims it
+        with scenes_api._generation_registry_guard:
+            scenes_api._generation_runs[pid]["updated_at"] = (
+                time.monotonic() - scenes_api.GENERATION_RUN_STALE_TAKEOVER_SECONDS - 5.0
+            )
+        scenes_api._claim_generation_run(pid, "run-2")
+        assert scenes_api._generation_runs[pid]["run_id"] == "run-2"
+    finally:
+        scenes_api._release_generation_run(pid, "run-1")
+        scenes_api._release_generation_run(pid, "run-2")

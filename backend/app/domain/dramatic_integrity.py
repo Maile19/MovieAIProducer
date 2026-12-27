@@ -250,6 +250,9 @@ def _check_setup_payoff(
         except (TypeError, ValueError):
             target = 0
         if target > max_scene:
+            if entry.get("deferred_to_next_batch") is True:
+                detail[-1] = {**result, "status": "DEFERRED", "reason": "deferred_to_next_batch"}
+                continue
             violations.append(
                 f"payoff for '{str(entry.get('plant') or '')[:60]}' targets scene {target} but only {max_scene} scenes generated"
             )
@@ -288,6 +291,119 @@ def _check_continuity(scenes: list[dict[str, Any]]) -> dict[str, Any]:
         "score": max(0, 100 - 8 * len(violations)),
         "violations": violations[:25],
     }
+
+
+def _extract_dialogue_speakers(dialogue: Any) -> list[str]:
+    """Extract speaker names from structured or line-prefixed dialogue."""
+    speakers: list[str] = []
+    if isinstance(dialogue, list):
+        for item in dialogue:
+            if isinstance(item, dict):
+                sp = str(
+                    item.get("speaking_character")
+                    or item.get("speaker")
+                    or item.get("character")
+                    or ""
+                ).strip()
+                if sp and sp.lower() != "none":
+                    speakers.append(sp)
+    elif isinstance(dialogue, str):
+        for line in dialogue.splitlines():
+            m = re.match(r"^\s*([A-Za-z][A-Za-z0-9 .'\-]{0,40})\s*:", line)
+            if m:
+                sp = m.group(1).strip()
+                if sp.lower() != "none":
+                    speakers.append(sp)
+    return speakers
+
+
+def find_mentioned_roster_characters(
+    scene: dict[str, Any],
+    roster_names: list[str] | tuple[str, ...],
+    *,
+    beat: dict[str, Any] | None = None,
+) -> list[str]:
+    """Return canonical roster names mentioned in scene/beat narrative or dialogue."""
+    if not roster_names:
+        return []
+    clean_roster = [str(n).strip() for n in roster_names if str(n or "").strip()]
+    if not clean_roster:
+        return []
+    roster_by_lower = {n.lower(): n for n in clean_roster}
+
+    beat = beat if isinstance(beat, dict) else {}
+    mentioned: list[str] = []
+
+    def _add(canonical: str) -> None:
+        if canonical not in mentioned:
+            mentioned.append(canonical)
+
+    # 1. Explicit speakers (speaking_character + dialogue speakers)
+    for src in (scene, beat):
+        sp = str(src.get("speaking_character") or "").strip()
+        if sp and sp.lower() != "none" and sp.lower() in roster_by_lower:
+            _add(roster_by_lower[sp.lower()])
+        for dlg_sp in _extract_dialogue_speakers(src.get("dialogue")):
+            if dlg_sp.lower() in roster_by_lower:
+                _add(roster_by_lower[dlg_sp.lower()])
+
+    # 2. Narrative fields: beat_goal, conflict, plot_summary
+    text_parts: list[str] = []
+    for src in (scene, beat):
+        for field in ("beat_goal", "narrative_goal", "conflict", "plot_summary"):
+            val = src.get(field)
+            if isinstance(val, str) and val.strip():
+                text_parts.append(val)
+    combined = "\n".join(text_parts)
+    if combined:
+        for name in clean_roster:
+            if name in mentioned:
+                continue
+            pattern = re.compile(rf"(?<!\w){re.escape(name)}(?!\w)", re.IGNORECASE)
+            if pattern.search(combined):
+                _add(name)
+
+    return mentioned
+
+
+def reconcile_characters_present(
+    scene: dict[str, Any],
+    roster_names: list[str] | tuple[str, ...],
+    *,
+    beat: dict[str, Any] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Reconcile ``characters_present`` against active roster mentions.
+
+    Preserves valid existing roster entries in order, appends active roster
+    characters mentioned in ``beat_goal``, ``conflict``, ``plot_summary``,
+    or ``speaking_character``/``dialogue``, and returns ``(reconciled, missing_mentions)``
+    where ``missing_mentions`` are the roster names that were absent before
+    reconciliation.
+    """
+    clean_roster = [str(n).strip() for n in roster_names if str(n or "").strip()]
+    roster_by_lower = {n.lower(): n for n in clean_roster}
+
+    reconciled: list[str] = []
+    raw_present = scene.get("characters_present")
+    if isinstance(raw_present, list):
+        for entry in raw_present:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            cleaned = entry.strip()
+            canonical = roster_by_lower.get(cleaned.lower(), cleaned)
+            if roster_by_lower and canonical.lower() not in roster_by_lower:
+                continue
+            if canonical not in reconciled:
+                reconciled.append(canonical)
+
+    mentioned = find_mentioned_roster_characters(scene, clean_roster, beat=beat)
+    missing_mentions: list[str] = []
+    for name in mentioned:
+        if name not in reconciled:
+            missing_mentions.append(name)
+            reconciled.append(name)
+
+    return reconciled, missing_mentions
 
 
 def _check_act_structure(
@@ -519,6 +635,8 @@ def evaluate_screenplay_completeness(
         except (TypeError, ValueError):
             target = 0
         if target > (present_numbers[-1] if present_numbers else 0):
+            if entry.get("deferred_to_next_batch") is True and (not total or target <= total):
+                continue
             payoff_violations.append(
                 f"plant '{str(entry.get('plant') or '')[:50]}' payoff scene {target} outside generated range"
             )

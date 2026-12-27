@@ -92,10 +92,28 @@ def get_all_inference_readiness(
         name: get_inference_engine_readiness(name, validated_engines=validated_engines)
         for name in _ENGINE_SPECS
     }
+    unavailable_engines = [
+        name
+        for name, info in engines.items()
+        if info.get("status") != InferenceReadinessStatus.READY.value
+    ]
+    blockers = [
+        {
+            "engine": name,
+            "status": engines[name]["status"],
+            "missing_module": None if engines[name]["installed"] else engines[name]["module"],
+            "missing_env": None if engines[name]["model_configured"] else engines[name]["model_env"],
+        }
+        for name in unavailable_engines
+    ]
+    all_ready = len(unavailable_engines) == 0
     return {
         "engines": engines,
         "any_ready": any(e["status"] == InferenceReadinessStatus.READY.value for e in engines.values()),
-        "all_ready": all(e["status"] == InferenceReadinessStatus.READY.value for e in engines.values()),
+        "all_ready": all_ready,
+        "unavailable_engines": unavailable_engines,
+        "blockers": blockers,
+        "scoring_mode": "CALIBRATED_PERCEPTUAL" if all_ready else "DETERMINISTIC_AUDIT_FALLBACK",
     }
 
 
@@ -165,3 +183,38 @@ def run_perceptual_inference(
             metadata=info,
         )
     return raw
+
+
+def build_post_render_qc_telemetry(
+    *,
+    deterministic_audit: Optional[Dict[str, Any]] = None,
+    validated_engines: frozenset[str] = frozenset(),
+) -> Dict[str, Any]:
+    """Build explicit, non-blocking post-render QC telemetry.
+
+    Separates unavailable/uninstalled perceptual engines (insightface, clip,
+    laion_aesthetic, optical_flow) from deterministic audit scoring so
+    fallback metadata is never confused with calibrated perceptual QC.
+    """
+    readiness = get_all_inference_readiness(validated_engines=validated_engines)
+    engines = readiness["engines"]
+    unavailable_engines = [
+        name for name, info in engines.items()
+        if info.get("status") != InferenceReadinessStatus.READY.value
+    ]
+    all_ready = readiness["all_ready"]
+    scoring_mode = "CALIBRATED_PERCEPTUAL" if all_ready else "DETERMINISTIC_AUDIT_FALLBACK"
+    det_score = None
+    if isinstance(deterministic_audit, dict) and deterministic_audit.get("overall_score_100") is not None:
+        det_score = round(float(deterministic_audit["overall_score_100"]) / 100.0, 3)
+
+    return {
+        "scoring_mode": scoring_mode,
+        "calibration_status": "CALIBRATED" if all_ready else "UNCALIBRATED",
+        "certification_eligible": bool(all_ready),
+        "non_blocking": True,
+        "deterministic_fallback_score": det_score,
+        "unavailable_engines": unavailable_engines,
+        "inference_engines": {k: v["status"] for k, v in engines.items()},
+        "inference_engine_details": engines,
+    }

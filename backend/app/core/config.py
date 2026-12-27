@@ -237,6 +237,13 @@ class Settings(BaseSettings):
     # Screenwriter RAG bridge removed (2026-12-15): generation and isolated
     # training no longer use a screenwriter trainer (formerly port 8766).
 
+    # Phase 1 Export Pipeline Certification Gate
+    # True (default): never hardcode certified=true / effective_score=100 in
+    # universal_blueprint_optimizer; derive export_status from _export_status
+    # and validator findings. Set STRICT_PIPELINE_CERTIFICATION=false to
+    # revert to legacy optimizer stamping in an emergency.
+    strict_pipeline_certification: bool = True
+
     @property
     def allowed_users_list(self) -> list[str]:
         return [

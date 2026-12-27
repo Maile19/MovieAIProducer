@@ -59,6 +59,43 @@ DIALOGUE_MODES = (VERBAL_ALLOWED, NON_VERBAL_ONLY)
 # Characters locked to NON_VERBAL_ONLY whenever present on the roster.
 STRICT_NON_VERBAL_LOCK_NAMES = ("Mother", "Ignis", "Umbra", "Cinder")
 
+# Phrases in voice_dna_profile (or narrative_summary) that indicate a
+# character cannot speak and must be locked to NON_VERBAL_ONLY.
+NON_VERBAL_HINTS = (
+    "non-verbal",
+    "non verbal",
+    "zero spoken words",
+    "no spoken dialogue",
+    "vocalizations only",
+    "mute",
+    "silent",
+    "chirps",
+    "purrs",
+    "squeaks",
+    "growls",
+    "roar",
+)
+
+_NON_VERBAL_WORD_BOUNDARY = {"mute", "silent"}
+
+
+def voice_dna_indicates_non_verbal(
+    voice_dna_profile: Any, narrative_summary: Any = None
+) -> bool:
+    """Return True when Voice DNA or summary indicates zero spoken dialogue."""
+    combined = " ".join(
+        part for part in (_text(voice_dna_profile).lower(), _text(narrative_summary).lower()) if part
+    )
+    if not combined:
+        return False
+    for hint in NON_VERBAL_HINTS:
+        if hint in _NON_VERBAL_WORD_BOUNDARY:
+            if re.search(rf"\b{re.escape(hint)}\b", combined):
+                return True
+        elif hint in combined:
+            return True
+    return False
+
 DEFAULT_RENDER_PIPELINE = "Photorealistic 35mm Film Grain"
 
 # Top-level blocks carried verbatim across export -> import -> re-export.
@@ -260,18 +297,27 @@ def canonical_storyline_json_schema() -> dict[str, Any]:
     return copy.deepcopy(CANONICAL_STORYLINE_JSON_SCHEMA)
 
 
-def dialogue_mode_for_name(name: Any, explicit: Any = None) -> str:
+def dialogue_mode_for_name(
+    name: Any,
+    explicit: Any = None,
+    *,
+    voice_dna_profile: Any = None,
+    narrative_summary: Any = None,
+) -> str:
     """Canonical dialogue mode for a character name.
 
-    An explicit valid mode always wins; otherwise roster members of the
-    strict non-verbal lock (Mother/Ignis/Umbra/Cinder, case-insensitive)
-    are NON_VERBAL_ONLY and everyone else is VERBAL_ALLOWED.
+    Roster members of the strict non-verbal lock (Mother/Ignis/Umbra/Cinder,
+    case-insensitive) and characters whose Voice DNA / summary indicates
+    non-verbal / zero spoken words are locked to NON_VERBAL_ONLY; otherwise
+    an explicit valid mode wins, defaulting to VERBAL_ALLOWED.
     """
-    if isinstance(explicit, str) and explicit.strip().upper() in DIALOGUE_MODES:
-        return explicit.strip().upper()
     clean = str(name or "").strip()
     if clean.lower() in {n.lower() for n in STRICT_NON_VERBAL_LOCK_NAMES}:
         return NON_VERBAL_ONLY
+    if voice_dna_indicates_non_verbal(voice_dna_profile, narrative_summary):
+        return NON_VERBAL_ONLY
+    if isinstance(explicit, str) and explicit.strip().upper() in DIALOGUE_MODES:
+        return explicit.strip().upper()
     return VERBAL_ALLOWED
 
 
@@ -331,6 +377,37 @@ def default_render_pipeline_policy(render_pipeline: Any = None) -> dict[str, Any
     return {"render_pipeline": pipeline, "certification": "draft"}
 
 
+def default_camera_lighting_slots(
+    scene: dict[str, Any] | None = None,
+    *,
+    backdrop_policy: str | None = None,
+) -> dict[str, str]:
+    """Deterministic camera/lighting metadata aligned with magi_2 and seedance_2_5."""
+    sc = scene if isinstance(scene, dict) else {}
+    loc = str(sc.get("location") or sc.get("title") or "").upper()
+    tod = str(sc.get("time_of_day") or "").upper()
+    bp = str(backdrop_policy or "").lower()
+    is_ext = loc.startswith("EXT.") or "environment" in bp
+
+    shot_size = "WS" if is_ext else "MS"
+    camera_move = "STEADICAM_FOLLOW" if is_ext else "SLOW_DOLLY_IN"
+    focal_length = "24mm" if is_ext else "35mm"
+    if tod in ("NIGHT", "DUSK"):
+        lighting_key = "LOW_KEY_CHIAROSCURO"
+    elif tod == "DAWN":
+        lighting_key = "NATURAL_GOLDEN_HOUR"
+    elif is_ext:
+        lighting_key = "HIGH_KEY_DAYLIGHT"
+    else:
+        lighting_key = "MOTIVATED_KEY_SOFT"
+    return {
+        "shot_size": shot_size,
+        "camera_move": camera_move,
+        "focal_length": focal_length,
+        "lighting_key": lighting_key,
+    }
+
+
 def default_director_sync(
     act_bounds: Iterable[Any], scenes: Iterable[Any] | None = None
 ) -> dict[str, Any] | list[dict[str, Any]]:
@@ -350,6 +427,7 @@ def default_director_sync(
     entries: list[dict[str, Any]] = []
     for scene in scene_list:
         number = _coerce_int(scene.get("scene_number")) or (len(entries) + 1)
+        cam_slots = default_camera_lighting_slots(scene, backdrop_policy="studio_gray_D4D4D4")
         entries.append(
             {
                 "scene_number": number,
@@ -359,19 +437,34 @@ def default_director_sync(
                 "estimated_duration_sec": 9.0,
                 "spatial_anchor": f"<scene {number} spatial anchor>",
                 "exposition_budget": f"<scene {number} exposition budget>",
+                **cam_slots,
             }
         )
     return entries
 
 
-def default_anti_loop_markers(total_scenes: int) -> list[dict[str, Any]]:
-    """Canonical anti-loop markers: cold-open plant echoed at the close."""
+def default_anti_loop_markers(
+    total_scenes: int,
+    *,
+    start_scene: int = 1,
+    end_scene: int | None = None,
+    project_total_scenes: int | None = None,
+) -> list[dict[str, Any]]:
+    """Canonical anti-loop markers: cold-open plant echoed only at full climax."""
     total = max(1, int(total_scenes))
-    markers = [
-        {"scene_number": 1, "marker": "cold_open_plant"},
-        {"scene_number": total, "marker": "echo_cold_open"},
-    ]
-    return markers if total > 1 else markers[:1]
+    actual_start = max(1, int(start_scene or 1))
+    actual_end = int(end_scene) if (end_scene is not None and int(end_scene) > 0) else total
+    proj_total = (
+        int(project_total_scenes)
+        if (project_total_scenes is not None and int(project_total_scenes) > 0)
+        else total
+    )
+    markers: list[dict[str, Any]] = []
+    if actual_start <= 1:
+        markers.append({"scene_number": 1, "marker": "cold_open_plant"})
+    if actual_end > 1 and actual_end >= proj_total:
+        markers.append({"scene_number": actual_end, "marker": "echo_cold_open"})
+    return markers
 
 # Same default labels the screenwriter uses when an LLM cast omits states
 # (screenwriter.py state_labels_default); kept identical so template,
@@ -608,36 +701,86 @@ def characters_to_blue_screen(characters: Iterable[Any]) -> list[dict[str, Any]]
             }
         states = [by_number.get(n) or defaults[n] for n in range(1, 6)]
 
-        blue_screen.append(
-            {
-                "name": name,
-                "role": role,
-                "dialogue_mode": dialogue_mode_for_name(
-                    name, _get(character, "dialogue_mode", default=None)
-                ),
-                "narrative_summary": narrative_summary,
-                "base_visual_prompt": base_prompt,
-                "voice_dna_profile": voice_dna,
-                "states": states,
-            }
-        )
+        char_id = _text(_get(character, "character_id", "id", default=""))
+        entry: dict[str, Any] = {
+            "name": name,
+            "role": role,
+            "dialogue_mode": dialogue_mode_for_name(
+                name,
+                _get(character, "dialogue_mode", default=None),
+                voice_dna_profile=voice_dna,
+                narrative_summary=narrative_summary,
+            ),
+            "narrative_summary": narrative_summary,
+            "base_visual_prompt": base_prompt,
+            "voice_dna_profile": voice_dna,
+            "states": states,
+        }
+        if char_id:
+            entry["character_id"] = char_id
+        blue_screen.append(entry)
     return blue_screen
 
 
-def _clean_plant_map(raw: Any, total_scenes: int) -> list[dict[str, Any]]:
+def scope_act_bounds_to_range(
+    act_bounds: Iterable[Any],
+    start_scene: int,
+    end_scene: int,
+) -> list[dict[str, int]]:
+    """Clamp act_bounds to ``[start_scene, end_scene]`` for partial-batch exports."""
+    lo = max(1, int(start_scene))
+    hi = max(lo, int(end_scene))
+    normalized = normalize_bounds(act_bounds)
+    scoped: list[dict[str, int]] = []
+    for idx, (s, e) in enumerate(normalized, start=1):
+        if e < lo or s > hi:
+            continue
+        scoped.append(
+            {
+                "act_number": idx,
+                "start_scene": max(lo, s),
+                "end_scene": min(hi, e),
+            }
+        )
+    return scoped or [{"act_number": 1, "start_scene": lo, "end_scene": hi}]
+
+
+def _clean_plant_map(
+    raw: Any,
+    total_scenes: int,
+    *,
+    project_total_scenes: int | None = None,
+    batch_end_scene: int | None = None,
+) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     if not isinstance(raw, list):
         return entries
+    max_valid = max(
+        int(total_scenes or 0),
+        int(project_total_scenes or 0),
+    )
+    end_scene = (
+        int(batch_end_scene)
+        if (batch_end_scene is not None and int(batch_end_scene) > 0)
+        else int(total_scenes or 0)
+    )
     for entry in raw:
         if not isinstance(entry, dict):
             continue
         plant = _text(entry.get("plant"))
         payoff = _text(entry.get("payoff"))
         payoff_scene = _coerce_int(entry.get("payoff_scene"))
-        if plant and payoff and payoff_scene is not None and 1 <= payoff_scene <= total_scenes:
-            entries.append(
-                {"plant": plant, "payoff": payoff, "payoff_scene": payoff_scene}
-            )
+        if plant and payoff and payoff_scene is not None and 1 <= payoff_scene <= max_valid:
+            item: dict[str, Any] = {
+                "plant": plant,
+                "payoff": payoff,
+                "payoff_scene": payoff_scene,
+            }
+            if end_scene > 0 and payoff_scene > end_scene:
+                item["deferred_to_next_batch"] = True
+            elif entry.get("deferred_to_next_batch") is True:
+                item["deferred_to_next_batch"] = True
+            entries.append(item)
     return entries
 
 
@@ -852,6 +995,31 @@ def canonicalize_export_scene(
         characters_present = (
             [canonical_character_spelling(speaker, roster_names or ())] if speaker else []
         )
+    roster_list = [
+        canonical_character_spelling(str(r).strip(), roster_names or ())
+        for r in (roster_names or ())
+        if str(r or "").strip()
+    ]
+    if roster_list:
+        from backend.app.domain.dramatic_integrity import reconcile_characters_present
+
+        _has_dialogue = bool(_first_present_text(legacy_scene, "dialogue"))
+        _reconcile_input = {
+            "characters_present": characters_present,
+            "speaking_character": (
+                _first_present_text(legacy_scene, "speaking_character")
+                if _has_dialogue
+                else _first_present_text(beat, "speaking_character")
+            ),
+            "dialogue": legacy_scene.get("dialogue"),
+            "beat_goal": beat_goal,
+            "conflict": _first_present_text(beat, "conflict")
+            or _first_present_text(legacy_scene, "conflict"),
+            "plot_summary": plot_summary,
+        }
+        characters_present, _ = reconcile_characters_present(
+            _reconcile_input, roster_list, beat=beat
+        )
     transition_out = (
         _first_present_text(beat, "transition_out", "transition_to_next_scene")
         or _first_present_text(
@@ -1047,6 +1215,7 @@ def build_canonical_storyline(
     strict_non_verbal_lock: Any = None,
     render_pipeline_policy: Any = None,
     instructions: Any = None,
+    project_total_scenes: int | None = None,
 ) -> dict[str, Any]:
     """Build the canonical ``movieai_blue_screen_storyline`` v1.0 object.
 
@@ -1060,6 +1229,24 @@ def build_canonical_storyline(
     bounds = normalize_bounds(act_bounds)
     scene_list = copy.deepcopy(scenes) if isinstance(scenes, list) else []
     total = len(scene_list) if scene_list else clamp_total_scenes(total_scenes)
+    scene_nums = [
+        n
+        for n in (_coerce_int(s.get("scene_number")) for s in scene_list if isinstance(s, dict))
+        if n is not None and n > 0
+    ]
+    batch_start = min(scene_nums) if scene_nums else 1
+    batch_end = max(scene_nums) if scene_nums else total
+    explicit_proj_total = _coerce_int(project_total_scenes)
+    resolved_project_total = (
+        explicit_proj_total
+        if (explicit_proj_total is not None and explicit_proj_total >= batch_end)
+        else max(total, batch_end)
+    )
+    scoped_act_bounds = (
+        scope_act_bounds_to_range(bounds, batch_start, batch_end)
+        if scene_list
+        else act_bounds_dicts(bounds)
+    )
     canonical_characters: list[dict[str, Any]] = []
     for character in characters or []:
         if isinstance(character, dict):
@@ -1067,7 +1254,10 @@ def build_canonical_storyline(
             if _text(entry.get("name")):
                 entry["name"] = canonical_character_spelling(entry.get("name"))
             entry["dialogue_mode"] = dialogue_mode_for_name(
-                entry.get("name"), entry.get("dialogue_mode")
+                entry.get("name"),
+                entry.get("dialogue_mode"),
+                voice_dna_profile=entry.get("voice_dna_profile"),
+                narrative_summary=entry.get("narrative_summary"),
             )
             canonical_characters.append(entry)
     roster_names = [
@@ -1119,7 +1309,49 @@ def build_canonical_storyline(
             "guidance": _BLUEPRINT_GUIDANCE,
         }
     )
-    plants = _clean_plant_map(plant_and_payoff_map, total) if plant_and_payoff_map is not None else []
+    plants = (
+        _clean_plant_map(
+            plant_and_payoff_map,
+            total,
+            project_total_scenes=resolved_project_total,
+            batch_end_scene=batch_end,
+        )
+        if plant_and_payoff_map is not None
+        else []
+    )
+    final_anti_loop = (
+        copy.deepcopy(resolved_anti_loop_markers)
+        if resolved_anti_loop_markers is not None and resolved_anti_loop_markers != ""
+        else default_anti_loop_markers(
+            total,
+            start_scene=batch_start,
+            end_scene=batch_end,
+            project_total_scenes=resolved_project_total,
+        )
+    )
+    has_cold_open_plant = isinstance(final_anti_loop, list) and any(
+        isinstance(m, dict) and m.get("marker") == "cold_open_plant"
+        for m in final_anti_loop
+    )
+    if has_cold_open_plant and not plants and scene_list:
+        first_scene = next(
+            (s for s in scene_list if isinstance(s, dict) and _coerce_int(s.get("scene_number")) == 1),
+            scene_list[0] if isinstance(scene_list[0], dict) else {},
+        )
+        plant_text = (
+            _text(first_scene.get("beat_goal"))
+            or _text(first_scene.get("plot_summary"))
+            or _text(first_scene.get("title"))
+            or "Cold-open motif planted in Scene 1"
+        )[:160]
+        cold_open_entry: dict[str, Any] = {
+            "plant": plant_text,
+            "payoff": "Cold-open motif echoed/resolved at climax",
+            "payoff_scene": resolved_project_total,
+        }
+        if resolved_project_total > batch_end:
+            cold_open_entry["deferred_to_next_batch"] = True
+        plants.append(cold_open_entry)
     result: dict[str, Any] = {
         "template_version": TEMPLATE_VERSION,
         "kind": TEMPLATE_KIND,
@@ -1133,9 +1365,15 @@ def build_canonical_storyline(
                 "title": str(title or ""),
                 "premise": str(premise or ""),
                 "total_scenes": total,
+                "project_total_scenes": resolved_project_total,
+                "batch_range": {
+                    "start_scene": batch_start,
+                    "end_scene": batch_end,
+                    "count": len(scene_list) if scene_list else total,
+                },
                 "structure_type": str(structure_type or "4_act"),
                 "character_roster": roster_names,
-                "act_bounds": act_bounds_dicts(bounds),
+                "act_bounds": scoped_act_bounds,
             },
             "total_scenes": total,
             "master_blueprint": blueprint,
@@ -1148,9 +1386,7 @@ def build_canonical_storyline(
             "director_sync": copy.deepcopy(director_sync)
             if director_sync is not None and director_sync != ""
             else default_director_sync(bounds, scene_list),
-            "anti_loop_markers": copy.deepcopy(resolved_anti_loop_markers)
-            if resolved_anti_loop_markers is not None and resolved_anti_loop_markers != ""
-            else default_anti_loop_markers(total),
+            "anti_loop_markers": final_anti_loop,
             "strict_non_verbal_lock": copy.deepcopy(strict_non_verbal_lock)
             if strict_non_verbal_lock is not None and strict_non_verbal_lock != ""
             else strict_non_verbal_lock_for_roster(roster_names),
@@ -1407,7 +1643,14 @@ def validate_storyline(
 
     plant_map: list[dict[str, Any]] | None = None
     if "plant_and_payoff_map" in storyline:
-        cleaned_map = _clean_plant_map(storyline.get("plant_and_payoff_map"), total)
+        _imp_proj_total = _coerce_int(project_block.get("project_total_scenes"))
+        _imp_batch_end = max(numbers) if numbers else total
+        cleaned_map = _clean_plant_map(
+            storyline.get("plant_and_payoff_map"),
+            total,
+            project_total_scenes=_imp_proj_total,
+            batch_end_scene=_imp_batch_end,
+        )
         raw_map = storyline.get("plant_and_payoff_map")
         raw_count = len(raw_map) if isinstance(raw_map, list) else 0
         if len(cleaned_map) < raw_count:
@@ -1452,7 +1695,12 @@ def validate_storyline(
                     f"character '{raw_character_name}': normalized to canonical spelling '{canonical_name}'."
                 )
                 character["name"] = canonical_name
-            character["dialogue_mode"] = dialogue_mode_for_name(character.get("name"), explicit)
+            character["dialogue_mode"] = dialogue_mode_for_name(
+                character.get("name"),
+                explicit,
+                voice_dna_profile=character.get("voice_dna_profile"),
+                narrative_summary=character.get("narrative_summary"),
+            )
             canonical_characters.append(character)
 
     project_roster_raw = project_block.get("character_roster")
@@ -1646,5 +1894,205 @@ def build_beat_sheet(normalized_scenes: list[dict[str, Any]]) -> list[dict[str, 
         beats.append(beat_dict)
     beats.sort(key=lambda b: int(b["scene_number"]))
     return beats
+
+
+CROSS_CHUNK_LEDGER_KEY = "cross_chunk_ledger"
+
+
+def _state_index_from_label(state: Any) -> int:
+    text = str(state or "").strip()
+    m = re.search(r"(\d+)", text)
+    if not m:
+        return 1
+    return max(1, min(5, int(m.group(1))))
+
+
+def _state_label_from_index(idx: int) -> str:
+    clamped = max(1, min(5, int(idx)))
+    return f"#State 0{clamped}"
+
+
+def _progress_state_for_scene(scene_num: int, project_total: int) -> tuple[int, str]:
+    total = max(1, int(project_total or 1))
+    ratio = max(0.0, float(scene_num) / float(total))
+    if ratio <= 0.125:
+        idx = 1
+    elif ratio <= 0.375:
+        idx = 2
+    elif ratio <= 0.625:
+        idx = 3
+    elif ratio <= 0.875:
+        idx = 4
+    else:
+        idx = 5
+    return idx, _state_label_from_index(idx)
+
+
+def extract_cross_chunk_ledger(settings: dict[str, Any] | None) -> dict[str, Any]:
+    """Read the persisted cross-chunk state ledger from ``project.settings``."""
+    raw = (settings or {}).get(CROSS_CHUNK_LEDGER_KEY) if isinstance(settings, dict) else None
+    if not isinstance(raw, dict):
+        return {
+            "version": "1.0",
+            "last_character_states": {},
+            "open_plants": [],
+            "timeline_cursor": {},
+        }
+    return {
+        "version": str(raw.get("version") or "1.0"),
+        "last_character_states": copy.deepcopy(raw.get("last_character_states"))
+        if isinstance(raw.get("last_character_states"), dict)
+        else {},
+        "open_plants": copy.deepcopy(raw.get("open_plants"))
+        if isinstance(raw.get("open_plants"), list)
+        else [],
+        "timeline_cursor": copy.deepcopy(raw.get("timeline_cursor"))
+        if isinstance(raw.get("timeline_cursor"), dict)
+        else {},
+    }
+
+
+def update_cross_chunk_ledger(
+    existing_ledger: dict[str, Any] | None,
+    *,
+    scenes: Iterable[dict[str, Any]],
+    treatment: dict[str, Any] | None = None,
+    characters: Iterable[Any] | None = None,
+    project_total_scenes: int | None = None,
+) -> dict[str, Any]:
+    """Update the cross-chunk state ledger deterministically after a chunk commit.
+
+    Supports safe per-scene/per-chunk retries: when advancing forward
+    (``scene_number > prev_scene``), character state indices never regress below
+    the prior chunk's state; when retrying an existing or earlier range,
+    states are bounded cleanly without inflating past the target scale.
+    """
+    ledger = extract_cross_chunk_ledger({CROSS_CHUNK_LEDGER_KEY: existing_ledger} if existing_ledger else None)
+    scene_list = [s for s in (scenes or []) if isinstance(s, dict)]
+    if not scene_list:
+        return ledger
+
+    scene_nums = [
+        n for n in (_coerce_int(s.get("scene_number")) for s in scene_list) if n is not None and n > 0
+    ]
+    batch_end = max(scene_nums) if scene_nums else 0
+    try:
+        treat_total = _coerce_int((treatment or {}).get("total_scenes"))
+    except Exception:
+        treat_total = None
+    proj_total = max(
+        int(project_total_scenes or 0),
+        int(treat_total or 0),
+        batch_end,
+        1,
+    )
+
+    last_states: dict[str, Any] = dict(ledger.get("last_character_states") or {})
+    roster: list[str] = []
+    for ch in characters or []:
+        if isinstance(ch, dict):
+            name = _text(ch.get("name"))
+        else:
+            name = _text(getattr(ch, "name", None))
+        if name and name not in roster:
+            roster.append(name)
+
+    sorted_scenes = sorted(scene_list, key=lambda s: _coerce_int(s.get("scene_number")) or 0)
+    for sc in sorted_scenes:
+        snum = _coerce_int(sc.get("scene_number"))
+        if not snum or snum <= 0:
+            continue
+        computed_idx, _ = _progress_state_for_scene(snum, proj_total)
+        explicit_state = sc.get("recommended_character_state")
+        if explicit_state:
+            computed_idx = max(computed_idx, _state_index_from_label(explicit_state))
+        present = sc.get("characters_present")
+        names_for_scene = (
+            [canonical_character_spelling(str(n), roster) for n in present if _text(n)]
+            if isinstance(present, list) and present
+            else roster
+        )
+        for name in names_for_scene:
+            prev = last_states.get(name) if isinstance(last_states.get(name), dict) else {}
+            prev_scene = _coerce_int(prev.get("scene_number")) or 0
+            prev_idx = _coerce_int(prev.get("state_index")) or 1
+            if snum > prev_scene:
+                next_idx = max(prev_idx, computed_idx)
+            else:
+                # Safe retry on same/earlier scene: keep within [1, computed_idx]
+                next_idx = computed_idx
+            last_states[name] = {
+                "state": _state_label_from_index(next_idx),
+                "state_index": next_idx,
+                "scene_number": max(snum, prev_scene) if snum > prev_scene else snum,
+                "min_state_index": min(prev_idx, next_idx) if prev_idx else next_idx,
+                "max_state_index": 5,
+            }
+
+    raw_plants = (treatment or {}).get("plant_and_payoff_map") if isinstance(treatment, dict) else []
+    cleaned_plants = _clean_plant_map(
+        raw_plants or [],
+        len(scene_list),
+        project_total_scenes=proj_total,
+        batch_end_scene=batch_end,
+    )
+    open_plants = [
+        p
+        for p in cleaned_plants
+        if (_coerce_int(p.get("payoff_scene")) or 0) > batch_end
+    ]
+
+    last_scene = sorted_scenes[-1]
+    last_snum = _coerce_int(last_scene.get("scene_number")) or batch_end
+    last_act = _coerce_int(last_scene.get("act_number") or last_scene.get("act")) or 1
+    prev_cursor = ledger.get("timeline_cursor") if isinstance(ledger.get("timeline_cursor"), dict) else {}
+    prev_end = _coerce_int(prev_cursor.get("end_scene")) or 0
+
+    return {
+        "version": "1.0",
+        "last_character_states": last_states,
+        "open_plants": open_plants,
+        "timeline_cursor": {
+            "last_scene_number": last_snum,
+            "end_scene": max(prev_end, batch_end),
+            "act_number": last_act,
+            "project_total_scenes": proj_total,
+        },
+    }
+
+
+def format_ledger_seam_context(ledger: dict[str, Any] | None, start_scene: int) -> str:
+    """Render a compact cross-chunk ledger block for subsequent chunk prompts."""
+    if not isinstance(ledger, dict):
+        return ""
+    states = ledger.get("last_character_states")
+    plants = ledger.get("open_plants")
+    cursor = ledger.get("timeline_cursor")
+    lines: list[str] = []
+    if isinstance(cursor, dict) and cursor.get("end_scene"):
+        lines.append(
+            f"Cursor: completed through Scene {cursor.get('end_scene')} / {cursor.get('project_total_scenes') or '?'} "
+            f"(Act {cursor.get('act_number') or 1}); resuming at Scene {start_scene}."
+        )
+    if isinstance(states, dict) and states:
+        state_summary = ", ".join(
+            f"{name}={info.get('state', '#State 01')} (Sc {info.get('scene_number', '?')})"
+            for name, info in sorted(states.items())
+            if isinstance(info, dict)
+        )
+        if state_summary:
+            lines.append(f"Character states (monotonic floor): {state_summary}")
+    if isinstance(plants, list) and plants:
+        plant_summary = "; ".join(
+            f"{str(p.get('plant') or '')[:60]} -> payoff Sc {p.get('payoff_scene')}"
+            for p in plants[:8]
+            if isinstance(p, dict)
+        )
+        if plant_summary:
+            lines.append(f"Open deferred plants: {plant_summary}")
+    if not lines:
+        return ""
+    return "[CROSS-CHUNK STATE LEDGER]\n" + "\n".join(lines)
+
 
 

@@ -203,6 +203,26 @@ def _sanitized_world_rules(
     return wr
 
 
+def _is_non_verbal_character(ch: Any) -> bool:
+    from backend.app.domain.storyline_template import dialogue_mode_for_name
+
+    sheet_meta = getattr(ch, "sheet_metadata", None)
+    explicit_mode = (
+        sheet_meta.get("dialogue_mode")
+        if isinstance(sheet_meta, dict)
+        else getattr(ch, "dialogue_mode", None)
+    )
+    return (
+        dialogue_mode_for_name(
+            getattr(ch, "name", None),
+            explicit_mode,
+            voice_dna_profile=getattr(ch, "voice_dna_profile", None),
+            narrative_summary=getattr(ch, "narrative_summary", None),
+        )
+        == "NON_VERBAL_ONLY"
+    )
+
+
 def _resolve_scene_speaker(
     scene: SceneModel,
     shots: list[ShotModel],
@@ -210,12 +230,15 @@ def _resolve_scene_speaker(
 ) -> str | None:
     if not characters:
         return None
+    verbal_chars = [ch for ch in characters if not _is_non_verbal_character(ch)]
+    if not verbal_chars:
+        return None
     goal_lower = (scene.narrative_goal or "").lower()
     dlg_lower = " ".join((sh.dialogue or "") for sh in shots).lower()
-    for ch in characters:
+    for ch in verbal_chars:
         if ch.name and (ch.name.lower() in goal_lower or ch.name.lower() in dlg_lower):
             return ch.name
-    return characters[0].name
+    return verbal_chars[0].name
 
 
 def _extract_scene_dialogue_meta(shots: list[ShotModel]) -> dict[str, Any]:
@@ -560,7 +583,13 @@ async def export_project_package(
                 except (TypeError, ValueError):
                     continue
     _canon_bounds = (active_canon(treatment) or {}).get("act_bounds") or []
-    _roster_names = [c.name for c in characters if getattr(c, "name", None)]
+    _canon_registry = treatment_cast_names(treatment, [c.name for c in characters if c.name])
+    _roster_names = [
+        c.name
+        for c in characters
+        if getattr(c, "name", None)
+        and (bool(_canon_registry and c.name in _canon_registry) or not (treatment and characters))
+    ]
 
     scenes_json = []
     canonical_scenes: list[dict[str, Any]] = []
@@ -624,8 +653,8 @@ async def export_project_package(
             }
         )
 
-    _canon_registry = treatment_cast_names(treatment, [c.name for c in characters if c.name])
     characters_json = []
+    _active_cast_for_canonical: list[Any] = []
     for c in characters:
         states = char_states.get(c.id, [])
         # Legacy DB rows absent from the active treatment are flagged,
@@ -637,6 +666,8 @@ async def export_project_package(
             _canon_status = "unmapped"
         else:
             _canon_status = "unknown"
+        if _canon_status != "unmapped":
+            _active_cast_for_canonical.append(c)
         characters_json.append(
             {
                 "id": str(c.id),
@@ -648,6 +679,8 @@ async def export_project_package(
                     (c.sheet_metadata or {}).get("dialogue_mode")
                     if isinstance(getattr(c, "sheet_metadata", None), dict)
                     else None,
+                    voice_dna_profile=c.voice_dna_profile,
+                    narrative_summary=c.narrative_summary,
                 ),
                 "narrative_summary": c.narrative_summary,
                 "voice_dna_profile": c.voice_dna_profile,
@@ -707,6 +740,7 @@ async def export_project_package(
     _treatment_dict = treatment if isinstance(treatment, dict) else {}
     _cast_data = [
         {
+            "character_id": str(c.id),
             "name": c.name,
             "role": c.role,
             "base_prompt": c.base_prompt,
@@ -729,7 +763,7 @@ async def export_project_package(
                 for s in char_states.get(c.id, [])
             ],
         }
-        for c in characters
+        for c in _active_cast_for_canonical
     ]
     _bible_style = bible.style_parameters if bible and isinstance(bible.style_parameters, dict) else {}
     _render_policy = _treatment_dict.get("render_pipeline_policy") or (
@@ -763,6 +797,7 @@ async def export_project_package(
             or ""
         ),
         total_scenes=len(canonical_scenes),
+        project_total_scenes=_canon.get("total_scenes") or _treatment_dict.get("total_scenes"),
         structure_type=str(_canon.get("structure_type") or _treatment_dict.get("structure_type") or "4_act"),
         act_bounds=_canon.get("act_bounds") or [],
         characters=characters_to_blue_screen(_cast_data),
@@ -873,8 +908,9 @@ async def run_export_blueprint_pipeline(
     """Run Optimizer then Validator on one export payload (tempdir-isolated).
 
     Returns stage results, the validator score/certification, and the
-    optimized payload. Callers must only offer download when
-    ``certified`` is true (score 100); there is no override flag.
+    optimized payload. Certified download is enabled only when
+    ``certified`` is true (score 100 + evaluated judge); unverified
+    payloads remain downloadable as drafts.
     """
     await _resolve_project(project_id, session, current_user=current_user)
     result = await run_in_threadpool(

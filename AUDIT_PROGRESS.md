@@ -85,3 +85,9 @@ Status Legend: PENDING, AUDITED, PATCHED, VALIDATED
 - [VALIDATED] ./DECISIONS/CDA/CDA-0004-canonical-event-integration-contract-registry.md
 - [VALIDATED] ./DECISIONS/CDA/CDA-0005-canonical-error-failure-contract-registry.md
 - [VALIDATED] ./DECISIONS/CDA/CDA-0006-requirements-traceability-matrix.md
+
+## Master Blueprint v6.1 Remediation Reconciliation (2026-12-26)
+
+- [VALIDATED] ./DATA_MODEL.md (`screenwriter_blueprints`, `scene_render_batches`, `flow_image_jobs`)
+- [VALIDATED] ./API_SPEC.md (v6.1 `generate-range` contract, style lock, honest QC telemetry)
+- [VALIDATED] ./AI_PIPELINE.md (v6.1 validation gates & non-blocking post-render QC)
