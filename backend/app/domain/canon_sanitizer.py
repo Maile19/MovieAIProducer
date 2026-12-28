@@ -808,6 +808,13 @@ _LORE_NON_NAME_WORDS: frozenset[str] = frozenset(
 _POSSESSIVE_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})(?:'s|’s)\b")
 _PAIRED_NAMES_RE = re.compile(r"\b([A-Z][a-z]{2,})\s+and\s+([A-Z][a-z]{2,})\b")
 _PROPER_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})\b")
+_DETERMINER_WORDS: frozenset[str] = frozenset(
+    {
+        "the", "a", "an", "this", "that", "these", "those", "his", "her",
+        "its", "their", "our", "your", "my", "some", "any", "each", "every",
+        "no", "another",
+    }
+)
 
 
 def _build_allowed_lore_tokens(
@@ -843,8 +850,20 @@ def extract_foreign_character_references(
     *,
     active_premise: str = "",
     extra_allowed_terms: Iterable[str] | None = None,
+    include_standalone: bool = True,
+    include_paired: bool = True,
+    known_foreign_names: Iterable[str] | None = None,
 ) -> list[str]:
-    """Return proper-name references in ``text`` not grounded in roster or premise."""
+    """Return proper-name references in ``text`` not grounded in roster or premise.
+
+    High-confidence references (possessives and paired names) are always
+    detected. Free-standing capitalized words are only scanned when
+    ``include_standalone`` is true, and even then determiners such as "the"
+    protect ordinary title-cased concepts ("the Awakening") from being
+    mistaken for people. Structured fields such as state labels pass
+    ``include_standalone=False`` and ``known_foreign_names`` gathered from
+    prose fields so ordinary title-case label words are never rewritten.
+    """
     src = str(text or "")
     if not src.strip() or not official_roster:
         return []
@@ -861,28 +880,110 @@ def extract_foreign_character_references(
         if cand not in found:
             found.append(cand)
 
+    for known in known_foreign_names or ():
+        clean = str(known or "").strip()
+        if not clean or clean.lower() in allowed:
+            continue
+        if re.search(rf"(?<!\w){re.escape(clean)}(?!\w)", src):
+            _record(clean)
+
     # 1. Possessives anywhere in text (e.g. "Kaelen's deceased master")
     for m in _POSSESSIVE_NAME_RE.finditer(src):
         _record(m.group(1))
 
     # 2. Paired proper names (e.g. "Kaelen and Seraphine")
-    for m in _PAIRED_NAMES_RE.finditer(src):
-        _record(m.group(1))
-        _record(m.group(2))
+    if include_paired:
+        for m in _PAIRED_NAMES_RE.finditer(src):
+            _record(m.group(1))
+            _record(m.group(2))
 
-    # 3. Mid-sentence capitalized proper names (skip sentence-initial words
-    # and words immediately following ':' or '[' to avoid false positives on
-    # normal prose starters or stage tags).
-    for m in _PROPER_NAME_RE.finditer(src):
-        cand = m.group(1)
-        if cand.lower() in allowed:
-            continue
-        before = src[: m.start()].rstrip()
-        if not before or before[-1] in ".!?:[\n":
-            continue
-        _record(cand)
+    # 3. Mid-sentence capitalized words in prose. Skip sentence-initial
+    # words, words after ':'/'[' stage tags, and title-cased ordinary
+    # concepts introduced by a determiner ("for the Awakening").
+    if include_standalone:
+        for m in _PROPER_NAME_RE.finditer(src):
+            cand = m.group(1)
+            if cand.lower() in allowed:
+                continue
+            before = src[: m.start()].rstrip()
+            if not before or before[-1] in ".!?:[\n":
+                continue
+            prev_match = re.search(r"([A-Za-z']+)$", before)
+            if prev_match and prev_match.group(1).lower() in _DETERMINER_WORDS:
+                continue
+            _record(cand)
 
     return found
+
+
+def collect_foreign_character_references(
+    texts: Iterable[str | None],
+    official_roster: Iterable[str] | None,
+    *,
+    active_premise: str = "",
+    extra_allowed_terms: Iterable[str] | None = None,
+    include_standalone: bool = False,
+    include_paired: bool = True,
+    prose_texts: Iterable[str | None] | None = None,
+) -> list[str]:
+    """Union high-confidence foreign names across a group of text fields.
+
+    ``prose_texts`` are scanned with standalone detection ON so a name that
+    only appears bare in prose/damage text ("shield for Kaelen.") becomes
+    known, then propagated via ``known_foreign_names`` to structured fields.
+    Label-only callers omit it, keeping title-case labels untouched.
+    """
+    found: list[str] = []
+    for text in texts:
+        for name in extract_foreign_character_references(
+            text,
+            official_roster,
+            active_premise=active_premise,
+            extra_allowed_terms=extra_allowed_terms,
+            include_standalone=include_standalone,
+            include_paired=include_paired,
+        ):
+            if name not in found:
+                found.append(name)
+    for text in prose_texts or ():
+        for name in extract_foreign_character_references(
+            text,
+            official_roster,
+            active_premise=active_premise,
+            extra_allowed_terms=extra_allowed_terms,
+            include_standalone=True,
+            include_paired=include_paired,
+        ):
+            if name not in found:
+                found.append(name)
+    return found
+
+
+def _at_sentence_start(text: str, position: int) -> bool:
+    prefix = text[:position].rstrip()
+    return not prefix or prefix[-1] in ".!?"
+
+
+def ensure_sentence_casing(text: str) -> str:
+    """Capitalize the first alphabetic char of each sentence.
+
+    Repairs the lowercase start left when a sentence-initial possessive
+    foreign name was replaced mid-word history (``a deceased master``),
+    without touching acronyms/proper nouns later in the sentence.
+    """
+    out: list[str] = []
+    at_start = True
+    for ch in str(text or ""):
+        if at_start and ch.isalpha():
+            out.append(ch.upper())
+            at_start = False
+        else:
+            out.append(ch)
+            if ch in ".!?":
+                at_start = True
+            elif not ch.isspace():
+                at_start = False
+    return "".join(out)
 
 
 def scrub_foreign_lore_text(
@@ -891,6 +992,9 @@ def scrub_foreign_lore_text(
     *,
     active_premise: str = "",
     extra_allowed_terms: Iterable[str] | None = None,
+    include_standalone: bool = True,
+    include_paired: bool = True,
+    known_foreign_names: Iterable[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Deterministically scrub foreign character names from narrative/scene text.
 
@@ -904,6 +1008,9 @@ def scrub_foreign_lore_text(
         official_roster,
         active_premise=active_premise,
         extra_allowed_terms=extra_allowed_terms,
+        include_standalone=include_standalone,
+        include_paired=include_paired,
+        known_foreign_names=known_foreign_names,
     )
     if not foreign:
         return src, []
@@ -912,29 +1019,46 @@ def scrub_foreign_lore_text(
     foreign_alt = "|".join(re.escape(n) for n in sorted(foreign, key=len, reverse=True))
 
     # 1. Paired foreign names: "Kaelen and Seraphine" -> "former companions"
+    def _paired_replacement(match: re.Match[str]) -> str:
+        if _at_sentence_start(cleaned, match.start()):
+            return "Former companions"
+        return "former companions"
+
     cleaned = re.sub(
         rf"\b(?:{foreign_alt})\s+and\s+(?:{foreign_alt})\b",
-        "former companions",
+        _paired_replacement,
         cleaned,
     )
 
-    # 2. Possessives: "Kaelen's deceased master" -> "a deceased master"
+    # 2. Possessives: "Kaelen's deceased master" -> "A deceased master"
+    def _possessive_replacement(match: re.Match[str]) -> str:
+        return "A" if _at_sentence_start(cleaned, match.start()) else "a"
+
     cleaned = re.sub(
         rf"\b(?:{foreign_alt})(?:'s|’s)\b",
-        "a",
+        _possessive_replacement,
         cleaned,
     )
 
     # 3. Remaining standalone foreign names
+    def _standalone_replacement(match: re.Match[str]) -> str:
+        return "An outsider" if _at_sentence_start(cleaned, match.start()) else "an outsider"
+
     cleaned = re.sub(
         rf"\b(?:{foreign_alt})\b",
-        "an outsider",
+        _standalone_replacement,
         cleaned,
     )
 
-    # Tidy spacing and duplicate articles ("a an outsider" -> "an outsider")
+    # Tidy spacing and duplicate placeholders ("a an outsider" -> "an outsider").
     cleaned = re.sub(r"\b(?:a|the)\s+an outsider\b", "an outsider", cleaned, flags=re.IGNORECASE)
-    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+    cleaned = re.sub(
+        r"\b(an outsider)(?:\s+\1\b)+",
+        r"\1",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    cleaned = ensure_sentence_casing(re.sub(r"[ \t]{2,}", " ", cleaned).strip())
     return cleaned, foreign
 
 
@@ -954,6 +1078,38 @@ def sanitize_imported_character_payload(
         return char_dict, []
 
     removed: list[str] = []
+    states = char_dict.get("states")
+    state_fields = (
+        "state_label", "label", "wardrobe", "injuries_and_wear", "physical_damage",
+        "wear", "expression_anchor", "emotional_anchor", "expression",
+    )
+    state_entries = [st for st in states if isinstance(st, dict)] if isinstance(states, list) else []
+    state_texts = [
+        st.get(field)
+        for st in state_entries
+        for field in state_fields
+        if isinstance(st.get(field), str) and st.get(field).strip()
+    ]
+    prose_fields = (
+        "wardrobe", "injuries_and_wear", "physical_damage", "wear",
+        "expression_anchor", "emotional_anchor", "expression",
+    )
+    prose_texts = [
+        st.get(field)
+        for st in state_entries
+        for field in prose_fields
+        if isinstance(st.get(field), str) and str(st.get(field)).strip()
+    ]
+    known_names = collect_foreign_character_references(
+        state_texts,
+        official_roster,
+        active_premise=active_premise,
+        extra_allowed_terms=extra_allowed_terms,
+        include_standalone=False,
+        include_paired=False,
+        prose_texts=[*prose_texts, char_dict.get("narrative_summary"), char_dict.get("narrative_profile")],
+    )
+
     for field in ("narrative_summary", "narrative_profile"):
         val = char_dict.get(field)
         if isinstance(val, str) and val.strip():
@@ -962,35 +1118,33 @@ def sanitize_imported_character_payload(
                 official_roster,
                 active_premise=active_premise,
                 extra_allowed_terms=extra_allowed_terms,
+                known_foreign_names=known_names,
             )
-            if found:
-                char_dict[field] = cleaned
+            recased = ensure_sentence_casing(cleaned)
+            if found or recased != val:
+                char_dict[field] = recased
                 for name in found:
                     if name not in removed:
                         removed.append(name)
+                    if name not in known_names:
+                        known_names.append(name)
 
-    states = char_dict.get("states")
-    if isinstance(states, list):
-        for st in states:
-            if not isinstance(st, dict):
-                continue
-            for st_field in ("state_label", "label", "wardrobe", "injuries_and_wear", "wear", "expression_anchor", "expression"):
-                st_val = st.get(st_field)
-                if isinstance(st_val, str) and st_val.strip():
-                    cleaned_st, found_st = scrub_foreign_lore_text(
-                        st_val,
-                        official_roster,
-                        active_premise=active_premise,
-                        extra_allowed_terms=extra_allowed_terms,
-                    )
-                    if found_st:
-                        st[st_field] = cleaned_st
-                        for name in found_st:
-                            if name not in removed:
-                                removed.append(name)
+    for st in state_entries:
+        for st_field in state_fields:
+            st_val = st.get(st_field)
+            if isinstance(st_val, str) and st_val.strip():
+                cleaned_st, found_st = scrub_foreign_lore_text(
+                    st_val,
+                    official_roster,
+                    active_premise=active_premise,
+                    extra_allowed_terms=extra_allowed_terms,
+                    include_standalone=False,
+                    include_paired=False,
+                    known_foreign_names=known_names,
+                )
+                if found_st:
+                    st[st_field] = cleaned_st
+                    for name in found_st:
+                        if name not in removed:
+                            removed.append(name)
     return char_dict, removed
-
-
-
-
-

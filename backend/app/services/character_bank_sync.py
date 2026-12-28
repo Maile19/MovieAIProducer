@@ -20,7 +20,11 @@ from sqlalchemy.orm.attributes import flag_modified
 import structlog
 
 from backend.app.core.config import get_settings
-from backend.app.domain.canon_sanitizer import scrub_foreign_lore_text
+from backend.app.domain.canon_sanitizer import (
+    collect_foreign_character_references,
+    ensure_sentence_casing,
+    scrub_foreign_lore_text,
+)
 from backend.app.infrastructure.database.models.character import (
     CharacterModel,
     CharacterStateModel,
@@ -944,15 +948,46 @@ async def clone_bank_character_to_project_async(
         str(_target_settings.get("setting") or "").strip(),
     ]
     raw_summary = bank_char.narrative_summary
+    state_fields = (
+        "state_label", "wardrobe", "injuries_and_wear", "physical_damage",
+        "expression_anchor", "emotional_anchor",
+    )
+    state_snapshots = (
+        [st for st in bank_char.states_snapshot if isinstance(st, dict)]
+        if include_states and isinstance(bank_char.states_snapshot, list)
+        else []
+    )
+    known_foreign = collect_foreign_character_references(
+        [
+            st.get(field)
+            for st in state_snapshots
+            for field in state_fields
+            if isinstance(st.get(field), str) and st.get(field).strip()
+        ],
+        existing_names,
+        active_premise=_target_premise,
+        extra_allowed_terms=_extra_terms,
+        include_standalone=False,
+        include_paired=False,
+    )
     scrubbed_summary, removed_foreign = scrub_foreign_lore_text(
         raw_summary,
         existing_names,
         active_premise=_target_premise,
         extra_allowed_terms=_extra_terms,
+        known_foreign_names=known_foreign,
     )
+    summary_changed = bool(removed_foreign) and scrubbed_summary != raw_summary
+    recased_summary = ensure_sentence_casing(scrubbed_summary) if isinstance(scrubbed_summary, str) else scrubbed_summary
+    if recased_summary != scrubbed_summary:
+        summary_changed = True
+        scrubbed_summary = recased_summary
+    for _name in removed_foreign:
+        if _name not in known_foreign:
+            known_foreign.append(_name)
     if removed_foreign:
-        cloned_meta["imported_from_bank"]["lore_scrubbed"] = removed_foreign
-        if isinstance(raw_summary, str) and raw_summary.strip():
+        cloned_meta["imported_from_bank"]["lore_scrubbed"] = list(removed_foreign)
+        if summary_changed and isinstance(raw_summary, str) and raw_summary.strip():
             cloned_meta["imported_from_bank"]["original_narrative_summary"] = raw_summary
 
     new_char = CharacterModel(
@@ -961,7 +996,7 @@ async def clone_bank_character_to_project_async(
         name=final_name,
         role=final_role,
         base_prompt=bank_char.base_prompt,
-        narrative_summary=scrubbed_summary if removed_foreign else bank_char.narrative_summary,
+        narrative_summary=scrubbed_summary if (removed_foreign or summary_changed) else bank_char.narrative_summary,
         voice_dna_profile=bank_char.voice_dna_profile,
         dna_seed=seed_val,
         closeup_image_url=cloned_slot_urls.get("closeup"),
@@ -982,9 +1017,7 @@ async def clone_bank_character_to_project_async(
 
     created_states: list[CharacterStateModel] = []
     if include_states and isinstance(bank_char.states_snapshot, list):
-        for st_snap in bank_char.states_snapshot:
-            if not isinstance(st_snap, dict):
-                continue
+        for st_snap in state_snapshots:
             new_st_id = uuid.uuid4()
             st_code = str(st_snap.get("state_code") or "#State 01")
             st_slug = st_code.lower().replace("#", "").replace(" ", "_")
@@ -1016,28 +1049,42 @@ async def clone_bank_character_to_project_async(
                 existing_names,
                 active_premise=_target_premise,
                 extra_allowed_terms=_extra_terms,
+                include_standalone=False,
+                include_paired=False,
+                known_foreign_names=known_foreign,
             )
             _st_wardrobe, _rem_wd = scrub_foreign_lore_text(
                 st_snap.get("wardrobe") or "",
                 existing_names,
                 active_premise=_target_premise,
                 extra_allowed_terms=_extra_terms,
+                include_standalone=False,
+                include_paired=False,
+                known_foreign_names=known_foreign,
             )
             _st_wear, _rem_wr = scrub_foreign_lore_text(
-                st_snap.get("injuries_and_wear") or "",
+                st_snap.get("injuries_and_wear") or st_snap.get("physical_damage") or "",
                 existing_names,
                 active_premise=_target_premise,
                 extra_allowed_terms=_extra_terms,
+                include_standalone=False,
+                include_paired=False,
+                known_foreign_names=known_foreign,
             )
             _st_expr, _rem_ex = scrub_foreign_lore_text(
-                st_snap.get("expression_anchor") or "",
+                st_snap.get("expression_anchor") or st_snap.get("emotional_anchor") or "",
                 existing_names,
                 active_premise=_target_premise,
                 extra_allowed_terms=_extra_terms,
+                include_standalone=False,
+                include_paired=False,
+                known_foreign_names=known_foreign,
             )
             for _r in (*_rem_lbl, *_rem_wd, *_rem_wr, *_rem_ex):
                 if _r not in removed_foreign:
                     removed_foreign.append(_r)
+            if removed_foreign:
+                cloned_meta["imported_from_bank"]["lore_scrubbed"] = list(removed_foreign)
 
             st_model = CharacterStateModel(
                 id=new_st_id,
@@ -1116,18 +1163,6 @@ async def resanitize_imported_characters_async(
             continue
         checked_count += 1
         char_removed: list[str] = []
-        raw_sum = getattr(ch, "narrative_summary", None)
-        if isinstance(raw_sum, str) and raw_sum.strip():
-            cleaned_sum, removed = scrub_foreign_lore_text(
-                raw_sum,
-                official_roster,
-                active_premise=combined_premise,
-                extra_allowed_terms=extra_terms,
-            )
-            if removed and cleaned_sum != raw_sum:
-                ch.narrative_summary = cleaned_sum
-                char_removed.extend(removed)
-
         ch_states = list(
             (
                 await session.execute(
@@ -1135,6 +1170,68 @@ async def resanitize_imported_characters_async(
                 )
             ).scalars().all()
         )
+        known_foreign = collect_foreign_character_references(
+            [
+                getattr(st, st_attr, None)
+                for st in ch_states
+                for st_attr in ("state_label", "wardrobe", "injuries_and_wear", "expression_anchor")
+                if isinstance(getattr(st, st_attr, None), str)
+                and getattr(st, st_attr).strip()
+            ],
+            official_roster,
+            active_premise=combined_premise,
+            extra_allowed_terms=extra_terms,
+            include_standalone=False,
+            include_paired=False,
+        )
+        # DB columns map blueprint aliases onto injuries/expression; aliases
+        # only appear on dict payloads, but keep collection symmetric if a
+        # future column/property exposes them under alias names.
+        for _alias_attr, _canonical_attr in (
+            ("physical_damage", "injuries_and_wear"),
+            ("emotional_anchor", "expression_anchor"),
+        ):
+            _alias_vals = [
+                getattr(st, _alias_attr, None)
+                for st in ch_states
+                if isinstance(getattr(st, _alias_attr, None), str)
+                and getattr(st, _alias_attr).strip()
+            ]
+            if _alias_vals:
+                for _name in collect_foreign_character_references(
+                    _alias_vals,
+                    official_roster,
+                    active_premise=combined_premise,
+                    extra_allowed_terms=extra_terms,
+                    include_standalone=False,
+                    include_paired=False,
+                ):
+                    if _name not in known_foreign:
+                        known_foreign.append(_name)
+        raw_sum = getattr(ch, "narrative_summary", None)
+        summary_changed = False
+        recase_only = False
+        if isinstance(raw_sum, str) and raw_sum.strip():
+            cleaned_sum, removed = scrub_foreign_lore_text(
+                raw_sum,
+                official_roster,
+                active_premise=combined_premise,
+                extra_allowed_terms=extra_terms,
+                known_foreign_names=known_foreign,
+            )
+            recased_sum = ensure_sentence_casing(cleaned_sum)
+            if removed and recased_sum != raw_sum:
+                ch.narrative_summary = recased_sum
+                summary_changed = True
+                char_removed.extend(removed)
+                for name in removed:
+                    if name not in known_foreign:
+                        known_foreign.append(name)
+            elif recased_sum != raw_sum:
+                ch.narrative_summary = recased_sum
+                summary_changed = True
+                recase_only = True
+
         for st in ch_states:
             for st_attr in ("state_label", "wardrobe", "injuries_and_wear", "expression_anchor"):
                 raw_st = getattr(st, st_attr, None)
@@ -1144,12 +1241,59 @@ async def resanitize_imported_characters_async(
                         official_roster,
                         active_premise=combined_premise,
                         extra_allowed_terms=extra_terms,
+                        include_standalone=False,
+                        include_paired=False,
+                        known_foreign_names=known_foreign,
                     )
                     if removed_st and cleaned_st != raw_st:
                         setattr(st, st_attr, cleaned_st)
                         for name in removed_st:
                             if name not in char_removed:
                                 char_removed.append(name)
+            # Alias-named attributes (if ever exposed on the row) scrub onto
+            # their canonical DB columns so no foreign text survives under
+            # either spelling.
+            for _alias_attr, _canonical_attr in (
+                ("physical_damage", "injuries_and_wear"),
+                ("emotional_anchor", "expression_anchor"),
+            ):
+                raw_alias = getattr(st, _alias_attr, None)
+                if isinstance(raw_alias, str) and raw_alias.strip():
+                    cleaned_alias, removed_alias = scrub_foreign_lore_text(
+                        raw_alias,
+                        official_roster,
+                        active_premise=combined_premise,
+                        extra_allowed_terms=extra_terms,
+                        include_standalone=False,
+                        include_paired=False,
+                        known_foreign_names=known_foreign,
+                    )
+                    canonical_raw = getattr(st, _canonical_attr, None)
+                    if removed_alias and cleaned_alias != raw_alias and cleaned_alias != canonical_raw:
+                        setattr(st, _canonical_attr, cleaned_alias)
+                        for name in removed_alias:
+                            if name not in char_removed:
+                                char_removed.append(name)
+
+        if summary_changed and not char_removed:
+            # Recase-only repair: persist it, but do not fabricate a
+            # foreign-name removal in lore_scrubbed metadata.
+            meta = _parse_json_dict(ch.sheet_metadata)
+            imp_meta = dict(meta.get("imported_from_bank") or {}) if isinstance(meta.get("imported_from_bank"), dict) else {}
+            imp_meta.setdefault("original_narrative_summary", raw_sum)
+            imp_meta["recased"] = True
+            meta["imported_from_bank"] = imp_meta
+            ch.sheet_metadata = meta
+            flag_modified(ch, "sheet_metadata")
+            updated.append(
+                {
+                    "character_id": str(ch.id),
+                    "name": ch.name,
+                    "removed_foreign_names": [],
+                    "recased": True,
+                }
+            )
+            continue
 
         if char_removed:
             meta = _parse_json_dict(ch.sheet_metadata)
@@ -1159,7 +1303,7 @@ async def resanitize_imported_characters_async(
                 if name not in prev_scrubbed:
                     prev_scrubbed.append(name)
             imp_meta["lore_scrubbed"] = prev_scrubbed
-            if isinstance(raw_sum, str) and raw_sum.strip():
+            if summary_changed and isinstance(raw_sum, str) and raw_sum.strip():
                 imp_meta.setdefault("original_narrative_summary", raw_sum)
             meta["imported_from_bank"] = imp_meta
             ch.sheet_metadata = meta

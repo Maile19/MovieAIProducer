@@ -45,6 +45,7 @@ TIME_PATTERNS = [
     "DAWN",
     "DUSK",
     "ECLIPSE",
+    "WHITEOUT",
     "NIGHT",
     "DAY",
 ]
@@ -107,6 +108,28 @@ def extract_time_of_day(title: str, location: str) -> str:
         if re.search(rf"\b{re.escape(token)}\b", combined):
             return token
     return "DAY"
+
+
+# Preset DAY is the extract_time_of_day fallback, not evidence. An explicit
+# slug/director_sync token must win over it; genuine DAY slugs stay DAY.
+_PRESET_TOKENS = frozenset({"DAY", ""})
+
+
+def _explicit_time_token(*texts: str) -> str:
+    """Return the first explicit TIME_PATTERNS token in any text, else ""."""
+    for text in texts:
+        upper = str(text or "").upper()
+        if " - " in upper:
+            tail = upper.rsplit(" - ", 1)[-1]
+            for token in TIME_PATTERNS:
+                if re.search(rf"\b{re.escape(token)}\b", tail):
+                    return token
+    for text in texts:
+        upper = str(text or "").upper()
+        for token in TIME_PATTERNS:
+            if re.search(rf"\b{re.escape(token)}\b", upper):
+                return token
+    return ""
 
 
 def clean_boilerplate(text: str) -> str:
@@ -263,14 +286,22 @@ def _optimize_payload(
             if isinstance(existing_data, dict) and isinstance(existing_data.get("storyline"), dict)
             else data
         )
-    project = data.get("project") or storyline.get("project") or {}
+    if not isinstance(storyline, dict):
+        storyline = data
+    project = data.get("project") or (
+        storyline.get("project") if isinstance(storyline, dict) else None
+    ) or {}
 
     raw_chars = data.get("characters") or storyline.get("characters") or []
     clean_chars = deduplicate_characters(copy.deepcopy(raw_chars))
     official_roster = [c["name"] for c in clean_chars]
     cast_count = len(official_roster)
 
-    from backend.app.domain.canon_sanitizer import scrub_foreign_lore_text
+    from backend.app.domain.canon_sanitizer import (
+        collect_foreign_character_references,
+        ensure_sentence_casing,
+        scrub_foreign_lore_text,
+    )
 
     _treatment_obj = data.get("treatment") or (data.get("data") or {}).get("treatment") or {}
     _active_premise = " ".join(
@@ -289,8 +320,38 @@ def _optimize_payload(
         str(storyline.get("title") if isinstance(storyline, dict) else "" or "").strip(),
     ]
     lore_drift_findings: List[Dict[str, Any]] = []
+    lore_damage_findings: List[Dict[str, Any]] = []
     if official_roster:
+        state_fields = ("state_label", "label", "wardrobe", "injuries_and_wear", "physical_damage", "wear", "expression_anchor", "emotional_anchor", "expression")
         for ch in clean_chars:
+            ch_states = ch.get("states")
+            state_items = (
+                [(st_idx, st) for st_idx, st in enumerate(ch_states) if isinstance(st, dict)]
+                if isinstance(ch_states, list)
+                else []
+            )
+            known_foreign = collect_foreign_character_references(
+                [
+                    st.get(st_field)
+                    for _, st in state_items
+                    for st_field in state_fields
+                    if isinstance(st.get(st_field), str) and st.get(st_field).strip()
+                ],
+                official_roster,
+                active_premise=_active_premise,
+                extra_allowed_terms=_extra_allowed_terms,
+                include_standalone=False,
+                include_paired=False,
+                prose_texts=[
+                    st.get(st_field)
+                    for _, st in state_items
+                    for st_field in state_fields
+                    if st_field not in ("state_label", "label")
+                    and isinstance(st.get(st_field), str)
+                    and str(st.get(st_field)).strip()
+                ]
+                + [ch.get("narrative_summary")],
+            )
             raw_sum = ch.get("narrative_summary")
             if isinstance(raw_sum, str) and raw_sum.strip():
                 cleaned_sum, removed = scrub_foreign_lore_text(
@@ -298,37 +359,58 @@ def _optimize_payload(
                     official_roster,
                     active_premise=_active_premise,
                     extra_allowed_terms=_extra_allowed_terms,
+                    known_foreign_names=known_foreign,
                 )
+                recased_sum = ensure_sentence_casing(cleaned_sum)
+                if recased_sum != raw_sum:
+                    ch["narrative_summary"] = recased_sum
                 if removed:
-                    ch["narrative_summary"] = cleaned_sum
+                    for name in removed:
+                        if name not in known_foreign:
+                            known_foreign.append(name)
                     lore_drift_findings.append(
                         {
                             "location": f"character:{ch['name']}.narrative_summary",
                             "foreign_names": removed,
                         }
                     )
-            ch_states = ch.get("states")
-            if isinstance(ch_states, list):
-                for st_idx, st in enumerate(ch_states):
-                    if not isinstance(st, dict):
-                        continue
-                    for st_field in ("state_label", "label", "wardrobe", "injuries_and_wear", "wear", "expression_anchor", "expression"):
-                        raw_st = st.get(st_field)
-                        if isinstance(raw_st, str) and raw_st.strip():
-                            cleaned_st, removed_st = scrub_foreign_lore_text(
-                                raw_st,
-                                official_roster,
-                                active_premise=_active_premise,
-                                extra_allowed_terms=_extra_allowed_terms,
+            for st_idx, st in state_items:
+                for st_field in state_fields:
+                    raw_st = st.get(st_field)
+                    if isinstance(raw_st, str) and raw_st.strip():
+                        if st_field in ("state_label", "label") and re.search(
+                            r"\ban outsider\b", raw_st, flags=re.IGNORECASE
+                        ):
+                            lore_damage_findings.append(
+                                {
+                                    "location": f"character:{ch['name']}.states[{st_idx}].{st_field}",
+                                    "issue": "scrub_placeholder_in_state_label",
+                                }
                             )
-                            if removed_st:
-                                st[st_field] = cleaned_st
-                                lore_drift_findings.append(
-                                    {
-                                        "location": f"character:{ch['name']}.states[{st_idx}].{st_field}",
-                                        "foreign_names": removed_st,
-                                    }
-                                )
+                        elif len(re.findall(r"\ban outsider\b", raw_st, flags=re.IGNORECASE)) > 1:
+                            lore_damage_findings.append(
+                                {
+                                    "location": f"character:{ch['name']}.states[{st_idx}].{st_field}",
+                                    "issue": "duplicate_scrub_placeholder",
+                                }
+                            )
+                        cleaned_st, removed_st = scrub_foreign_lore_text(
+                            raw_st,
+                            official_roster,
+                            active_premise=_active_premise,
+                            extra_allowed_terms=_extra_allowed_terms,
+                            include_standalone=False,
+                            include_paired=False,
+                            known_foreign_names=known_foreign,
+                        )
+                        if removed_st:
+                            st[st_field] = cleaned_st
+                            lore_drift_findings.append(
+                                {
+                                    "location": f"character:{ch['name']}.states[{st_idx}].{st_field}",
+                                    "foreign_names": removed_st,
+                                }
+                            )
 
     data["characters"] = copy.deepcopy(clean_chars)
     if use_nested_storyline:
@@ -343,6 +425,15 @@ def _optimize_payload(
     raw_scenes = data.get("scenes") or storyline.get("scenes") or []
     beat_sheet = storyline.get("scene_beat_sheet", [])
     beat_map = {b.get("scene_number"): b for b in beat_sheet if isinstance(b, dict)}
+    _raw_dsync_for_time = data.get("director_sync") or storyline.get("director_sync") or []
+    dsync_anchor_by_scene: Dict[Any, str] = {}
+    if isinstance(_raw_dsync_for_time, list):
+        for _entry in _raw_dsync_for_time:
+            if isinstance(_entry, dict):
+                dsync_anchor_by_scene.setdefault(
+                    _entry.get("scene_number"),
+                    str(_entry.get("spatial_anchor") or ""),
+                )
 
     roster_by_lower = {name.lower(): name for name in official_roster}
     normalized_scenes = []
@@ -355,8 +446,22 @@ def _optimize_payload(
         location = str(sc.get("location", title)).strip()
         sc["location"] = location
 
-        if not str(sc.get("time_of_day", "")).strip():
-            sc["time_of_day"] = extract_time_of_day(title, location)
+        current_tod = str(sc.get("time_of_day", "") or "").strip().upper()
+        if current_tod in _PRESET_TOKENS:
+            explicit = _explicit_time_token(
+                location, title, dsync_anchor_by_scene.get(snum, "")
+            )
+            sc["time_of_day"] = explicit or extract_time_of_day(title, location)
+        else:
+            explicit = _explicit_time_token(
+                location, title, dsync_anchor_by_scene.get(snum, "")
+            )
+            # Explicit slug token wins over a stale preset; extract fallback
+            # DAY never overrides a deliberate non-DAY value.
+            if explicit and explicit not in _PRESET_TOKENS:
+                sc["time_of_day"] = explicit
+            elif explicit == "DAY" and current_tod == "DAY":
+                sc["time_of_day"] = "DAY"
 
         sc["beat_goal"] = clean_boilerplate(sc.get("beat_goal", ""))
         if not sc["beat_goal"] and snum in beat_map:
@@ -720,9 +825,11 @@ def _optimize_payload(
                 ba["unmapped_scenes"] = []
 
     audit_block = {
-        "scrubbed_count": len(lore_drift_findings),
+        "scrubbed_count": len(lore_drift_findings) + len(lore_damage_findings),
         "findings": lore_drift_findings,
     }
+    if lore_damage_findings:
+        audit_block["pre_existing_damage"] = lore_damage_findings
     data["lore_drift_audit"] = audit_block
     if use_nested_storyline:
         storyline["lore_drift_audit"] = copy.deepcopy(audit_block)

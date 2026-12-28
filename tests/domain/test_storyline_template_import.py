@@ -374,6 +374,14 @@ def test_build_slugline_variants():
     assert build_slugline("EXT. Street - DAY", "", "T") == "EXT. Street - DAY"
     assert build_slugline("", "", "Title Only") == "INT. Title Only - DAY"
     assert len(build_slugline("x" * 400, "DAY")) == 255
+    assert (
+        build_slugline("INT. DRILL SHAFT - WHITEOUT (COLD OPEN)", "WHITEOUT")
+        == "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)"
+    )
+    assert (
+        build_slugline("EXT. RECLAIMED COAST - DAY (ACT I: ORDINARY WORLD BEGINS)", "DAY")
+        == "EXT. RECLAIMED COAST - DAY (ACT I: ORDINARY WORLD BEGINS)"
+    )
 
 
 def test_build_beat_sheet_mapping():

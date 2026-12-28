@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from backend.app.domain.canon_sanitizer import (
@@ -247,5 +248,133 @@ async def test_bank_import_and_resanitize_preserve_ids_and_voice_dna() -> None:
         assert stale_char.voice_dna_profile == "non-verbal grunts only"
         assert "Kaelen" not in (stale_char.narrative_summary or "")
         assert "Seraphine" not in (stale_char.narrative_summary or "")
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_bank_clone_preserves_structured_state_labels_and_capitalizes_summary() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with SessionLocal() as session:
+        project_id = uuid.uuid4()
+        session.add(
+            ProjectModel(
+                id=project_id,
+                title="Citadel Oath",
+                slug="citadel-oath-clone-states",
+                settings={"synopsis": ACTIVE_PREMISE},
+            )
+        )
+        bank_id = uuid.uuid4()
+        labels = [
+            "Ordinary Courier",
+            "Early Fatigue & Wear",
+            "Crisis / Battle Damaged",
+            "Kaelen's Fall",
+        ]
+        bank_entry = CharacterBankModel(
+            id=bank_id,
+            name="Master Vaelorin",
+            role="MENTOR",
+            base_prompt="elder scholar",
+            narrative_summary="Kaelen's deceased master.",
+            voice_dna_profile="measured whisper",
+            states_snapshot=[
+                {
+                    "state_code": f"#State {idx:02d}",
+                    "state_label": label,
+                    "wardrobe": "Weathered robes",
+                    "injuries_and_wear": "None",
+                    "expression_anchor": "Steady",
+                }
+                for idx, label in enumerate(labels, start=1)
+            ],
+            sheet_metadata={},
+        )
+        session.add(bank_entry)
+        await session.commit()
+
+        cloned, states = await clone_bank_character_to_project_async(
+            session,
+            bank_char=bank_entry,
+            target_project_id=project_id,
+            include_states=True,
+        )
+        assert cloned.narrative_summary == "A deceased master."
+        by_code = {st.state_code: st.state_label for st in states}
+        assert by_code["#State 01"] == "Ordinary Courier"
+        assert by_code["#State 02"] == "Early Fatigue & Wear"
+        assert by_code["#State 03"] == "Crisis / Battle Damaged"
+        assert "Kaelen" not in by_code["#State 04"]
+        assert "Kaelen" in cloned.sheet_metadata["imported_from_bank"]["lore_scrubbed"]
+        assert cloned.sheet_metadata["imported_from_bank"]["original_narrative_summary"] == (
+            "Kaelen's deceased master."
+        )
+
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_resanitize_recases_summary_and_scrubs_damage_aliases() -> None:
+    """DB rows using physical_damage/emotional_anchor aliases (blueprint
+    shape) must be scrubbed from summaries learned foreign names, and a
+    lowercase summary start left by a prior scrub must be re-cased."""
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    async with SessionLocal() as session:
+        project_id = uuid.uuid4()
+        session.add(
+            ProjectModel(
+                id=project_id,
+                title="Citadel Oath",
+                slug="citadel-oath-recase",
+                settings={"synopsis": ACTIVE_PREMISE},
+            )
+        )
+        bank_id = uuid.uuid4()
+        session.add(
+            CharacterBankModel(
+                id=bank_id,
+                name="Master Vaelorin",
+                role="MENTOR",
+                base_prompt="elder scholar",
+                narrative_summary="Elder mentor.",
+                voice_dna_profile="measured whisper",
+                sheet_metadata={},
+            )
+        )
+        char_id = uuid.uuid4()
+        session.add(
+            CharacterModel(
+                id=char_id,
+                project_id=project_id,
+                name="Master Vaelorin",
+                role="MENTOR",
+                base_prompt="elder scholar",
+                narrative_summary=(
+                    "a deceased master who sacrificed himself during the temple massacre."
+                ),
+                voice_dna_profile="measured whisper",
+                imported_from_bank_id=bank_id,
+                sheet_metadata={"imported_from_bank": {"bank_id": str(bank_id)}},
+            )
+        )
+        await session.commit()
+
+        report = await resanitize_imported_characters_async(session, project_id)
+        assert report["updated_count"] == 1
+        refreshed = (
+            await session.execute(
+                select(CharacterModel).where(CharacterModel.id == char_id)
+            )
+        ).scalar_one()
+        assert refreshed.narrative_summary.startswith("A deceased master")
 
     await engine.dispose()

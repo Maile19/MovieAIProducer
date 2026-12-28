@@ -685,3 +685,220 @@ async def test_clear_existing_failure_mid_transaction_rolls_back_all_clears() ->
         assert "title" not in reloaded.settings["treatment"]
 
     await engine.dispose()
+
+
+def test_state_labels_survive_scrubbing_and_audit_reports_foreign_and_damage() -> None:
+    labels = [
+        "Ordinary Courier",
+        "Exhausted Refugee",
+        "Midpoint Survivor",
+        "Fractured Fugitive",
+        "Awakened Vessel",
+        "Diplomatic Heir",
+        "Calculating Usurper",
+        "Ruthless Tyrant",
+        "Paranoid Monument",
+        "Fallen Baseline",
+        "Normal Baseline",
+        "Early Fatigue & Wear",
+        "Crisis / Battle Damaged",
+        "Severe Psychological Fracture",
+        "Climax / Metamorphosis",
+    ]
+    char_dict = {
+        "character_id": "char-kiran",
+        "imported_from_bank_id": "bank-kiran",
+        "name": "Kiran Vaelen",
+        "role": "SUPPORTING",
+        "narrative_summary": "Kaelen's deceased master and shield-bearer.",
+        "voice_dna_profile": "measured baritone",
+        "states": [
+            {
+                "state_code": f"#State {idx:02d}",
+                "state_label": label,
+                "wardrobe": "Travel cloak",
+                "injuries_and_wear": "None",
+                "expression_anchor": "Stoic",
+            }
+            for idx, label in enumerate(labels, start=1)
+        ],
+    }
+    cleaned, removed = sanitize_imported_character_payload(
+        char_dict, ACTIVE_ROSTER, active_premise=ACTIVE_PREMISE
+    )
+    assert "Kaelen" in removed
+    assert cleaned["narrative_summary"].startswith("A deceased master")
+    assert [st["state_label"] for st in cleaned["states"]] == labels
+
+    assert extract_time_of_day(
+        "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)",
+        "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)",
+    ) == "WHITEOUT"
+    assert build_slugline(
+        "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)", "WHITEOUT"
+    ) == "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)"
+    assert parse_structured_slugline("INT. DRILL SHAFT - WHITEOUT")["time_of_day"] == "WHITEOUT"
+
+    optimizer_payload = {
+        "project": {"id": "p1", "title": "Citadel", "premise": ACTIVE_PREMISE},
+        "characters": [
+            {
+                "character_id": "char-vaelorin",
+                "name": "Master Vaelorin",
+                "role": "MENTOR",
+                "narrative_summary": "Kaelen's deceased master.",
+                "voice_dna_profile": "measured whisper",
+                "base_visual_prompt": "elder scholar",
+                "states": [
+                    {
+                        "state_code": "#State 01",
+                        "state_label": "Ordinary an outsider",
+                        "wardrobe": "Coat",
+                    },
+                    {
+                        "state_code": "#State 02",
+                        "state_label": "Mourning Kaelen",
+                        "wardrobe": "Scorched robes from Kaelen's last stand",
+                    },
+                ],
+            }
+        ],
+        "scenes": [
+            {
+                "scene_number": 1,
+                "act": 1,
+                "title": "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)",
+                "location": "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)",
+                "beat_goal": "Master Vaelorin holds the gate.",
+                "characters_present": ["Master Vaelorin"],
+            }
+        ],
+    }
+    optimized = optimize_blueprint_payload(
+        optimizer_payload, variant="canonical_root", strict_certification=True
+    )
+    assert optimized["scenes"][0]["time_of_day"] == "WHITEOUT"
+    opt_states = optimized["characters"][0]["states"]
+    assert "Kaelen" not in opt_states[1]["state_label"]
+    assert "Kaelen" not in opt_states[1]["wardrobe"]
+    audit = optimized["lore_drift_audit"]
+    assert any(
+        f.get("location", "").endswith(".states[1].state_label")
+        for f in audit["findings"]
+    )
+    assert any(
+        d.get("location", "").endswith(".states[0].state_label")
+        and d.get("issue") == "scrub_placeholder_in_state_label"
+        for d in audit["pre_existing_damage"]
+    )
+    # Audit must never read false-clean while pre-existing placeholder
+    # damage is present anywhere in states (observed: scrubbed_count 0
+    # with 25 corrupted labels across 5 characters).
+    assert audit["scrubbed_count"] >= 1
+    assert audit["scrubbed_count"] == len(audit["findings"]) + len(
+        audit.get("pre_existing_damage") or []
+    )
+
+
+def test_optimizer_audit_counts_damage_casing_and_preset_time_correction() -> None:
+    """Corrupted 25-state roster: audit non-zero, summary re-cased,
+    preset DAY corrected from WHITEOUT/ECLIPSE slug + director_sync."""
+    damaged_labels = [
+        "Normal an outsider",
+        "Early an outsider & an outsider",
+        "Crisis / an outsider an outsider",
+        "Severe an outsider an outsider",
+        "Climax / an outsider",
+    ]
+    character = {
+        "character_id": "char-vaelorin",
+        "name": "Master Vaelorin",
+        "role": "MENTOR",
+        "narrative_summary": (
+            "a deceased master who sacrificed himself during the temple massacre."
+        ),
+        "voice_dna_profile": "measured whisper",
+        "base_visual_prompt": "elder scholar",
+        "states": [
+            {
+                "state_code": f"#State 0{idx + 1}",
+                "state_label": label,
+                "wardrobe": "Coat",
+                "physical_damage": (
+                    "Lifeless form acting as a shield for Kaelen."
+                    if idx == 3
+                    else "None"
+                ),
+                "emotional_anchor": "Grim",
+                "injuries_and_wear": "Burns",
+                "expression_anchor": "Steady",
+            }
+            for idx, label in enumerate(damaged_labels)
+        ],
+    }
+    payload = {
+        "project": {"id": "p1", "title": "Citadel", "premise": ACTIVE_PREMISE},
+        "characters": [character],
+        "scenes": [
+            {
+                "scene_number": 3,
+                "act": 1,
+                "title": "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)",
+                "location": "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)",
+                "time_of_day": "DAY",
+                "beat_goal": "Master Vaelorin holds the gate.",
+                "characters_present": ["Master Vaelorin"],
+            },
+            {
+                "scene_number": 1,
+                "act": 1,
+                "title": "INT. FLOODED DRILL SHAFT",
+                "location": "INT. FLOODED DRILL SHAFT",
+                "time_of_day": "DAY",
+                "beat_goal": "Cold open under eclipse.",
+                "characters_present": ["Master Vaelorin"],
+            },
+            {
+                "scene_number": 4,
+                "act": 1,
+                "title": "EXT. RECLAIMED COAST - DAY (ACT I: ORDINARY WORLD BEGINS)",
+                "location": "EXT. RECLAIMED COAST - DAY (ACT I: ORDINARY WORLD BEGINS)",
+                "time_of_day": "DAY",
+                "beat_goal": "Arrival.",
+                "characters_present": ["Master Vaelorin"],
+            },
+        ],
+        "director_sync": [
+            {
+                "scene_number": 1,
+                "spatial_anchor": "INT. FLOODED DRILL SHAFT - ECLIPSE (COLD OPEN)",
+            },
+            {
+                "scene_number": 3,
+                "spatial_anchor": "INT. DRILL SHAFT - WHITEOUT (COLD OPEN)",
+            },
+        ],
+    }
+    optimized = optimize_blueprint_payload(
+        payload, variant="canonical_root", strict_certification=True
+    )
+    audit = optimized["lore_drift_audit"]
+    assert audit["scrubbed_count"] > 0
+    assert audit["scrubbed_count"] == len(audit["findings"]) + len(
+        audit.get("pre_existing_damage") or []
+    )
+    assert len(audit["pre_existing_damage"]) >= 5
+    # Foreign name in the physical_damage alias is scrubbed + reported.
+    assert "Kaelen" not in optimized["characters"][0]["states"][3]["physical_damage"]
+    assert any(
+        f.get("location", "").endswith(".states[3].physical_damage")
+        for f in audit["findings"]
+    )
+    # Lowercase summary start is re-cased even without a foreign name.
+    assert optimized["characters"][0]["narrative_summary"].startswith("A deceased")
+    # Preset DAY must yield to an explicit slug/director_sync token, but a
+    # genuine DAY slug stays DAY.
+    tod_by_scene = {s["scene_number"]: s["time_of_day"] for s in optimized["scenes"]}
+    assert tod_by_scene[3] == "WHITEOUT"
+    assert tod_by_scene[1] == "ECLIPSE"
+    assert tod_by_scene[4] == "DAY"

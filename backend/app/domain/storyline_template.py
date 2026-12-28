@@ -1827,7 +1827,8 @@ def validate_storyline(
 
 
 _TOD_TAIL_RE = re.compile(
-    r"\s*-\s*(DAY|NIGHT|DAWN|DUSK|SUNSET|SUNRISE|MORNING|EVENING|CONTINUOUS|LATER|MAGIC HOUR|ECLIPSE)\s*$",
+    r"\s*-\s*(?:DAY|NIGHT|DAWN|DUSK|SUNSET|SUNRISE|MORNING|EVENING|CONTINUOUS|LATER|MAGIC HOUR|ECLIPSE|WHITEOUT)"
+    r"(?:\s*(?P<annotation>\([^)]*\)))?\s*$",
     re.IGNORECASE,
 )
 
@@ -1843,8 +1844,12 @@ def build_slugline(location: Any, time_of_day: Any = "", title: Any = "") -> str
             prefix = candidate.rstrip(".") + "."
             loc = loc[len(candidate):].strip(" .")
             break
-    loc = _TOD_TAIL_RE.sub("", loc).strip()
-    slugline = f"{prefix} {loc} - {tod}"
+    annotation = ""
+    tail = _TOD_TAIL_RE.search(loc)
+    if tail:
+        loc = loc[: tail.start()].strip()
+        annotation = f" {tail.group('annotation')}" if tail.group("annotation") else ""
+    slugline = f"{prefix} {loc} - {tod}{annotation}"
     return " ".join(slugline.split())[:255]
 
 
