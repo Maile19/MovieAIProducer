@@ -531,3 +531,76 @@ def test_lore_drift_audit_detects_pre_existing_leaks_across_all_surfaces() -> No
     assert "plant_and_payoff_map[0].plant" in leaks
     assert audit["scrubbed_count"] == len(audit["findings"]) + len(audit["pre_existing_damage"])
     assert optimized["director_sync"][0]["lighting_key"] == "HIGH_KEY_DAYLIGHT"
+
+
+def test_contractions_never_split_into_foreign_names() -> None:
+    prose = (
+        'Akira says, "Don\'t launch Seraph-9, Won\'t hold, Can\'t reach Shinjuku, '
+        'Didn\'t clear Directorate, It\'s too late, Let\'s move" while Kaelen watches.'
+    )
+    assert extract_foreign_character_references(prose, ["Akira Vance"], active_premise="Shinjuku") == ["Kaelen"]
+    cleaned, removed = scrub_foreign_lore_text(prose, ["Akira Vance"], active_premise="Shinjuku")
+    assert removed == ["Kaelen"]
+    for contraction in ("Don't", "Won't", "Can't", "Didn't", "It's", "Let's"):
+        assert contraction in cleaned
+    assert "outsider't" not in cleaned
+
+
+def test_lore_allowlist_parity_across_plot_summary_payoff_and_audit_leaks() -> None:
+    payload = {
+        "project": {"id": "p-parity", "title": "Parity"},
+        "bible": {
+            "world_rules": {
+                "factions": {"Directorate": "Orbital command"},
+                "locations": {"Shinjuku": "Neon sector"},
+                "units": ["Seraph-9", "Flight Academy"],
+            }
+        },
+        "characters": [
+            {
+                "character_id": "char-akira",
+                "name": "Akira Vance",
+                "role": "PROTAGONIST",
+                "narrative_summary": "Pilot in Shinjuku.",
+                "voice_dna_profile": "calm alto",
+                "base_visual_prompt": "pilot",
+                "states": [],
+            }
+        ],
+        "scenes": [
+            {
+                "scene_number": 1,
+                "act": 1,
+                "title": "EXT. SHINJUKU - NIGHT",
+                "location": "EXT. SHINJUKU - NIGHT",
+                "time_of_day": "NIGHT",
+                "beat_goal": "Akira Vance launches Seraph-9.",
+                "plot_summary": (
+                    "Akira Vance defends Shinjuku in Seraph-9 for Directorate Flight Academy, "
+                    "not Kaelen, while an outsider-9 signal echoes."
+                ),
+                "characters_present": ["Akira Vance"],
+            }
+        ],
+        "plant_and_payoff_map": [
+            {
+                "plant": "Seraph-9 key hidden at Flight Academy.",
+                "payoff": "Akira Vance activates Seraph-9 over Shinjuku for Directorate Flight Academy against Kaelen.",
+                "payoff_scene": 1,
+            }
+        ],
+    }
+
+    optimized = optimize_blueprint_payload(payload, variant="canonical_root", strict_certification=True)
+    plot_summary = optimized["scenes"][0]["plot_summary"]
+    payoff = optimized["plant_and_payoff_map"][0]["payoff"]
+    for term in ("Shinjuku", "Seraph-9", "Directorate", "Flight Academy"):
+        assert term in plot_summary
+        assert term in payoff
+    assert "Kaelen" not in plot_summary
+    assert "Kaelen" not in payoff
+
+    audit = optimized["lore_drift_audit"]
+    leaks = {entry["location"] for entry in audit.get("pre_existing_damage") or []}
+    assert "scene:1.plot_summary" in leaks
+    assert audit["scrubbed_count"] == len(audit["findings"]) + len(audit["pre_existing_damage"])

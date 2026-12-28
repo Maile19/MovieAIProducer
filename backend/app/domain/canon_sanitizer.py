@@ -813,7 +813,7 @@ _LORE_NON_NAME_WORDS: frozenset[str] = frozenset(
         "clinic", "school", "university", "college", "campus", "mech",
         "frame", "rig", "suit", "armor", "armour", "core", "reactor",
         "system", "network", "protocol", "program", "project", "initiative",
-        "operation", "orbital", "skyline",
+        "operation", "orbital", "skyline", "let",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
         "sunday", "january", "february", "march", "april", "june", "july",
         "august", "september", "october", "november", "december",
@@ -824,6 +824,7 @@ _POSSESSIVE_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})(?:'s|’s)\b")
 _PAIRED_NAMES_RE = re.compile(r"\b([A-Z][a-z]{2,})\s+and\s+([A-Z][a-z]{2,})\b")
 _PROPER_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})\b")
 _UNIT_SUFFIX_RE = re.compile(r"-(?:\d+|[IVX]+)\b")
+_CONTRACTION_SUFFIX_RE = re.compile(r"['’](?:t|ll|ve|re|d|m|s)\b", re.IGNORECASE)
 _DETERMINER_WORDS: frozenset[str] = frozenset(
     {
         "the", "a", "an", "this", "that", "these", "those", "his", "her",
@@ -865,7 +866,7 @@ _TRUST_NOUNS: frozenset[str] = frozenset(
         "invest", "invested", "interest", "interested",
     }
 )
-_PLACEHOLDER_LEAK_RE = re.compile(r"\ban outsider\b", re.IGNORECASE)
+_PLACEHOLDER_LEAK_RE = re.compile(r"\ban outsider(?:[-_]\w+)?\b", re.IGNORECASE)
 
 
 def _extract_terms_from_value(value: Any, out: list[str]) -> None:
@@ -875,10 +876,13 @@ def _extract_terms_from_value(value: Any, out: list[str]) -> None:
             out.append(clean)
         return
     if isinstance(value, dict):
-        for key in ("name", "title", "term", "label", "value"):
-            sub = value.get(key)
-            if isinstance(sub, str) and sub.strip():
-                out.append(sub.strip())
+        for key, sub in value.items():
+            if isinstance(key, str) and key.strip() and key not in (
+                "name", "title", "term", "label", "value", "description", "notes", "summary", "type"
+            ):
+                out.append(key.strip())
+            if key in ("name", "title", "term", "label", "value") or isinstance(sub, (dict, list, str)):
+                _extract_terms_from_value(sub, out)
         return
     if isinstance(value, (list, tuple, set)):
         for item in value:
@@ -910,6 +914,10 @@ def collect_project_lore_terms(
             sources.append(obj)
             if isinstance(obj.get("settings"), dict):
                 sources.append(obj["settings"])
+                if isinstance(obj["settings"].get("treatment"), dict):
+                    sources.append(obj["settings"]["treatment"])
+                if isinstance(obj["settings"].get("bible"), dict):
+                    sources.append(obj["settings"]["bible"])
             if isinstance(obj.get("world_rules"), dict):
                 sources.append(obj["world_rules"])
     for src in sources:
@@ -924,7 +932,7 @@ def collect_project_lore_terms(
                     _extract_terms_from_value(prop.get("name") or prop.get("title"), terms)
     for sc in scenes or ():
         if isinstance(sc, dict):
-            for key in ("location", "title"):
+            for key in ("location", "title", "slugline"):
                 _extract_terms_from_value(sc.get(key), terms)
     for ch in characters or ():
         if isinstance(ch, dict):
@@ -1025,6 +1033,10 @@ def extract_foreign_character_references(
 
     if include_paired:
         for m in _PAIRED_NAMES_RE.finditer(src):
+            if _UNIT_SUFFIX_RE.match(src[m.end(1):]) or _UNIT_SUFFIX_RE.match(src[m.end(2):]):
+                continue
+            if _CONTRACTION_SUFFIX_RE.match(src[m.end(1):]) or _CONTRACTION_SUFFIX_RE.match(src[m.end(2):]):
+                continue
             _record(m.group(1))
             _record(m.group(2))
 
@@ -1034,6 +1046,8 @@ def extract_foreign_character_references(
             if cand.lower() in allowed:
                 continue
             if _UNIT_SUFFIX_RE.match(src[m.end():]):
+                continue
+            if _CONTRACTION_SUFFIX_RE.match(src[m.end():]):
                 continue
             before = src[: m.start()].rstrip()
             if not before or before[-1] in ".!?:[\n":
@@ -1185,7 +1199,7 @@ def scrub_foreign_lore_text(
         return "An outsider" if _at_sentence_start(cleaned, match.start()) else "an outsider"
 
     cleaned = re.sub(
-        rf"\b(?:{foreign_alt})\b",
+        rf"\b(?:{foreign_alt})\b(?!['’][a-z]+\b)",
         _standalone_replacement,
         cleaned,
     )

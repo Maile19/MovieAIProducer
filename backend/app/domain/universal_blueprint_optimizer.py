@@ -305,8 +305,18 @@ def _optimize_payload(
         scrub_foreign_lore_text,
     )
 
-    _treatment_obj = data.get("treatment") or (data.get("data") or {}).get("treatment") or {}
-    _bible_obj = data.get("bible") or (data.get("data") or {}).get("bible") or {}
+    _treatment_obj = (
+        data.get("treatment")
+        or (data.get("data") or {}).get("treatment")
+        or (storyline.get("treatment") if isinstance(storyline, dict) else None)
+        or {}
+    )
+    _bible_obj = (
+        data.get("bible")
+        or (data.get("data") or {}).get("bible")
+        or (storyline.get("bible") if isinstance(storyline, dict) else None)
+        or {}
+    )
     raw_scenes = data.get("scenes") or storyline.get("scenes") or []
     _active_premise = " ".join(
         part
@@ -478,19 +488,19 @@ def _optimize_payload(
         if not sc["beat_goal"] and snum in beat_map:
             sc["beat_goal"] = clean_boilerplate(beat_map[snum].get("narrative_goal", ""))
 
-        if official_roster:
-            scene_allowed = [*project_lore_terms, title, location]
-            for lore_field in ("beat_goal", "narrative_goal", "plot_summary", "conflict"):
-                raw_val = sc.get(lore_field)
-                if isinstance(raw_val, str) and raw_val.strip():
-                    damage_issue = find_pre_existing_lore_damage(raw_val)
-                    if damage_issue:
-                        lore_damage_findings.append(
-                            {
-                                "location": f"scene:{snum}.{lore_field}",
-                                "issue": damage_issue,
-                            }
-                        )
+        scene_allowed = [*project_lore_terms, title, location]
+        for lore_field in ("beat_goal", "narrative_goal", "plot_summary", "conflict", "dialogue"):
+            raw_val = sc.get(lore_field)
+            if isinstance(raw_val, str) and raw_val.strip():
+                damage_issue = find_pre_existing_lore_damage(raw_val)
+                if damage_issue:
+                    lore_damage_findings.append(
+                        {
+                            "location": f"scene:{snum}.{lore_field}",
+                            "issue": damage_issue,
+                        }
+                    )
+                if official_roster and lore_field != "dialogue":
                     cleaned_val, removed = scrub_foreign_lore_text(
                         raw_val,
                         official_roster,
@@ -633,7 +643,7 @@ def _optimize_payload(
         eb = str(entry.get("exposition_budget", "")).strip()
         if not eb or "<scene" in eb:
             entry["exposition_budget"] = f"Max 1 line exposition/visual focus: {goal}"
-        elif official_roster:
+        else:
             damage_issue = find_pre_existing_lore_damage(eb)
             if damage_issue:
                 lore_damage_findings.append(
@@ -642,20 +652,21 @@ def _optimize_payload(
                         "issue": damage_issue,
                     }
                 )
-            cleaned_eb, removed_eb = scrub_foreign_lore_text(
-                eb,
-                official_roster,
-                active_premise=_active_premise,
-                extra_allowed_terms=project_lore_terms,
-            )
-            if removed_eb:
-                entry["exposition_budget"] = cleaned_eb
-                lore_drift_findings.append(
-                    {
-                        "location": f"director_sync:{snum}.exposition_budget",
-                        "foreign_names": removed_eb,
-                    }
+            if official_roster:
+                cleaned_eb, removed_eb = scrub_foreign_lore_text(
+                    eb,
+                    official_roster,
+                    active_premise=_active_premise,
+                    extra_allowed_terms=project_lore_terms,
                 )
+                if removed_eb:
+                    entry["exposition_budget"] = cleaned_eb
+                    lore_drift_findings.append(
+                        {
+                            "location": f"director_sync:{snum}.exposition_budget",
+                            "foreign_names": removed_eb,
+                        }
+                    )
 
         cam_slots = default_camera_lighting_slots(
             sc,
@@ -730,21 +741,21 @@ def _optimize_payload(
             if project_total > batch_end:
                 entry_p["deferred_to_next_batch"] = True
             cleaned_plants.append(entry_p)
-        if official_roster:
-            for p_idx, p_entry in enumerate(cleaned_plants):
-                if not isinstance(p_entry, dict):
-                    continue
-                for p_field in ("plant", "payoff"):
-                    raw_p = p_entry.get(p_field)
-                    if isinstance(raw_p, str) and raw_p.strip():
-                        damage_issue = find_pre_existing_lore_damage(raw_p)
-                        if damage_issue:
-                            lore_damage_findings.append(
-                                {
-                                    "location": f"plant_and_payoff_map[{p_idx}].{p_field}",
-                                    "issue": damage_issue,
-                                }
-                            )
+        for p_idx, p_entry in enumerate(cleaned_plants):
+            if not isinstance(p_entry, dict):
+                continue
+            for p_field in ("plant", "payoff"):
+                raw_p = p_entry.get(p_field)
+                if isinstance(raw_p, str) and raw_p.strip():
+                    damage_issue = find_pre_existing_lore_damage(raw_p)
+                    if damage_issue:
+                        lore_damage_findings.append(
+                            {
+                                "location": f"plant_and_payoff_map[{p_idx}].{p_field}",
+                                "issue": damage_issue,
+                            }
+                        )
+                    if official_roster:
                         cleaned_p, removed_p = scrub_foreign_lore_text(
                             raw_p,
                             official_roster,

@@ -653,13 +653,33 @@ async def export_project_package(
             }
         )
 
+    from backend.app.domain.canon_sanitizer import (
+        collect_project_lore_terms,
+        sanitize_imported_character_payload,
+    )
+
+    _export_premise = " ".join(
+        p
+        for p in (
+            str(settings.get("synopsis") or "").strip(),
+            str(settings.get("premise") or "").strip(),
+            str((treatment or {}).get("premise") or "").strip() if isinstance(treatment, dict) else "",
+            str((treatment or {}).get("logline") or "").strip() if isinstance(treatment, dict) else "",
+        )
+        if p
+    )
+    _export_lore_terms = collect_project_lore_terms(
+        project={"title": project.title, "settings": settings},
+        treatment=treatment if isinstance(treatment, dict) else None,
+        bible={"world_rules": bible.world_rules} if bible and isinstance(bible.world_rules, dict) else None,
+        scenes=[{"slugline": sc.slugline} for sc in scenes],
+    )
+    _export_roster = [c.name for c in characters if getattr(c, "name", None)]
+
     characters_json = []
     _active_cast_for_canonical: list[Any] = []
     for c in characters:
         states = char_states.get(c.id, [])
-        # Legacy DB rows absent from the active treatment are flagged,
-        # never silently presented as active canon (rows still ship so
-        # downstream consumers keep their contract).
         if _canon_registry and c.name in _canon_registry:
             _canon_status = "active"
         elif treatment and characters:
@@ -668,39 +688,47 @@ async def export_project_package(
             _canon_status = "unknown"
         if _canon_status != "unmapped":
             _active_cast_for_canonical.append(c)
-        characters_json.append(
-            {
-                "id": str(c.id),
-                "name": c.name,
-                "canon_status": _canon_status,
-                "role": c.role,
-                "dialogue_mode": dialogue_mode_for_name(
-                    c.name,
-                    (c.sheet_metadata or {}).get("dialogue_mode")
-                    if isinstance(getattr(c, "sheet_metadata", None), dict)
-                    else None,
-                    voice_dna_profile=c.voice_dna_profile,
-                    narrative_summary=c.narrative_summary,
-                ),
-                "narrative_summary": c.narrative_summary,
-                "voice_dna_profile": c.voice_dna_profile,
-                "dna_seed": c.dna_seed,
-                "base_prompt": c.base_prompt,
-                "base_visual_prompt": c.base_prompt,
-                "states": [
-                    {
-                        "id": str(s.id),
-                        "state_code": s.state_code,
-                        "state_label": s.state_label,
-                        "wardrobe": s.wardrobe,
-                        "injuries_and_wear": s.injuries_and_wear,
-                        "expression_anchor": s.expression_anchor,
-                        "image_url": s.image_url,
-                    }
-                    for s in states
-                ],
-            }
-        )
+        _char_entry = {
+            "id": str(c.id),
+            "name": c.name,
+            "canon_status": _canon_status,
+            "role": c.role,
+            "dialogue_mode": dialogue_mode_for_name(
+                c.name,
+                (c.sheet_metadata or {}).get("dialogue_mode")
+                if isinstance(getattr(c, "sheet_metadata", None), dict)
+                else None,
+                voice_dna_profile=c.voice_dna_profile,
+                narrative_summary=c.narrative_summary,
+            ),
+            "narrative_summary": c.narrative_summary,
+            "voice_dna_profile": c.voice_dna_profile,
+            "dna_seed": c.dna_seed,
+            "base_prompt": c.base_prompt,
+            "base_visual_prompt": c.base_prompt,
+            "imported_from_bank_id": str(c.imported_from_bank_id) if getattr(c, "imported_from_bank_id", None) else None,
+            "states": [
+                {
+                    "id": str(s.id),
+                    "state_code": s.state_code,
+                    "state_label": s.state_label,
+                    "wardrobe": s.wardrobe,
+                    "injuries_and_wear": s.injuries_and_wear,
+                    "expression_anchor": s.expression_anchor,
+                    "image_url": s.image_url,
+                }
+                for s in states
+            ],
+        }
+        if _char_entry.get("imported_from_bank_id"):
+            sanitize_imported_character_payload(
+                _char_entry,
+                _export_roster,
+                active_premise=_export_premise,
+                extra_allowed_terms=_export_lore_terms,
+            )
+        _char_entry.pop("imported_from_bank_id", None)
+        characters_json.append(_char_entry)
 
     _status = _export_status(treatment, scenes, cast_names=[c.name for c in characters if getattr(c, 'name', None)])
 
@@ -738,8 +766,9 @@ async def export_project_package(
     # still find data.storyline.scenes. Genuinely legacy files (only
     # data.* / storyline.* envelopes) keep unwrapping with warnings.
     _treatment_dict = treatment if isinstance(treatment, dict) else {}
-    _cast_data = [
-        {
+    _cast_data = []
+    for c in _active_cast_for_canonical:
+        _cast_item = {
             "character_id": str(c.id),
             "name": c.name,
             "role": c.role,
@@ -751,6 +780,7 @@ async def export_project_package(
                 if isinstance(getattr(c, "sheet_metadata", None), dict)
                 else None
             ),
+            "imported_from_bank_id": str(c.imported_from_bank_id) if getattr(c, "imported_from_bank_id", None) else None,
             "states": [
                 {
                     "state_code": s.state_code,
@@ -763,8 +793,15 @@ async def export_project_package(
                 for s in char_states.get(c.id, [])
             ],
         }
-        for c in _active_cast_for_canonical
-    ]
+        if _cast_item.get("imported_from_bank_id"):
+            sanitize_imported_character_payload(
+                _cast_item,
+                _export_roster,
+                active_premise=_export_premise,
+                extra_allowed_terms=_export_lore_terms,
+            )
+        _cast_item.pop("imported_from_bank_id", None)
+        _cast_data.append(_cast_item)
     _bible_style = bible.style_parameters if bible and isinstance(bible.style_parameters, dict) else {}
     _render_policy = _treatment_dict.get("render_pipeline_policy") or (
         {"render_pipeline": _bible_style.get("render_pipeline"), "certification": "draft"}
