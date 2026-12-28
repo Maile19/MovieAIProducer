@@ -378,3 +378,156 @@ async def test_resanitize_recases_summary_and_scrubs_damage_aliases() -> None:
         assert refreshed.narrative_summary.startswith("A deceased master")
 
     await engine.dispose()
+
+
+def test_world_org_unit_location_terms_not_scrubbed_and_foreign_names_still_caught() -> None:
+    prose = (
+        "Pilot assigned to Seraph-9 under Directorate command at Flight Academy in Shinjuku "
+        "after Kaelen betrayed the squadron."
+    )
+    found = extract_foreign_character_references(prose, ["Akira Vance"], active_premise="")
+    assert found == ["Kaelen"]
+
+    cleaned, removed = scrub_foreign_lore_text(prose, ["Akira Vance"], active_premise="")
+    assert removed == ["Kaelen"]
+    assert "Seraph-9" in cleaned
+    assert "Directorate" in cleaned
+    assert "Flight Academy" in cleaned
+    assert "Shinjuku" in cleaned
+    assert "Kaelen" not in cleaned
+
+
+def test_optimizer_uniform_scoping_plant_map_and_idempotency() -> None:
+    payload = {
+        "project": {
+            "id": "p-mecha",
+            "title": "Zero Hour",
+            "synopsis": "A pilot defends Shinjuku in Seraph-9 for the Directorate.",
+        },
+        "characters": [
+            {
+                "character_id": "char-akira",
+                "imported_from_bank_id": "bank-akira",
+                "name": "Akira Vance",
+                "role": "PROTAGONIST",
+                "narrative_summary": "Cadet from Flight Academy piloting Seraph-9 in Shinjuku alongside Kaelen.",
+                "voice_dna_profile": "calm alto",
+                "base_visual_prompt": "flight suit pilot",
+                "states": [
+                    {
+                        "state_code": "#State 01",
+                        "state_label": "Normal Baseline",
+                        "wardrobe": "Directorate Flight Academy jacket with Seraph-9 patch and Kaelen's dogtag.",
+                    }
+                ],
+            }
+        ],
+        "scenes": [
+            {
+                "scene_number": 1,
+                "act": 1,
+                "title": "EXT. SHINJUKU SKYLINE - NIGHT",
+                "location": "EXT. SHINJUKU SKYLINE - NIGHT",
+                "time_of_day": "NIGHT",
+                "beat_goal": "Akira Vance launches Seraph-9 from Directorate hangar while avoiding Kaelen.",
+                "characters_present": ["Akira Vance"],
+            }
+        ],
+        "director_sync": [
+            {
+                "scene_number": 1,
+                "spatial_anchor": "EXT. SHINJUKU SKYLINE - NIGHT — 2.0x anamorphic",
+                "exposition_budget": "Focus on Seraph-9 launch and Kaelen's warning.",
+                "lighting_key": "HIGH_KEY_DAYLIGHT",
+            }
+        ],
+        "plant_and_payoff_map": [
+            {
+                "plant": "Seraph-9 core override key handed over at Shinjuku Flight Academy by Kaelen.",
+                "payoff": "Akira Vance triggers Seraph-9 override over Directorate airspace.",
+                "payoff_scene": 1,
+            }
+        ],
+    }
+
+    first = optimize_blueprint_payload(payload, variant="canonical_root", strict_certification=True)
+    ch = first["characters"][0]
+    assert "Seraph-9" in ch["narrative_summary"]
+    assert "Flight Academy" in ch["narrative_summary"]
+    assert "Shinjuku" in ch["narrative_summary"]
+    assert "Kaelen" not in ch["narrative_summary"]
+    assert "Directorate" in ch["states"][0]["wardrobe"]
+    assert "Seraph-9" in ch["states"][0]["wardrobe"]
+    assert "Kaelen" not in ch["states"][0]["wardrobe"]
+    assert "Seraph-9" in first["scenes"][0]["beat_goal"]
+    assert "Kaelen" not in first["scenes"][0]["beat_goal"]
+    assert "Seraph-9" in first["director_sync"][0]["exposition_budget"]
+    assert "Kaelen" not in first["director_sync"][0]["exposition_budget"]
+    assert "Seraph-9" in first["plant_and_payoff_map"][0]["plant"]
+    assert "Shinjuku" in first["plant_and_payoff_map"][0]["plant"]
+    assert "Kaelen" not in first["plant_and_payoff_map"][0]["plant"]
+
+    assert first["director_sync"][0]["lighting_key"] == "LOW_KEY_CHIAROSCURO"
+
+    second = optimize_blueprint_payload(first, variant="canonical_root", strict_certification=True)
+    assert second["lore_drift_audit"]["findings"] == []
+
+
+def test_lore_drift_audit_detects_pre_existing_leaks_across_all_surfaces() -> None:
+    payload = {
+        "project": {"id": "p-leak", "title": "Leak Audit", "premise": "Akira Vance defends Shinjuku."},
+        "characters": [
+            {
+                "character_id": "char-akira",
+                "name": "Akira Vance",
+                "role": "PROTAGONIST",
+                "narrative_summary": "Pilot of an outsider-9 stationed in Shinjuku.",
+                "voice_dna_profile": "calm alto",
+                "base_visual_prompt": "pilot",
+                "states": [
+                    {
+                        "state_code": "#State 01",
+                        "state_label": "Normal Baseline",
+                        "wardrobe": "Jacket issued by an outsider.",
+                    }
+                ],
+            }
+        ],
+        "scenes": [
+            {
+                "scene_number": 1,
+                "act": 1,
+                "title": "EXT. SHINJUKU - DAY",
+                "location": "EXT. SHINJUKU - DAY",
+                "time_of_day": "DAY",
+                "beat_goal": "Akira Vance meets an outsider at the gate.",
+                "characters_present": ["Akira Vance"],
+            }
+        ],
+        "director_sync": [
+            {
+                "scene_number": 1,
+                "spatial_anchor": "EXT. SHINJUKU - DAY",
+                "exposition_budget": "Note an outsider-9 badge.",
+                "lighting_key": "HIGH_KEY_DAYLIGHT",
+            }
+        ],
+        "plant_and_payoff_map": [
+            {
+                "plant": "An outsider-9 beacon in locker.",
+                "payoff": "Beacon activates.",
+                "payoff_scene": 1,
+            }
+        ],
+    }
+
+    optimized = optimize_blueprint_payload(payload, variant="canonical_root", strict_certification=True)
+    audit = optimized["lore_drift_audit"]
+    leaks = {entry["location"] for entry in audit.get("pre_existing_damage") or []}
+    assert "character:Akira Vance.narrative_summary" in leaks
+    assert "character:Akira Vance.states[0].wardrobe" in leaks
+    assert "scene:1.beat_goal" in leaks
+    assert "director_sync:1.exposition_budget" in leaks
+    assert "plant_and_payoff_map[0].plant" in leaks
+    assert audit["scrubbed_count"] == len(audit["findings"]) + len(audit["pre_existing_damage"])
+    assert optimized["director_sync"][0]["lighting_key"] == "HIGH_KEY_DAYLIGHT"

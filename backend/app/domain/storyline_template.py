@@ -377,22 +377,40 @@ def default_render_pipeline_policy(render_pipeline: Any = None) -> dict[str, Any
     return {"render_pipeline": pipeline, "certification": "draft"}
 
 
+_NIGHT_LIGHTING_TOKENS: frozenset[str] = frozenset(
+    {"NIGHT", "LATE NIGHT", "DUSK", "EVENING", "ECLIPSE", "MIDNIGHT"}
+)
+
+
+def _infer_lighting_time_token(text: str) -> str:
+    upper = str(text or "").upper()
+    for token in ("LATE NIGHT", "NIGHT", "DUSK", "EVENING", "ECLIPSE", "MIDNIGHT", "DAWN"):
+        if re.search(rf"\b{re.escape(token)}\b", upper):
+            return token
+    return ""
+
+
 def default_camera_lighting_slots(
     scene: dict[str, Any] | None = None,
     *,
     backdrop_policy: str | None = None,
+    spatial_anchor: str | None = None,
 ) -> dict[str, str]:
-    """Deterministic camera/lighting metadata aligned with magi_2 and seedance_2_5."""
     sc = scene if isinstance(scene, dict) else {}
     loc = str(sc.get("location") or sc.get("title") or "").upper()
-    tod = str(sc.get("time_of_day") or "").upper()
+    tod = str(sc.get("time_of_day") or "").strip().upper()
+    anchor_text = str(spatial_anchor or sc.get("spatial_anchor") or "").strip()
+    if tod in ("", "DAY"):
+        inferred = _infer_lighting_time_token(anchor_text) or _infer_lighting_time_token(loc)
+        if inferred:
+            tod = inferred
     bp = str(backdrop_policy or "").lower()
     is_ext = loc.startswith("EXT.") or "environment" in bp
 
     shot_size = "WS" if is_ext else "MS"
     camera_move = "STEADICAM_FOLLOW" if is_ext else "SLOW_DOLLY_IN"
     focal_length = "24mm" if is_ext else "35mm"
-    if tod in ("NIGHT", "DUSK"):
+    if tod in _NIGHT_LIGHTING_TOKENS:
         lighting_key = "LOW_KEY_CHIAROSCURO"
     elif tod == "DAWN":
         lighting_key = "NATURAL_GOLDEN_HOUR"

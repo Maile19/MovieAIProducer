@@ -22,6 +22,7 @@ import structlog
 from backend.app.core.config import get_settings
 from backend.app.domain.canon_sanitizer import (
     collect_foreign_character_references,
+    collect_project_lore_terms,
     ensure_sentence_casing,
     scrub_foreign_lore_text,
 )
@@ -34,6 +35,7 @@ from backend.app.infrastructure.database.models.project import (
     MasterProductionBibleModel,
     ProjectModel,
 )
+from backend.app.infrastructure.database.models.story import SceneModel
 from backend.app.infrastructure.reference_paths import resolve_url_to_local_path
 
 logger = structlog.get_logger(__name__)
@@ -943,10 +945,27 @@ async def clone_bank_character_to_project_async(
         )
         if p
     )
-    _extra_terms = [
-        str(getattr(target_project, "title", "") or "").strip() if target_project else "",
-        str(_target_settings.get("setting") or "").strip(),
+    _target_bible = (
+        await session.execute(
+            select(MasterProductionBibleModel).where(MasterProductionBibleModel.project_id == target_project_id)
+        )
+    ).scalar_one_or_none()
+    _target_scenes = [
+        {"location": slug, "title": slug}
+        for (slug,) in (
+            await session.execute(
+                select(SceneModel.slugline).where(SceneModel.project_id == target_project_id)
+            )
+        ).all()
     ]
+    _extra_terms = collect_project_lore_terms(
+        project={"title": getattr(target_project, "title", ""), "settings": _target_settings}
+        if target_project
+        else None,
+        treatment=_target_treatment,
+        bible={"world_rules": _target_bible.world_rules} if _target_bible and isinstance(_target_bible.world_rules, dict) else None,
+        scenes=_target_scenes,
+    )
     raw_summary = bank_char.narrative_summary
     state_fields = (
         "state_label", "wardrobe", "injuries_and_wear", "physical_damage",
@@ -969,6 +988,13 @@ async def clone_bank_character_to_project_async(
         extra_allowed_terms=_extra_terms,
         include_standalone=False,
         include_paired=False,
+        prose_texts=[
+            st.get(field)
+            for st in state_snapshots
+            for field in state_fields
+            if field != "state_label" and isinstance(st.get(field), str) and st.get(field).strip()
+        ]
+        + [raw_summary],
     )
     scrubbed_summary, removed_foreign = scrub_foreign_lore_text(
         raw_summary,
@@ -1142,10 +1168,25 @@ async def resanitize_imported_characters_async(
         )
         if p
     )
-    extra_terms = [
-        str(getattr(project, "title", "") or "").strip(),
-        str(settings_dict.get("setting") or "").strip(),
+    project_bible = (
+        await session.execute(
+            select(MasterProductionBibleModel).where(MasterProductionBibleModel.project_id == project_id)
+        )
+    ).scalar_one_or_none()
+    project_scenes = [
+        {"location": slug, "title": slug}
+        for (slug,) in (
+            await session.execute(
+                select(SceneModel.slugline).where(SceneModel.project_id == project_id)
+            )
+        ).all()
     ]
+    extra_terms = collect_project_lore_terms(
+        project={"title": getattr(project, "title", ""), "settings": settings_dict},
+        treatment=treatment,
+        bible={"world_rules": project_bible.world_rules} if project_bible and isinstance(project_bible.world_rules, dict) else None,
+        scenes=project_scenes,
+    )
 
     all_chars = list(
         (
@@ -1183,6 +1224,14 @@ async def resanitize_imported_characters_async(
             extra_allowed_terms=extra_terms,
             include_standalone=False,
             include_paired=False,
+            prose_texts=[
+                getattr(st, st_attr, None)
+                for st in ch_states
+                for st_attr in ("wardrobe", "injuries_and_wear", "expression_anchor")
+                if isinstance(getattr(st, st_attr, None), str)
+                and getattr(st, st_attr).strip()
+            ]
+            + [getattr(ch, "narrative_summary", None)],
         )
         # DB columns map blueprint aliases onto injuries/expression; aliases
         # only appear on dict payloads, but keep collection symmetric if a

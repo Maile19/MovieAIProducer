@@ -1532,10 +1532,13 @@ def _sanitize_cast_for_generation(
         for c in chars_data
         if isinstance(c, dict) and str(c.get("name") or "").strip()
     ]
-    extra_terms = [
-        str(getattr(project, "title", "") or "").strip(),
-        str(settings_dict.get("setting") or "").strip(),
-    ]
+    from backend.app.domain.canon_sanitizer import collect_project_lore_terms
+
+    extra_terms = collect_project_lore_terms(
+        project={"title": getattr(project, "title", ""), "settings": settings_dict},
+        treatment=treatment if isinstance(treatment, dict) else None,
+        characters=chars_data,
+    )
     for entry in chars_data:
         if isinstance(entry, dict):
             sanitize_imported_character_payload(

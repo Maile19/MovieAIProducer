@@ -299,11 +299,15 @@ def _optimize_payload(
 
     from backend.app.domain.canon_sanitizer import (
         collect_foreign_character_references,
+        collect_project_lore_terms,
         ensure_sentence_casing,
+        find_pre_existing_lore_damage,
         scrub_foreign_lore_text,
     )
 
     _treatment_obj = data.get("treatment") or (data.get("data") or {}).get("treatment") or {}
+    _bible_obj = data.get("bible") or (data.get("data") or {}).get("bible") or {}
+    raw_scenes = data.get("scenes") or storyline.get("scenes") or []
     _active_premise = " ".join(
         part
         for part in (
@@ -315,10 +319,14 @@ def _optimize_payload(
         )
         if part
     )
-    _extra_allowed_terms = [
-        str(project.get("title") if isinstance(project, dict) else "" or "").strip(),
-        str(storyline.get("title") if isinstance(storyline, dict) else "" or "").strip(),
-    ]
+    project_lore_terms = collect_project_lore_terms(
+        project=project if isinstance(project, dict) else None,
+        storyline=storyline if isinstance(storyline, dict) else None,
+        treatment=_treatment_obj if isinstance(_treatment_obj, dict) else None,
+        bible=_bible_obj if isinstance(_bible_obj, dict) else None,
+        scenes=raw_scenes if isinstance(raw_scenes, list) else None,
+        characters=clean_chars,
+    )
     lore_drift_findings: List[Dict[str, Any]] = []
     lore_damage_findings: List[Dict[str, Any]] = []
     if official_roster:
@@ -339,7 +347,7 @@ def _optimize_payload(
                 ],
                 official_roster,
                 active_premise=_active_premise,
-                extra_allowed_terms=_extra_allowed_terms,
+                extra_allowed_terms=project_lore_terms,
                 include_standalone=False,
                 include_paired=False,
                 prose_texts=[
@@ -350,55 +358,59 @@ def _optimize_payload(
                     and isinstance(st.get(st_field), str)
                     and str(st.get(st_field)).strip()
                 ]
-                + [ch.get("narrative_summary")],
+                + [ch.get("narrative_summary"), ch.get("narrative_profile")],
             )
-            raw_sum = ch.get("narrative_summary")
-            if isinstance(raw_sum, str) and raw_sum.strip():
-                cleaned_sum, removed = scrub_foreign_lore_text(
-                    raw_sum,
-                    official_roster,
-                    active_premise=_active_premise,
-                    extra_allowed_terms=_extra_allowed_terms,
-                    known_foreign_names=known_foreign,
-                )
-                recased_sum = ensure_sentence_casing(cleaned_sum)
-                if recased_sum != raw_sum:
-                    ch["narrative_summary"] = recased_sum
-                if removed:
-                    for name in removed:
-                        if name not in known_foreign:
-                            known_foreign.append(name)
-                    lore_drift_findings.append(
-                        {
-                            "location": f"character:{ch['name']}.narrative_summary",
-                            "foreign_names": removed,
-                        }
+            for profile_field in ("narrative_summary", "narrative_profile"):
+                raw_sum = ch.get(profile_field)
+                if isinstance(raw_sum, str) and raw_sum.strip():
+                    damage_issue = find_pre_existing_lore_damage(raw_sum)
+                    if damage_issue:
+                        lore_damage_findings.append(
+                            {
+                                "location": f"character:{ch['name']}.{profile_field}",
+                                "issue": damage_issue,
+                            }
+                        )
+                    cleaned_sum, removed = scrub_foreign_lore_text(
+                        raw_sum,
+                        official_roster,
+                        active_premise=_active_premise,
+                        extra_allowed_terms=project_lore_terms,
+                        known_foreign_names=known_foreign,
                     )
+                    recased_sum = ensure_sentence_casing(cleaned_sum)
+                    if recased_sum != raw_sum:
+                        ch[profile_field] = recased_sum
+                    if removed:
+                        for name in removed:
+                            if name not in known_foreign:
+                                known_foreign.append(name)
+                        lore_drift_findings.append(
+                            {
+                                "location": f"character:{ch['name']}.{profile_field}",
+                                "foreign_names": removed,
+                            }
+                        )
             for st_idx, st in state_items:
                 for st_field in state_fields:
                     raw_st = st.get(st_field)
                     if isinstance(raw_st, str) and raw_st.strip():
-                        if st_field in ("state_label", "label") and re.search(
-                            r"\ban outsider\b", raw_st, flags=re.IGNORECASE
-                        ):
+                        damage_issue = find_pre_existing_lore_damage(
+                            raw_st,
+                            is_label=st_field in ("state_label", "label"),
+                        )
+                        if damage_issue:
                             lore_damage_findings.append(
                                 {
                                     "location": f"character:{ch['name']}.states[{st_idx}].{st_field}",
-                                    "issue": "scrub_placeholder_in_state_label",
-                                }
-                            )
-                        elif len(re.findall(r"\ban outsider\b", raw_st, flags=re.IGNORECASE)) > 1:
-                            lore_damage_findings.append(
-                                {
-                                    "location": f"character:{ch['name']}.states[{st_idx}].{st_field}",
-                                    "issue": "duplicate_scrub_placeholder",
+                                    "issue": damage_issue,
                                 }
                             )
                         cleaned_st, removed_st = scrub_foreign_lore_text(
                             raw_st,
                             official_roster,
                             active_premise=_active_premise,
-                            extra_allowed_terms=_extra_allowed_terms,
+                            extra_allowed_terms=project_lore_terms,
                             include_standalone=False,
                             include_paired=False,
                             known_foreign_names=known_foreign,
@@ -422,7 +434,6 @@ def _optimize_payload(
         if use_nested_storyline:
             storyline["project"] = copy.deepcopy(project)
 
-    raw_scenes = data.get("scenes") or storyline.get("scenes") or []
     beat_sheet = storyline.get("scene_beat_sheet", [])
     beat_map = {b.get("scene_number"): b for b in beat_sheet if isinstance(b, dict)}
     _raw_dsync_for_time = data.get("director_sync") or storyline.get("director_sync") or []
@@ -468,10 +479,18 @@ def _optimize_payload(
             sc["beat_goal"] = clean_boilerplate(beat_map[snum].get("narrative_goal", ""))
 
         if official_roster:
-            scene_allowed = [*_extra_allowed_terms, title, location]
+            scene_allowed = [*project_lore_terms, title, location]
             for lore_field in ("beat_goal", "narrative_goal", "plot_summary", "conflict"):
                 raw_val = sc.get(lore_field)
                 if isinstance(raw_val, str) and raw_val.strip():
+                    damage_issue = find_pre_existing_lore_damage(raw_val)
+                    if damage_issue:
+                        lore_damage_findings.append(
+                            {
+                                "location": f"scene:{snum}.{lore_field}",
+                                "issue": damage_issue,
+                            }
+                        )
                     cleaned_val, removed = scrub_foreign_lore_text(
                         raw_val,
                         official_roster,
@@ -614,10 +633,46 @@ def _optimize_payload(
         eb = str(entry.get("exposition_budget", "")).strip()
         if not eb or "<scene" in eb:
             entry["exposition_budget"] = f"Max 1 line exposition/visual focus: {goal}"
+        elif official_roster:
+            damage_issue = find_pre_existing_lore_damage(eb)
+            if damage_issue:
+                lore_damage_findings.append(
+                    {
+                        "location": f"director_sync:{snum}.exposition_budget",
+                        "issue": damage_issue,
+                    }
+                )
+            cleaned_eb, removed_eb = scrub_foreign_lore_text(
+                eb,
+                official_roster,
+                active_premise=_active_premise,
+                extra_allowed_terms=project_lore_terms,
+            )
+            if removed_eb:
+                entry["exposition_budget"] = cleaned_eb
+                lore_drift_findings.append(
+                    {
+                        "location": f"director_sync:{snum}.exposition_budget",
+                        "foreign_names": removed_eb,
+                    }
+                )
 
-        cam_slots = default_camera_lighting_slots(sc, backdrop_policy=entry.get("backdrop_policy"))
+        cam_slots = default_camera_lighting_slots(
+            sc,
+            backdrop_policy=entry.get("backdrop_policy"),
+            spatial_anchor=entry.get("spatial_anchor"),
+        )
         for slot_key, slot_val in cam_slots.items():
-            if not str(entry.get(slot_key) or "").strip():
+            existing_slot = str(entry.get(slot_key) or "").strip()
+            if not existing_slot:
+                entry[slot_key] = slot_val
+            elif (
+                slot_key == "lighting_key"
+                and existing_slot.upper() == "HIGH_KEY_DAYLIGHT"
+                and slot_val != "HIGH_KEY_DAYLIGHT"
+                and not entry.get("lighting_override")
+                and not sc.get("lighting_override")
+            ):
                 entry[slot_key] = slot_val
 
         normalized_dsync.append(entry)
@@ -675,6 +730,35 @@ def _optimize_payload(
             if project_total > batch_end:
                 entry_p["deferred_to_next_batch"] = True
             cleaned_plants.append(entry_p)
+        if official_roster:
+            for p_idx, p_entry in enumerate(cleaned_plants):
+                if not isinstance(p_entry, dict):
+                    continue
+                for p_field in ("plant", "payoff"):
+                    raw_p = p_entry.get(p_field)
+                    if isinstance(raw_p, str) and raw_p.strip():
+                        damage_issue = find_pre_existing_lore_damage(raw_p)
+                        if damage_issue:
+                            lore_damage_findings.append(
+                                {
+                                    "location": f"plant_and_payoff_map[{p_idx}].{p_field}",
+                                    "issue": damage_issue,
+                                }
+                            )
+                        cleaned_p, removed_p = scrub_foreign_lore_text(
+                            raw_p,
+                            official_roster,
+                            active_premise=_active_premise,
+                            extra_allowed_terms=project_lore_terms,
+                        )
+                        if removed_p:
+                            p_entry[p_field] = cleaned_p
+                            lore_drift_findings.append(
+                                {
+                                    "location": f"plant_and_payoff_map[{p_idx}].{p_field}",
+                                    "foreign_names": removed_p,
+                                }
+                            )
         data["plant_and_payoff_map"] = copy.deepcopy(cleaned_plants)
         if use_nested_storyline:
             storyline["plant_and_payoff_map"] = copy.deepcopy(cleaned_plants)

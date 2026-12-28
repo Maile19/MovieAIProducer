@@ -4455,25 +4455,36 @@ OUTPUT SCHEMA (STRICT valid JSON only):
 
         # Scrub foreign cross-universe lore on bank-imported characters against
         # the active roster + premise before prompt injection.
-        from backend.app.domain.canon_sanitizer import sanitize_imported_character_payload
+        from backend.app.domain.canon_sanitizer import (
+            collect_project_lore_terms,
+            sanitize_imported_character_payload,
+        )
         from backend.app.domain.storyline_template import dialogue_mode_for_name
 
         _active_roster = [e["name"] for e in entries]
         _ctx_premise = ""
-        _ctx_title = ""
+        _ctx_extra_terms: list[str] = []
         if isinstance(project_context, ProjectNarrativeContext):
             _ctx_premise = f"{project_context.synopsis} {project_context.world_setting}".strip()
-            _ctx_title = str(project_context.title or "")
+            _ctx_extra_terms = collect_project_lore_terms(
+                extra_terms=[str(project_context.title or ""), str(project_context.world_setting or "")]
+            )
         elif isinstance(project_context, dict):
             _ctx_premise = f"{project_context.get('synopsis') or ''} {project_context.get('world_setting') or ''}".strip()
-            _ctx_title = str(project_context.get("title") or "")
+            _ctx_extra_terms = collect_project_lore_terms(
+                project=project_context,
+                treatment=project_context.get("treatment") if isinstance(project_context.get("treatment"), dict) else None,
+                bible=project_context.get("bible") if isinstance(project_context.get("bible"), dict) else None,
+                scenes=project_context.get("scenes") if isinstance(project_context.get("scenes"), list) else None,
+                characters=entries,
+            )
         for entry in entries:
             if entry.get("imported_from_bank_id"):
                 sanitize_imported_character_payload(
                     entry,
                     _active_roster,
                     active_premise=_ctx_premise,
-                    extra_allowed_terms=[_ctx_title],
+                    extra_allowed_terms=_ctx_extra_terms,
                 )
             if not entry.get("dialogue_mode"):
                 entry["dialogue_mode"] = dialogue_mode_for_name(

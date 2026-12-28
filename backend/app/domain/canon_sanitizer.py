@@ -798,7 +798,22 @@ _LORE_NON_NAME_WORDS: frozenset[str] = frozenset(
         "western", "ancient", "old", "new", "first", "second", "third", "final",
         "former", "deceased", "fallen", "broken", "sacred", "dark", "black",
         "white", "red", "gold", "silver", "crimson", "obsidian", "ash",
-        # Days / months
+        "directorate", "academy", "flight", "division", "corps", "squadron",
+        "regiment", "battalion", "brigade", "fleet", "command", "headquarters",
+        "institute", "ministry", "bureau", "agency", "federation", "alliance",
+        "coalition", "syndicate", "consortium", "corporation", "authority",
+        "commission", "foundation", "union", "legion", "vanguard", "garrison",
+        "unit", "squad", "team", "wing", "sector", "district", "ward",
+        "station", "base", "outpost", "hangar", "bunker", "facility",
+        "complex", "center", "centre", "lab", "laboratory", "observatory",
+        "terminal", "dock", "port", "harbor", "harbour", "city", "town",
+        "village", "prefecture", "province", "region", "zone", "island",
+        "valley", "ridge", "peak", "bay", "bridge", "gate", "plaza", "square",
+        "street", "avenue", "road", "alley", "market", "shrine", "hospital",
+        "clinic", "school", "university", "college", "campus", "mech",
+        "frame", "rig", "suit", "armor", "armour", "core", "reactor",
+        "system", "network", "protocol", "program", "project", "initiative",
+        "operation", "orbital", "skyline",
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
         "sunday", "january", "february", "march", "april", "june", "july",
         "august", "september", "october", "november", "december",
@@ -808,6 +823,7 @@ _LORE_NON_NAME_WORDS: frozenset[str] = frozenset(
 _POSSESSIVE_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})(?:'s|’s)\b")
 _PAIRED_NAMES_RE = re.compile(r"\b([A-Z][a-z]{2,})\s+and\s+([A-Z][a-z]{2,})\b")
 _PROPER_NAME_RE = re.compile(r"\b([A-Z][a-z]{2,})\b")
+_UNIT_SUFFIX_RE = re.compile(r"-(?:\d+|[IVX]+)\b")
 _DETERMINER_WORDS: frozenset[str] = frozenset(
     {
         "the", "a", "an", "this", "that", "these", "those", "his", "her",
@@ -815,6 +831,121 @@ _DETERMINER_WORDS: frozenset[str] = frozenset(
         "no", "another",
     }
 )
+_ORG_PLACE_SUFFIX_WORDS: frozenset[str] = frozenset(
+    {
+        "academy", "directorate", "division", "corps", "squadron", "regiment",
+        "battalion", "brigade", "fleet", "command", "headquarters", "institute",
+        "ministry", "bureau", "agency", "federation", "alliance", "coalition",
+        "syndicate", "consortium", "corporation", "authority", "commission",
+        "foundation", "union", "legion", "vanguard", "garrison", "unit",
+        "squad", "team", "wing", "sector", "district", "ward", "station",
+        "base", "outpost", "hangar", "bunker", "facility", "complex", "center",
+        "centre", "lab", "laboratory", "observatory", "terminal", "dock",
+        "port", "harbor", "harbour", "city", "town", "village", "prefecture",
+        "province", "region", "zone", "island", "valley", "ridge", "peak",
+        "bay", "bridge", "gate", "plaza", "square", "street", "avenue",
+        "road", "alley", "market", "shrine", "hospital", "clinic", "school",
+        "university", "college", "campus", "mech", "frame", "rig", "core",
+        "reactor", "system", "network", "protocol", "program", "project",
+        "initiative", "operation", "citadel", "sanctum", "temple", "cathedral",
+        "tower", "fortress", "keep", "hall", "chamber", "order", "council",
+        "empire", "kingdom", "republic", "house", "clan", "guild", "skyline",
+    }
+)
+_LOCATION_PREPOSITIONS: frozenset[str] = frozenset(
+    {
+        "in", "across", "throughout", "inside", "outside", "around", "near",
+        "above", "below", "over", "under", "within", "beyond", "toward",
+        "towards",
+    }
+)
+_TRUST_NOUNS: frozenset[str] = frozenset(
+    {
+        "faith", "trust", "belief", "confidence", "confide", "confided",
+        "invest", "invested", "interest", "interested",
+    }
+)
+_PLACEHOLDER_LEAK_RE = re.compile(r"\ban outsider\b", re.IGNORECASE)
+
+
+def _extract_terms_from_value(value: Any, out: list[str]) -> None:
+    if isinstance(value, str):
+        clean = value.strip()
+        if clean:
+            out.append(clean)
+        return
+    if isinstance(value, dict):
+        for key in ("name", "title", "term", "label", "value"):
+            sub = value.get(key)
+            if isinstance(sub, str) and sub.strip():
+                out.append(sub.strip())
+        return
+    if isinstance(value, (list, tuple, set)):
+        for item in value:
+            _extract_terms_from_value(item, out)
+
+
+def collect_project_lore_terms(
+    *,
+    project: dict[str, Any] | None = None,
+    storyline: dict[str, Any] | None = None,
+    treatment: dict[str, Any] | None = None,
+    bible: dict[str, Any] | None = None,
+    scenes: Iterable[dict[str, Any]] | None = None,
+    characters: Iterable[dict[str, Any]] | None = None,
+    extra_terms: Iterable[str] | None = None,
+) -> list[str]:
+    terms: list[str] = []
+    scalar_keys = (
+        "title", "premise", "synopsis", "logline", "setting", "world_setting",
+        "genre", "lore", "rules",
+    )
+    list_keys = (
+        "glossary", "lore_allowlist", "allowed_terms", "factions", "locations",
+        "entities", "units", "organizations", "mechs",
+    )
+    sources: list[dict[str, Any]] = []
+    for obj in (project, storyline, treatment, bible):
+        if isinstance(obj, dict):
+            sources.append(obj)
+            if isinstance(obj.get("settings"), dict):
+                sources.append(obj["settings"])
+            if isinstance(obj.get("world_rules"), dict):
+                sources.append(obj["world_rules"])
+    for src in sources:
+        for key in scalar_keys:
+            _extract_terms_from_value(src.get(key), terms)
+        for key in list_keys:
+            _extract_terms_from_value(src.get(key), terms)
+        props = src.get("props")
+        if isinstance(props, list):
+            for prop in props:
+                if isinstance(prop, dict):
+                    _extract_terms_from_value(prop.get("name") or prop.get("title"), terms)
+    for sc in scenes or ():
+        if isinstance(sc, dict):
+            for key in ("location", "title"):
+                _extract_terms_from_value(sc.get(key), terms)
+    for ch in characters or ():
+        if isinstance(ch, dict):
+            for key in ("faction", "affiliation", "unit", "designation", "origin", "title"):
+                _extract_terms_from_value(ch.get(key), terms)
+    for term in extra_terms or ():
+        _extract_terms_from_value(term, terms)
+    return list(dict.fromkeys(terms))
+
+
+def find_pre_existing_lore_damage(text: str | None, *, is_label: bool = False) -> str | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    matches = _PLACEHOLDER_LEAK_RE.findall(text)
+    if not matches:
+        return None
+    if is_label:
+        return "scrub_placeholder_in_state_label"
+    if len(matches) > 1:
+        return "duplicate_scrub_placeholder"
+    return "scrub_placeholder_leak"
 
 
 def _build_allowed_lore_tokens(
@@ -887,29 +1018,38 @@ def extract_foreign_character_references(
         if re.search(rf"(?<!\w){re.escape(clean)}(?!\w)", src):
             _record(clean)
 
-    # 1. Possessives anywhere in text (e.g. "Kaelen's deceased master")
     for m in _POSSESSIVE_NAME_RE.finditer(src):
+        if _UNIT_SUFFIX_RE.match(src[m.end():]):
+            continue
         _record(m.group(1))
 
-    # 2. Paired proper names (e.g. "Kaelen and Seraphine")
     if include_paired:
         for m in _PAIRED_NAMES_RE.finditer(src):
             _record(m.group(1))
             _record(m.group(2))
 
-    # 3. Mid-sentence capitalized words in prose. Skip sentence-initial
-    # words, words after ':'/'[' stage tags, and title-cased ordinary
-    # concepts introduced by a determiner ("for the Awakening").
     if include_standalone:
         for m in _PROPER_NAME_RE.finditer(src):
             cand = m.group(1)
             if cand.lower() in allowed:
                 continue
+            if _UNIT_SUFFIX_RE.match(src[m.end():]):
+                continue
             before = src[: m.start()].rstrip()
             if not before or before[-1] in ".!?:[\n":
                 continue
             prev_match = re.search(r"([A-Za-z']+)$", before)
-            if prev_match and prev_match.group(1).lower() in _DETERMINER_WORDS:
+            if prev_match:
+                prev_word = prev_match.group(1).lower()
+                if prev_word in _DETERMINER_WORDS:
+                    continue
+                if prev_word in _LOCATION_PREPOSITIONS:
+                    earlier = before[: prev_match.start()].rstrip()
+                    earlier_match = re.search(r"([A-Za-z']+)$", earlier)
+                    if not (earlier_match and earlier_match.group(1).lower() in _TRUST_NOUNS):
+                        continue
+            after_match = re.match(r"[ \t]+([A-Z][a-z]{2,})\b", src[m.end():])
+            if after_match and after_match.group(1).lower() in _ORG_PLACE_SUFFIX_WORDS:
                 continue
             _record(cand)
 
