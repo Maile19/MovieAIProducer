@@ -20,6 +20,7 @@ import {
   Wand2,
   Compass,
   Lock,
+  Download,
 } from "lucide-react";
 import {
   Scene,
@@ -27,6 +28,7 @@ import {
   api,
   getErrorMessage,
   sanitizeSceneKeyframeUrl,
+  ManualFlowPackage,
   FlowProxyStatus,
   DirectorPolishResult,
   DirectorPolishTake,
@@ -376,6 +378,62 @@ export default function SceneDetailDrawer({
   const [compileMode, setCompileMode] = useState<CompileMode>("single_block");
   const [compileScope, setCompileScope] = useState<CompileScope>("scene");
   const [copiedSegmentIndex, setCopiedSegmentIndex] = useState<number | null>(null);
+  const [manualFlowPkg, setManualFlowPkg] = useState<ManualFlowPackage | null>(null);
+  const [isLoadingManualFlow, setIsLoadingManualFlow] = useState(false);
+  const [manualFlowTab, setManualFlowTab] = useState<"visual" | "audio">("visual");
+  const [isDownloadingManualBundle, setIsDownloadingManualBundle] = useState(false);
+  const [manualBundleFeedback, setManualBundleFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!scene?.id || !scene?.project_id || !compilerAccordionOpen) return;
+    let cancelled = false;
+    setIsLoadingManualFlow(true);
+    api.export
+      .getManualFlowPackage(scene.project_id, scene.id)
+      .then((res) => {
+        if (!cancelled && res?.data) setManualFlowPkg(res.data);
+      })
+      .catch(() => {
+        if (!cancelled) setManualFlowPkg(null);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingManualFlow(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [scene?.id, scene?.project_id, compilerAccordionOpen, shotsRefreshKey]);
+
+  const handleCopyAndDownloadManualFlow = async () => {
+    if (!manualFlowPkg || !scene?.project_id || isDownloadingManualBundle) return;
+    setIsDownloadingManualBundle(true);
+    setManualBundleFeedback(null);
+    let copied = false;
+    try {
+      await copyTextToClipboard(manualFlowPkg.visual_prompt);
+      copied = true;
+    } catch {
+      copied = false;
+    }
+    try {
+      const zipName = await api.export.downloadManualFlowBundle(
+        scene.project_id,
+        scene.id,
+        scene.scene_number
+      );
+      const msg = copied
+        ? `Visual prompt copied & ${zipName} downloaded`
+        : `Downloaded ${zipName} (clipboard copy blocked)`;
+      setManualBundleFeedback(msg);
+      showToast(copied ? "completed" : "error", msg);
+    } catch (err) {
+      const msg = getErrorMessage(err, "Manual Flow bundle download failed");
+      setManualBundleFeedback(msg);
+      showToast("error", msg);
+    } finally {
+      setIsDownloadingManualBundle(false);
+    }
+  };
 
   useEffect(() => {
     isGeneratingPreviewRef.current = isGeneratingPreview;
@@ -2904,6 +2962,154 @@ export default function SceneDetailDrawer({
                   <div className="p-3 rounded-lg bg-canvas border border-border text-[11px] text-obsidian-primary leading-relaxed selection:bg-amber-500/30 max-h-36 overflow-y-auto">
                     {getEngineCompiledPrompt()}
                   </div>
+                )}
+              </div>
+
+              <div className="pt-3 border-t border-border space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-bold uppercase tracking-wider text-obsidian-primary">
+                      Manual Flow Package
+                    </span>
+                    {isLoadingManualFlow && <Loader2 className="w-3 h-3 animate-spin text-amber-400" />}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopyAndDownloadManualFlow}
+                    disabled={!manualFlowPkg || isDownloadingManualBundle}
+                    className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300 hover:bg-amber-500/25 text-[11px] font-medium disabled:opacity-50"
+                  >
+                    {isDownloadingManualBundle ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Download className="w-3 h-3" />
+                    )}
+                    <span>Copy Visual Prompt + Download Bundle (.zip)</span>
+                  </button>
+                </div>
+
+                {manualBundleFeedback && (
+                  <div
+                    role="status"
+                    className="px-2.5 py-1.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-[11px]"
+                  >
+                    {manualBundleFeedback}
+                  </div>
+                )}
+
+                {manualFlowPkg && (
+                  <>
+                    <div className="space-y-1.5">
+                      <div className="text-[10px] uppercase tracking-wider text-obsidian-muted">
+                        Scene Cast &amp; Reference Readiness ({manualFlowPkg.detected_entities.length})
+                      </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                        {manualFlowPkg.detected_entities.map((ent, idx) => {
+                          const availableRefs = ent.ref_assets.filter((r) => !r.missing && r.url);
+                          return (
+                            <div
+                              key={`${ent.name}-${idx}`}
+                              className="p-2 rounded bg-canvas border border-border flex items-start justify-between gap-2 text-[11px]"
+                            >
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="font-semibold text-obsidian-primary truncate">
+                                    {ent.name}
+                                  </span>
+                                  {ent.state_code && (
+                                    <span className="px-1 py-0.5 rounded bg-panel border border-border text-[9px] font-mono text-obsidian-muted">
+                                      {ent.state_code}
+                                    </span>
+                                  )}
+                                </div>
+                                {ent.missing_assets.length > 0 ? (
+                                  <div className="text-[10px] text-amber-300 flex items-center gap-1">
+                                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {ent.missing_assets.includes("character_sheet")
+                                        ? "Missing character sheet"
+                                        : `Missing: ${ent.missing_assets.join(", ")}`}
+                                    </span>
+                                  </div>
+                                ) : (
+                                  <div className="text-[10px] text-emerald-400">
+                                    {availableRefs.length} reference file(s) ready
+                                  </div>
+                                )}
+                              </div>
+                              {availableRefs[0]?.url && (
+                                <img
+                                  src={availableRefs[0].url}
+                                  alt={ent.name}
+                                  className="w-9 h-9 rounded object-cover border border-border shrink-0"
+                                />
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center flex-wrap gap-1.5 text-[10px]">
+                      <span className="px-1.5 py-0.5 rounded bg-canvas border border-border text-obsidian-muted">
+                        Total: {manualFlowPkg.duration_audit.total_seconds}s
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-canvas border border-border text-obsidian-muted">
+                        Intra-shot beats: {manualFlowPkg.duration_audit.intra_shot_beats.length}
+                      </span>
+                      {manualFlowPkg.duration_audit.short_shots.length > 0 ? (
+                        <span className="px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-300">
+                          {manualFlowPkg.duration_audit.short_shots.length} shot(s) &lt; {manualFlowPkg.duration_audit.min_clip_seconds}s
+                        </span>
+                      ) : (
+                        <span className="px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-300">
+                          All shots &ge; {manualFlowPkg.duration_audit.min_clip_seconds}s
+                        </span>
+                      )}
+                    </div>
+
+                    {manualFlowPkg.duration_audit.trim_notes.length > 0 && (
+                      <div className="p-2 rounded bg-amber-500/10 border border-amber-500/30 text-[10px] text-amber-200 space-y-0.5">
+                        {manualFlowPkg.duration_audit.trim_notes.map((note, idx) => (
+                          <div key={idx}>{note}</div>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1 border-b border-border pb-1">
+                        <button
+                          type="button"
+                          onClick={() => setManualFlowTab("visual")}
+                          className={cn(
+                            "px-2 py-1 rounded text-[11px] font-medium",
+                            manualFlowTab === "visual"
+                              ? "bg-amber-500/15 text-amber-300 border border-amber-500/40"
+                              : "text-obsidian-muted hover:text-obsidian-primary"
+                          )}
+                        >
+                          Clean Visual Prompt
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setManualFlowTab("audio")}
+                          className={cn(
+                            "px-2 py-1 rounded text-[11px] font-medium",
+                            manualFlowTab === "audio"
+                              ? "bg-amber-500/15 text-amber-300 border border-amber-500/40"
+                              : "text-obsidian-muted hover:text-obsidian-primary"
+                          )}
+                        >
+                          Audio &amp; Edit Cue Sheet
+                        </button>
+                      </div>
+                      <div className="p-2.5 rounded bg-canvas border border-border text-[11px] text-obsidian-primary leading-relaxed max-h-36 overflow-y-auto whitespace-pre-wrap">
+                        {manualFlowTab === "visual"
+                          ? manualFlowPkg.visual_prompt
+                          : manualFlowPkg.audio_cue_sheet.formatted_text || "(no audio cues)"}
+                      </div>
+                    </div>
+                  </>
                 )}
               </div>
             </div>

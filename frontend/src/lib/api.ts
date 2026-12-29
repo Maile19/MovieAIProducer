@@ -9,6 +9,54 @@ import type {
   ExportPipelineVariant,
 } from "./exportPipeline";
 
+export interface ManualFlowRefAsset {
+  kind: string;
+  slot?: string | null;
+  filename: string;
+  url: string | null;
+  missing: boolean;
+}
+
+export interface ManualFlowEntity {
+  character_id: string | null;
+  name: string;
+  role: string;
+  state_code: string | null;
+  visual_anchor: string;
+  match_source: string;
+  ref_assets: ManualFlowRefAsset[];
+  missing_assets: string[];
+}
+
+export interface ManualFlowPackage {
+  project_id: string;
+  scene_id: string;
+  scene_number: number;
+  slugline: string;
+  visual_prompt: string;
+  negative_prompt: string;
+  audio_cue_sheet: {
+    cues: Array<Record<string, unknown>>;
+    formatted_text: string;
+  };
+  detected_entities: ManualFlowEntity[];
+  shot_keyframes: Array<{
+    shot_number: number;
+    filename: string;
+    url: string | null;
+    missing: boolean;
+  }>;
+  duration_audit: {
+    total_seconds: number;
+    min_clip_seconds: number;
+    short_shots: Array<{ shot_number: number; duration_seconds: number; reason: string }>;
+    intra_shot_beats: Array<{ shot_number: number; beat_index: number; duration_seconds: number; parent_shot_duration: number }>;
+    packed_clips: Array<{ shot_numbers: number[]; duration_seconds: number }>;
+    trim_notes: string[];
+  };
+  asset_count: number;
+}
+
 export interface User {
   id: string;
   email: string;
@@ -3284,6 +3332,51 @@ export const api = {
       return apiRequest<string>(
         `/projects/${projectId}/subtitles?format=${format}&include_sfx=${includeSfx ? "true" : "false"}`
       );
+    },
+    getManualFlowPackage: async (
+      projectId: string,
+      sceneId: string
+    ): Promise<{ data: ManualFlowPackage }> => {
+      return apiRequest<{ data: ManualFlowPackage }>(
+        `/projects/${projectId}/scenes/${sceneId}/manual-flow-package`
+      );
+    },
+    downloadManualFlowBundle: async (
+      projectId: string,
+      sceneId: string,
+      sceneNumber?: number
+    ): Promise<string> => {
+      const baseUrl = getApiBaseUrl();
+      const url = `${baseUrl}/projects/${projectId}/scenes/${sceneId}/manual-flow-bundle.zip`;
+      const response = await fetch(url, {
+        method: "GET",
+        credentials: "include",
+      });
+      if (!response.ok) {
+        let errorDetail = response.statusText || "Failed to download manual Flow bundle";
+        try {
+          const errJson = await response.json();
+          errorDetail = getErrorMessage(errJson, errorDetail);
+        } catch {
+          // ignore
+        }
+        throw new ApiError(response.status, errorDetail, "MANUAL_FLOW_BUNDLE_FAILED");
+      }
+      const cd = response.headers.get("Content-Disposition") || "";
+      const fnMatch = cd.match(/filename="?([^";\n]+)"?/i);
+      const pad = String(sceneNumber ?? 1).padStart(2, "0");
+      const filename = fnMatch?.[1]?.trim() || `scene${pad}_manual_flow_bundle.zip`;
+      const blob = await response.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = blobUrl;
+      anchor.download = filename;
+      anchor.style.display = "none";
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+      return filename;
     },
   },
 

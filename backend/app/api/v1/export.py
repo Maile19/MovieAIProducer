@@ -1,9 +1,12 @@
 from datetime import datetime, timezone
+import io
+import json
 from typing import Any, Dict, Optional
 import uuid
+import zipfile
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -38,6 +41,7 @@ from backend.app.infrastructure.database.models.character import (
     CharacterModel,
     CharacterStateModel,
 )
+from backend.app.infrastructure.database.models.pipeline import AssetModel
 from backend.app.infrastructure.database.models.project import (
     MasterProductionBibleModel,
     ProjectModel,
@@ -1130,3 +1134,221 @@ async def get_project_character_asset_integrity(
         for st in all_states:
             states_by_char.setdefault(st.character_id, []).append(st)
     return {"data": audit_character_state_assets(str(project.id), chars, states_by_char)}
+
+
+async def _load_manual_flow_package(
+    project_id: str,
+    scene_id: str,
+    current_user: UserModel,
+    session: AsyncSession,
+) -> Dict[str, Any]:
+    from backend.app.domain.manual_flow_package import build_manual_flow_package
+
+    project = await _resolve_project(project_id, session, current_user=current_user)
+    try:
+        scene_uuid = uuid.UUID(scene_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Scene not found")
+
+    scene = (
+        await session.execute(
+            select(SceneModel).where(
+                SceneModel.id == scene_uuid, SceneModel.project_id == project.id
+            )
+        )
+    ).scalar_one_or_none()
+    if scene is None:
+        raise HTTPException(status_code=404, detail="Scene not found")
+
+    shots = list(
+        (
+            await session.execute(
+                select(ShotModel)
+                .where(ShotModel.scene_id == scene.id)
+                .order_by(ShotModel.shot_number.asc())
+            )
+        ).scalars().all()
+    )
+    bible = (
+        await session.execute(
+            select(MasterProductionBibleModel)
+            .where(MasterProductionBibleModel.project_id == project.id)
+            .order_by(MasterProductionBibleModel.version.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    chars = list(
+        (
+            await session.execute(
+                select(CharacterModel)
+                .where(CharacterModel.project_id == project.id)
+                .order_by(CharacterModel.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    char_ids = [c.id for c in chars]
+    states_by_char: dict[str, list[dict[str, Any]]] = {}
+    if char_ids:
+        all_states = (
+            await session.execute(
+                select(CharacterStateModel).where(
+                    CharacterStateModel.character_id.in_(char_ids)
+                )
+            )
+        ).scalars().all()
+        for st in all_states:
+            states_by_char.setdefault(str(st.character_id), []).append(
+                {
+                    "id": str(st.id),
+                    "state_code": st.state_code,
+                    "state_label": st.state_label,
+                    "wardrobe": st.wardrobe,
+                    "injuries_and_wear": st.injuries_and_wear,
+                    "expression_anchor": st.expression_anchor,
+                    "image_url": st.image_url,
+                }
+            )
+    shot_ids = [s.id for s in shots]
+    assets: list[dict[str, Any]] = []
+    if shot_ids:
+        asset_rows = (
+            await session.execute(
+                select(AssetModel).where(
+                    AssetModel.project_id == project.id,
+                    AssetModel.shot_id.in_(shot_ids),
+                )
+            )
+        ).scalars().all()
+        assets = [
+            {
+                "id": str(a.id),
+                "shot_id": str(a.shot_id) if a.shot_id else None,
+                "asset_type": a.asset_type,
+                "storage_key": a.storage_key,
+                "mime_type": a.mime_type,
+            }
+            for a in asset_rows
+        ]
+
+    return build_manual_flow_package(
+        project={
+            "id": str(project.id),
+            "title": project.title,
+            "aspect_ratio": project.aspect_ratio,
+            "target_style_code": project.target_style_code,
+            "settings": project.settings if isinstance(project.settings, dict) else {},
+        },
+        bible={
+            "style_parameters": bible.style_parameters if bible and isinstance(bible.style_parameters, dict) else {},
+            "world_rules": bible.world_rules if bible and isinstance(bible.world_rules, dict) else {},
+        }
+        if bible
+        else None,
+        scene={
+            "id": str(scene.id),
+            "act_number": scene.act_number,
+            "scene_number": scene.scene_number,
+            "slugline": scene.slugline,
+            "narrative_goal": scene.narrative_goal,
+            "duration_target": scene.duration_target,
+            "scene_metadata": scene.scene_metadata if isinstance(scene.scene_metadata, dict) else {},
+        },
+        shots=[
+            {
+                "id": str(s.id),
+                "shot_number": s.shot_number,
+                "duration_seconds": s.duration_seconds,
+                "camera_code": s.camera_code,
+                "lens_code": s.lens_code,
+                "comp_code": s.comp_code,
+                "light_code": s.light_code,
+                "act_code": s.act_code,
+                "speed_code": s.speed_code,
+                "dialogue": s.dialogue,
+                "transition_type": s.transition_type,
+                "fg_bg_layers": s.fg_bg_layers if isinstance(s.fg_bg_layers, dict) else {},
+            }
+            for s in shots
+        ],
+        characters=[
+            {
+                "id": str(c.id),
+                "name": c.name,
+                "role": c.role,
+                "base_prompt": c.base_prompt,
+                "closeup_image_url": c.closeup_image_url,
+                "front_image_url": c.front_image_url,
+                "three_quarter_image_url": c.three_quarter_image_url,
+                "side_image_url": c.side_image_url,
+                "back_image_url": c.back_image_url,
+                "tpose_image_url": c.tpose_image_url,
+                "action_image_url": c.action_image_url,
+                "expression_image_url": c.expression_image_url,
+            }
+            for c in chars
+        ],
+        states_by_char=states_by_char,
+        assets=assets,
+    )
+
+
+@router.get("/projects/{project_id}/scenes/{scene_id}/manual-flow-package", status_code=status.HTTP_200_OK)
+async def get_manual_flow_package(
+    project_id: str,
+    scene_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Dict[str, Any]:
+    return {"data": await _load_manual_flow_package(project_id, scene_id, current_user, session)}
+
+
+@router.get("/projects/{project_id}/scenes/{scene_id}/manual-flow-bundle.zip", status_code=status.HTTP_200_OK)
+async def download_manual_flow_bundle(
+    project_id: str,
+    scene_id: str,
+    current_user: UserModel = Depends(get_current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    from backend.app.domain.manual_flow_package import resolve_local_media_path
+
+    pkg = await _load_manual_flow_package(project_id, scene_id, current_user, session)
+    scene_num = int(pkg["scene_number"])
+    prefix = f"scene{scene_num:02d}"
+
+    buf = io.BytesIO()
+    included_files: list[str] = []
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        visual_name = f"{prefix}_visual_prompt.txt"
+        zf.writestr(visual_name, pkg["visual_prompt"])
+        included_files.append(visual_name)
+
+        audio_name = f"{prefix}_audio_cues.txt"
+        zf.writestr(audio_name, pkg["audio_cue_sheet"]["formatted_text"] or "(no audio cues)")
+        included_files.append(audio_name)
+
+        manifest_name = f"{prefix}_manifest.json"
+        zf.writestr(manifest_name, json.dumps(pkg, indent=2, ensure_ascii=False))
+        included_files.append(manifest_name)
+
+        seen_names: set[str] = set(included_files)
+        candidates: list[dict[str, Any]] = [*pkg["shot_keyframes"]]
+        for ent in pkg["detected_entities"]:
+            candidates.extend(ent.get("ref_assets") or [])
+
+        for item in candidates:
+            if item.get("missing") or not item.get("url"):
+                continue
+            fname = str(item.get("filename") or "").strip()
+            if not fname or fname in seen_names:
+                continue
+            disk_path = resolve_local_media_path(item["url"])
+            if disk_path is not None:
+                zf.write(disk_path, arcname=fname)
+                seen_names.add(fname)
+                included_files.append(fname)
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{prefix}_manual_flow_bundle.zip"'},
+    )
