@@ -4467,7 +4467,19 @@ OUTPUT SCHEMA (STRICT valid JSON only):
         if isinstance(project_context, ProjectNarrativeContext):
             _ctx_premise = f"{project_context.synopsis} {project_context.world_setting}".strip()
             _ctx_extra_terms = collect_project_lore_terms(
-                extra_terms=[str(project_context.title or ""), str(project_context.world_setting or "")]
+                project={
+                    "title": project_context.title,
+                    "premise": project_context.synopsis,
+                    "world_setting": project_context.world_setting,
+                    "props": project_context.props,
+                },
+                scenes=project_context.storyboard_scenes,
+                characters=entries,
+                extra_terms=[
+                    str(project_context.title or ""),
+                    str(project_context.world_setting or ""),
+                    *[str(loc[0]) for loc in (project_context.ranked_locations or []) if loc],
+                ],
             )
         elif isinstance(project_context, dict):
             _ctx_premise = f"{project_context.get('synopsis') or ''} {project_context.get('world_setting') or ''}".strip()

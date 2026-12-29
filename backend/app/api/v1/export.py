@@ -673,6 +673,15 @@ async def export_project_package(
         treatment=treatment if isinstance(treatment, dict) else None,
         bible={"world_rules": bible.world_rules} if bible and isinstance(bible.world_rules, dict) else None,
         scenes=[{"slugline": sc.slugline} for sc in scenes],
+        characters=[
+            {
+                "name": c.name,
+                "role": c.role,
+                "narrative_summary": c.narrative_summary,
+            }
+            for c in characters
+        ],
+        plant_and_payoff_map=treatment.get("plant_and_payoff_map") if isinstance(treatment, dict) else None,
     )
     _export_roster = [c.name for c in characters if getattr(c, "name", None)]
 

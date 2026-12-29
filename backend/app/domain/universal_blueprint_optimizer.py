@@ -336,6 +336,10 @@ def _optimize_payload(
         bible=_bible_obj if isinstance(_bible_obj, dict) else None,
         scenes=raw_scenes if isinstance(raw_scenes, list) else None,
         characters=clean_chars,
+        plant_and_payoff_map=(
+            data.get("plant_and_payoff_map")
+            or (storyline.get("plant_and_payoff_map") if isinstance(storyline, dict) else None)
+        ),
     )
     lore_drift_findings: List[Dict[str, Any]] = []
     lore_damage_findings: List[Dict[str, Any]] = []
@@ -922,9 +926,8 @@ def _optimize_payload(
     audit_block = {
         "scrubbed_count": len(lore_drift_findings) + len(lore_damage_findings),
         "findings": lore_drift_findings,
+        "pre_existing_damage": lore_damage_findings,
     }
-    if lore_damage_findings:
-        audit_block["pre_existing_damage"] = lore_damage_findings
     data["lore_drift_audit"] = audit_block
     if use_nested_storyline:
         storyline["lore_drift_audit"] = copy.deepcopy(audit_block)

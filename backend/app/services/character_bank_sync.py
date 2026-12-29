@@ -922,14 +922,15 @@ async def clone_bank_character_to_project_async(
     target_project = (
         await session.execute(select(ProjectModel).where(ProjectModel.id == target_project_id))
     ).scalar_one_or_none()
+    _existing_char_rows = (
+        await session.execute(
+            select(CharacterModel).where(CharacterModel.project_id == target_project_id)
+        )
+    ).scalars().all()
     existing_names = [
-        str(n).strip()
-        for (n,) in (
-            await session.execute(
-                select(CharacterModel.name).where(CharacterModel.project_id == target_project_id)
-            )
-        ).all()
-        if str(n or "").strip()
+        str(getattr(c, "name", "") or "").strip()
+        for c in _existing_char_rows
+        if str(getattr(c, "name", "") or "").strip()
     ]
     if final_name and final_name not in existing_names:
         existing_names.append(final_name)
@@ -965,6 +966,14 @@ async def clone_bank_character_to_project_async(
         treatment=_target_treatment,
         bible={"world_rules": _target_bible.world_rules} if _target_bible and isinstance(_target_bible.world_rules, dict) else None,
         scenes=_target_scenes,
+        characters=[
+            {
+                "name": getattr(c, "name", ""),
+                "narrative_summary": getattr(c, "narrative_summary", ""),
+            }
+            for c in _existing_char_rows
+        ],
+        plant_and_payoff_map=_target_treatment.get("plant_and_payoff_map"),
     )
     raw_summary = bank_char.narrative_summary
     state_fields = (
@@ -1181,13 +1190,6 @@ async def resanitize_imported_characters_async(
             )
         ).all()
     ]
-    extra_terms = collect_project_lore_terms(
-        project={"title": getattr(project, "title", ""), "settings": settings_dict},
-        treatment=treatment,
-        bible={"world_rules": project_bible.world_rules} if project_bible and isinstance(project_bible.world_rules, dict) else None,
-        scenes=project_scenes,
-    )
-
     all_chars = list(
         (
             await session.execute(
@@ -1196,6 +1198,20 @@ async def resanitize_imported_characters_async(
         ).scalars().all()
     )
     official_roster = [str(c.name).strip() for c in all_chars if str(getattr(c, "name", "") or "").strip()]
+    extra_terms = collect_project_lore_terms(
+        project={"title": getattr(project, "title", ""), "settings": settings_dict},
+        treatment=treatment,
+        bible={"world_rules": project_bible.world_rules} if project_bible and isinstance(project_bible.world_rules, dict) else None,
+        scenes=project_scenes,
+        characters=[
+            {
+                "name": getattr(c, "name", ""),
+                "narrative_summary": getattr(c, "narrative_summary", ""),
+            }
+            for c in all_chars
+        ],
+        plant_and_payoff_map=treatment.get("plant_and_payoff_map") if isinstance(treatment, dict) else None,
+    )
 
     checked_count = 0
     updated: list[dict[str, Any]] = []

@@ -1538,6 +1538,7 @@ def _sanitize_cast_for_generation(
         project={"title": getattr(project, "title", ""), "settings": settings_dict},
         treatment=treatment if isinstance(treatment, dict) else None,
         characters=chars_data,
+        plant_and_payoff_map=treatment.get("plant_and_payoff_map") if isinstance(treatment, dict) else None,
     )
     for entry in chars_data:
         if isinstance(entry, dict):

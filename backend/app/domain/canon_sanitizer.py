@@ -851,13 +851,18 @@ _ORG_PLACE_SUFFIX_WORDS: frozenset[str] = frozenset(
         "initiative", "operation", "citadel", "sanctum", "temple", "cathedral",
         "tower", "fortress", "keep", "hall", "chamber", "order", "council",
         "empire", "kingdom", "republic", "house", "clan", "guild", "skyline",
+        "vault", "heist", "raid", "incident", "border", "perimeter", "corridor",
+        "tunnel", "underground", "quarter", "docks", "heights", "coast", "shore",
+        "airspace", "orbit", "ruins", "streets", "slums", "suburbs", "outskirts",
+        "metro", "subway", "rail", "line", "checkpoint", "alleyway", "warehouse",
     }
 )
 _LOCATION_PREPOSITIONS: frozenset[str] = frozenset(
     {
-        "in", "across", "throughout", "inside", "outside", "around", "near",
-        "above", "below", "over", "under", "within", "beyond", "toward",
-        "towards",
+        "in", "at", "from", "into", "onto", "across", "throughout", "inside",
+        "outside", "around", "near", "above", "below", "over", "under",
+        "within", "beyond", "toward", "towards", "through", "behind",
+        "beside", "between", "along", "past", "via",
     }
 )
 _TRUST_NOUNS: frozenset[str] = frozenset(
@@ -866,7 +871,50 @@ _TRUST_NOUNS: frozenset[str] = frozenset(
         "invest", "invested", "interest", "interested",
     }
 )
+_PERSON_RELATION_NOUNS: frozenset[str] = _TRUST_NOUNS | frozenset(
+    {
+        "protector", "guardian", "mentor", "friend", "ally", "enemy", "rival",
+        "master", "servant", "killer", "assassin", "betrayer", "brother",
+        "sister", "father", "mother", "son", "daughter", "wife", "husband",
+        "partner", "leader", "captain", "member", "fear", "hatred", "love",
+        "murder", "death", "execution", "betrayal", "portrait",
+    }
+)
+_NON_VERB_AFTER_WORDS: frozenset[str] = frozenset(
+    {
+        "and", "or", "but", "nor", "yet", "so", "when", "while", "before",
+        "until", "with", "in", "at", "on", "to", "for", "from", "by", "as",
+        "that", "which", "where", "into", "near", "over", "under", "through",
+        "during", "since", "without", "within", "across", "toward", "towards",
+    }
+)
+_WORLD_RULES_SKIP_KEYS: frozenset[str] = frozenset(
+    {"generation_meta", "_quarantined_props", "context_ingested"}
+)
 _PLACEHOLDER_LEAK_RE = re.compile(r"\ban outsider(?:[-_]\w+)?\b", re.IGNORECASE)
+
+
+def _extract_lore_terms_from_prose(text: Any, out: list[str]) -> None:
+    if not isinstance(text, str) or not text.strip():
+        return
+    for m in re.finditer(r"\b([A-Z][A-Za-z]+-(?:\d+|[IVX]+))\b", text):
+        out.append(m.group(1))
+    for m in _PROPER_NAME_RE.finditer(text):
+        cand = m.group(1)
+        if cand.lower() in _LORE_NON_NAME_WORDS:
+            continue
+        after_match = re.match(r"[ \t]+([A-Za-z][a-z]{2,})\b", text[m.end():])
+        if after_match and after_match.group(1).lower() in _ORG_PLACE_SUFFIX_WORDS:
+            out.append(cand)
+            out.append(f"{cand} {after_match.group(1)}")
+            continue
+        before = text[: m.start()].rstrip()
+        prev_match = re.search(r"([A-Za-z']+)$", before)
+        if prev_match and prev_match.group(1).lower() in _LOCATION_PREPOSITIONS:
+            earlier = before[: prev_match.start()].rstrip()
+            earlier_match = re.search(r"([A-Za-z']+)$", earlier)
+            if not (earlier_match and earlier_match.group(1).lower() in _TRUST_NOUNS):
+                out.append(cand)
 
 
 def _extract_terms_from_value(value: Any, out: list[str]) -> None:
@@ -897,6 +945,7 @@ def collect_project_lore_terms(
     bible: dict[str, Any] | None = None,
     scenes: Iterable[dict[str, Any]] | None = None,
     characters: Iterable[dict[str, Any]] | None = None,
+    plant_and_payoff_map: Iterable[dict[str, Any]] | None = None,
     extra_terms: Iterable[str] | None = None,
 ) -> list[str]:
     terms: list[str] = []
@@ -906,20 +955,29 @@ def collect_project_lore_terms(
     )
     list_keys = (
         "glossary", "lore_allowlist", "allowed_terms", "factions", "locations",
-        "entities", "units", "organizations", "mechs",
+        "entities", "units", "organizations", "mechs", "character_roster",
     )
     sources: list[dict[str, Any]] = []
+    world_rules_dicts: list[dict[str, Any]] = []
+    plant_sources: list[Any] = [plant_and_payoff_map]
     for obj in (project, storyline, treatment, bible):
         if isinstance(obj, dict):
             sources.append(obj)
+            if obj.get("plant_and_payoff_map"):
+                plant_sources.append(obj.get("plant_and_payoff_map"))
             if isinstance(obj.get("settings"), dict):
                 sources.append(obj["settings"])
                 if isinstance(obj["settings"].get("treatment"), dict):
                     sources.append(obj["settings"]["treatment"])
+                    if obj["settings"]["treatment"].get("plant_and_payoff_map"):
+                        plant_sources.append(obj["settings"]["treatment"].get("plant_and_payoff_map"))
                 if isinstance(obj["settings"].get("bible"), dict):
                     sources.append(obj["settings"]["bible"])
+                    if isinstance(obj["settings"]["bible"].get("world_rules"), dict):
+                        world_rules_dicts.append(obj["settings"]["bible"]["world_rules"])
             if isinstance(obj.get("world_rules"), dict):
                 sources.append(obj["world_rules"])
+                world_rules_dicts.append(obj["world_rules"])
     for src in sources:
         for key in scalar_keys:
             _extract_terms_from_value(src.get(key), terms)
@@ -930,14 +988,26 @@ def collect_project_lore_terms(
             for prop in props:
                 if isinstance(prop, dict):
                     _extract_terms_from_value(prop.get("name") or prop.get("title"), terms)
+    for wr in world_rules_dicts:
+        for key, val in wr.items():
+            if key not in _WORLD_RULES_SKIP_KEYS:
+                _extract_terms_from_value(val, terms)
     for sc in scenes or ():
         if isinstance(sc, dict):
             for key in ("location", "title", "slugline"):
                 _extract_terms_from_value(sc.get(key), terms)
     for ch in characters or ():
         if isinstance(ch, dict):
-            for key in ("faction", "affiliation", "unit", "designation", "origin", "title"):
+            for key in ("name", "faction", "affiliation", "unit", "designation", "origin", "title"):
                 _extract_terms_from_value(ch.get(key), terms)
+            for prose_key in ("narrative_summary", "narrative_profile"):
+                _extract_lore_terms_from_prose(ch.get(prose_key), terms)
+    for pmap in plant_sources:
+        if isinstance(pmap, (list, tuple)):
+            for item in pmap:
+                if isinstance(item, dict):
+                    for p_key in ("plant", "payoff"):
+                        _extract_lore_terms_from_prose(item.get(p_key), terms)
     for term in extra_terms or ():
         _extract_terms_from_value(term, terms)
     return list(dict.fromkeys(terms))
@@ -1062,7 +1132,28 @@ def extract_foreign_character_references(
                     earlier_match = re.search(r"([A-Za-z']+)$", earlier)
                     if not (earlier_match and earlier_match.group(1).lower() in _TRUST_NOUNS):
                         continue
-            after_match = re.match(r"[ \t]+([A-Z][a-z]{2,})\b", src[m.end():])
+                if prev_word == "of":
+                    earlier = before[: prev_match.start()].rstrip()
+                    earlier_match = re.search(r"([A-Za-z']+)$", earlier)
+                    if not (earlier_match and earlier_match.group(1).lower() in _PERSON_RELATION_NOUNS):
+                        continue
+                if prev_word == "after":
+                    tail = src[m.end():]
+                    tail_stripped = tail.lstrip(" \t")
+                    next_word_match = re.match(r"([A-Za-z']+)", tail_stripped)
+                    if (
+                        not tail_stripped
+                        or tail_stripped[0] in ".,;!?:)-—\n"
+                        or (
+                            next_word_match
+                            and (
+                                next_word_match.group(1).lower() in _NON_VERB_AFTER_WORDS
+                                or next_word_match.group(1)[0].isupper()
+                            )
+                        )
+                    ):
+                        continue
+            after_match = re.match(r"[ \t]+([A-Za-z][a-z]{2,})\b", src[m.end():])
             if after_match and after_match.group(1).lower() in _ORG_PLACE_SUFFIX_WORDS:
                 continue
             _record(cand)

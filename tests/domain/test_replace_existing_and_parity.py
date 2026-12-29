@@ -125,7 +125,11 @@ def test_states_lore_scrubbing_and_eclipse_time_of_day() -> None:
         dirty_payload, variant="canonical_root", strict_certification=True
     )
     assert optimized["scenes"][0]["time_of_day"] == "ECLIPSE"
-    assert optimized["lore_drift_audit"] == {"scrubbed_count": 0, "findings": []}
+    assert optimized["lore_drift_audit"] == {
+        "scrubbed_count": 0,
+        "findings": [],
+        "pre_existing_damage": [],
+    }
 
 
 def test_characters_present_reconciles_unambiguous_first_names() -> None:

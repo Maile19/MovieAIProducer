@@ -604,3 +604,77 @@ def test_lore_allowlist_parity_across_plot_summary_payoff_and_audit_leaks() -> N
     leaks = {entry["location"] for entry in audit.get("pre_existing_damage") or []}
     assert "scene:1.plot_summary" in leaks
     assert audit["scrubbed_count"] == len(audit["findings"]) + len(audit["pre_existing_damage"])
+
+
+def test_preposition_and_attributive_lore_preservation_and_audit_reconciliation() -> None:
+    assert extract_foreign_character_references(
+        "A botched Shinjuku vault heist left her vanished after Shinjuku with the clearest memory of Shinjuku.",
+        ["Nao Shimizu"],
+    ) == []
+    assert extract_foreign_character_references(
+        "Vanished after Kaelen betrayed the squadron and became protector of Kaelen.",
+        ["Nao Shimizu"],
+    ) == ["Kaelen"]
+
+    payload = {
+        "project": {"id": "p-shinjuku", "title": "Neon Rain"},
+        "characters": [
+            {
+                "character_id": "char-nao",
+                "name": "Nao Shimizu",
+                "role": "PROTAGONIST",
+                "narrative_summary": "Courier who survived the fall in Shinjuku.",
+                "voice_dna_profile": "calm alto",
+                "base_visual_prompt": "courier",
+                "states": [],
+            }
+        ],
+        "scenes": [
+            {
+                "scene_number": 4,
+                "act": 1,
+                "title": "INT. SAFEHOUSE - NIGHT",
+                "location": "INT. SAFEHOUSE - NIGHT",
+                "time_of_day": "NIGHT",
+                "beat_goal": "Nao Shimizu reviews the blueprint.",
+                "plot_summary": "After the botched Shinjuku vault heist, Nao Shimizu hides the drive.",
+                "characters_present": ["Nao Shimizu"],
+            },
+            {
+                "scene_number": 11,
+                "act": 2,
+                "title": "EXT. HARBOR - NIGHT",
+                "location": "EXT. HARBOR - NIGHT",
+                "time_of_day": "NIGHT",
+                "beat_goal": "Nao Shimizu tracks the contact.",
+                "plot_summary": "Her partner vanished after Shinjuku without a trace.",
+                "characters_present": ["Nao Shimizu"],
+            },
+            {
+                "scene_number": 25,
+                "act": 3,
+                "title": "INT. ARCHIVE - NIGHT",
+                "location": "INT. ARCHIVE - NIGHT",
+                "time_of_day": "NIGHT",
+                "beat_goal": "Nao Shimizu recovers the log.",
+                "plot_summary": "She replays her clearest memory of Shinjuku.",
+                "characters_present": ["Nao Shimizu"],
+            },
+        ],
+        "plant_and_payoff_map": [
+            {
+                "plant": "Encrypted keycard from Shinjuku.",
+                "payoff": "Keycard unlocks the vault.",
+                "payoff_scene": 25,
+            }
+        ],
+    }
+
+    optimized = optimize_blueprint_payload(payload, variant="canonical_root", strict_certification=True)
+    for sc in optimized["scenes"]:
+        assert "Shinjuku" in sc["plot_summary"]
+        assert "an outsider" not in sc["plot_summary"]
+    audit = optimized["lore_drift_audit"]
+    assert audit["findings"] == []
+    assert audit["pre_existing_damage"] == []
+    assert audit["scrubbed_count"] == 0
